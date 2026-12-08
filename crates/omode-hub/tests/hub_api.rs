@@ -1662,7 +1662,8 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
         .unwrap();
     let html = String::from_utf8(html_bytes.to_vec()).unwrap();
     assert!(html.contains("o-mode 콘솔"));
-    assert!(html.contains("/api/v1/tracking"));
+    assert!(html.contains("/api/v1/ui/tree"));
+    assert!(html.contains("/api/v1/ui/action"));
     assert!(html.contains("/api/v1/events/stream"));
 
     // 2. D3=2 auth status: reads stay open, writes require Bearer token
@@ -1687,6 +1688,7 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     // Unauthenticated GETs succeed in D3=2 write-only mode
     for path in [
         "/api/v1/tracking",
+        "/api/v1/ui/tree?tab=issues",
         "/api/v1/cross-view",
         "/api/v1/policy/roles",
         "/api/v1/policy/prompts",
@@ -1987,7 +1989,7 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tr2["summary"]["errored_count"], 1);
 
-    // Embedded /console includes errored styling, badge, attention priority, and hook.ingest SSE listener
+    // Embedded /console is now the universal SDUI DOM renderer with hook.ingest SSE listener
     let console_resp = app
         .clone()
         .oneshot(
@@ -2007,27 +2009,48 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains(".todo.errored"));
-    assert!(body.contains("errored: ['오류', 'bad']"));
-    assert!(body.contains("erroredSet"));
+    assert!(body.contains("/api/v1/ui/tree"));
+    assert!(body.contains("/api/v1/ui/action"));
     assert!(body.contains("'hook.ingest'"));
-
-    // MOCK-005 v3 cross-surface parity markers (D1=1, D2=2, D3=1, D4=1, D5=1, D6=1)
-    assert!(body.contains("data-idens=\"compact\""));
-    assert!(body.contains("data-idens=\"full\""));
-    assert!(body.contains("issueSort: 'proj'"));
-    assert!(body.contains("data-ilay=\"board\""));
-    assert!(body.contains("data-ilay=\"list\""));
-    assert!(body.contains(".ix-swim"));
-    assert!(body.contains("renderEvidenceChips"));
-    assert!(body.contains("renderIssueTimeline"));
-    assert!(body.contains("D.length > 3"));
-    assert!(body.contains("병렬 실행"));
-    assert!(body.contains(".tl-par"));
-    assert!(body.contains("computeDynamicStages"));
-    assert!(body.contains("renderStageStrip"));
+    // Legacy client-side domain renderers are deleted from console.html
+    assert!(!body.contains("renderIssueTimeline"));
+    assert!(!body.contains("computeDynamicStages"));
     assert!(!body.contains("needsMockupStage"));
     assert!(!body.contains("computeStage("));
+
+    // MOCK-005 v3 parity & errored attention markers are served by GET /api/v1/ui/tree
+    let (st, wide_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=wide",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let wide_str = serde_json::to_string(&wide_tree).unwrap();
+    assert!(wide_str.contains("\"type\":\"grid\""));
+    assert!(wide_str.contains("\"columns\":3"));
+    assert!(wide_str.contains("오류"));
+    assert!(wide_str.contains("칸반"));
+    assert!(wide_str.contains("목록"));
+    assert!(wide_str.contains("에이전트별"));
+    assert!(wide_str.contains("간략"));
+    assert!(wide_str.contains("자세히"));
+
+    let list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
+    let (st, list_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&viewport=wide&state={list_state}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list_str = serde_json::to_string(&list_tree).unwrap();
+    assert!(list_str.contains("\"type\":\"collapsible\""));
+    assert!(list_str.contains("오류"));
 }
 
 #[tokio::test]
@@ -2668,5 +2691,366 @@ async fn hub_api_policy_intro_get_put_d3_auth_and_validation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ov_got["storage"], "data-overlay");
     assert!(ov_got["content"].as_str().unwrap().contains("# overlay-marker"));
+}
+
+fn collect_node_types(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(t) = map.get("type").and_then(Value::as_str) {
+                out.insert(t.to_string());
+            }
+            for val in map.values() {
+                collect_node_types(val, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_node_types(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let policy_dir = repo_root.join("policy");
+    let roles_dir = repo_root.join("roles");
+    let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    copy_dir_files(&real_root.join("policy"), &policy_dir);
+    copy_dir_files(&real_root.join("roles"), &roles_dir);
+
+    let herdr_dir = tmp.path().join("herdr");
+    let herdr_roles_dir = herdr_dir.join("roles");
+    std::fs::create_dir_all(&herdr_roles_dir).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let local_cfg_path = tmp.path().join("local.json");
+    let local_cfg = json!({
+        "backupDir": backup_dir.to_string_lossy(),
+        "targets": {
+            "herdr": {
+                "enabled": true,
+                "rolesDir": herdr_roles_dir.to_string_lossy(),
+                "programsJson": herdr_dir.join("programs.json").to_string_lossy(),
+                "batonJson": herdr_dir.join("baton.json").to_string_lossy()
+            }
+        }
+    });
+    std::fs::write(&local_cfg_path, serde_json::to_string_pretty(&local_cfg).unwrap()).unwrap();
+
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = HubDb::connect(data_dir.join("sdui.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let tok = "sdui-write-secret";
+    let app = build_router(
+        AppState::new(
+            db,
+            data_dir.display().to_string(),
+            Some(tok.into()),
+            policy_dir.clone(),
+        )
+        .with_roles_dir(Some(roles_dir))
+        .with_repo_root(Some(repo_root))
+        .with_local_config_path(Some(local_cfg_path)),
+    );
+
+    // Seed rich runtime state: issue with 4 done todos (>3 fold), 2 parallel doing todos (fork-join),
+    // 1 blocked todo with doc evidence + sub-steps, plus a question, agent, and doc.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 125, "title": "Single SDUI Engine", "project": "o-mode-core", "owner": "herdr://wsl/t101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    for i in 1..=4 {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/125/todos",
+            Some(tok),
+            Some(json!({
+                "text": format!("Done step {i}"),
+                "state": "done",
+                "agent": "herdr://wsl/t14q",
+                "phase": if i == 1 { "plan" } else { "implement" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    for (who, title) in [
+        ("herdr://wsl/t14q", "Parallel worker A"),
+        ("paseo://host/a2", "Parallel worker B"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/125/todos",
+            Some(tok),
+            Some(json!({
+                "text": title,
+                "state": "doing",
+                "agent": who,
+                "phase": "implement",
+                "steps": [
+                    { "id": "s1", "text": "write module", "done": true, "at": "2026-12-08T08:00:00Z" },
+                    { "id": "s2", "text": "run tests", "done": false, "at": "2026-12-08T08:05:00Z" }
+                ],
+                "evidence": { "doc": "MOCK-005", "commit": "abc1234", "tests": "24 passed" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (st, q_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "Approve SDUI engine?",
+            "from": "herdr://wsl/t101",
+            "issue": 125,
+            "opts": ["Approve", "Revise"],
+            "rec": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_res["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({
+            "uri": "herdr://wsl/t101",
+            "role": "planner",
+            "state": "working",
+            "cwd": "/path/to/o-mode-core"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/MOCK-005.html",
+            "id": "MOCK-005",
+            "kind": "mockup",
+            "title": "Cross-surface SDUI",
+            "owner": "herdr://wsl/t101",
+            "state": "final"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Fetch all 10 tabs and collect all 13 primitive types
+    let mut seen_types = std::collections::BTreeSet::new();
+    let all_tabs = [
+        "issues", "questions", "agents", "docs", "events",
+        "roles", "baton", "programs", "sync", "security",
+    ];
+    for tab in all_tabs {
+        let (st, tree) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/ui/tree?tab={tab}&viewport=wide"),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "tab={tab}");
+        assert_eq!(tree["version"], 1, "tab={tab}");
+        assert_eq!(tree["tab"], tab);
+        assert_eq!(tree["tabs"].as_array().unwrap().len(), 10);
+        collect_node_types(&tree["header"], &mut seen_types);
+        collect_node_types(&tree["banners"], &mut seen_types);
+        collect_node_types(&tree["body"], &mut seen_types);
+    }
+
+    // Also inspect issues list + full density (triggers done fold >3 + parallel fork-join + sub-steps collapsible)
+    let full_list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
+    let (st, full_issues) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&viewport=wide&state={full_list_state}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    collect_node_types(&full_issues["body"], &mut seen_types);
+    let full_issues_json = serde_json::to_string(&full_issues["body"]).unwrap();
+    assert!(full_issues_json.contains("병렬 실행"), "expected fork-join parallel block");
+    assert!(full_issues_json.contains("✓ 3건 완료"), "expected >3 done fold");
+    assert!(full_issues_json.contains("MOCK-005"), "expected doc evidence chip");
+
+    for prim in [
+        "stack", "grid", "card", "collapsible", "text", "badge", "button",
+        "input", "textarea", "select", "toggle", "table", "kv",
+    ] {
+        assert!(
+            seen_types.contains(prim),
+            "missing SDUI primitive `{prim}`; seen={seen_types:?}"
+        );
+    }
+
+    // 2. Compact viewport + paseo runtime hides kanban board and uses list layout
+    let (st, compact_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=compact&runtime=paseo",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(compact_tree["viewport"], "compact");
+    assert_eq!(compact_tree["runtime"], "paseo");
+    let compact_json = serde_json::to_string(&compact_tree["body"]).unwrap();
+    assert!(!compact_json.contains("\"label\":\"칸반\""), "compact viewport must omit Kanban toggle");
+
+    // 3. POST /api/v1/ui/action enforces D3 write auth (401 without token)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        None,
+        Some(json!({ "action": "check_public" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Unknown action returns 400
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "no_such_action" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. answer_question via SDUI action marks question answered & clears local input key
+    let (st, ans_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "answer_question",
+            "payload": { "id": qid, "choice": 1 },
+            "fields": { format!("q_txt_{qid}"): "Ship it" },
+            "tab": "questions",
+            "viewport": "wide"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ans_res["ok"], true);
+    assert_eq!(ans_res["clear_keys"], json!([format!("q_txt_{qid}")]));
+    assert_eq!(ans_res["tree"]["tab"], "questions");
+
+    // 6. save_role enforces Grok model invariant (rejects bad model, accepts valid model)
+    let (st, bad_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_role",
+            "payload": { "key": "planner" },
+            "fields": {
+                "role_program:planner": "cursor",
+                "role_model:planner": "gpt-4o",
+                "role_effort:planner": "low"
+            },
+            "tab": "roles"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_role["error"], "policy_violation");
+
+    let (st, ok_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_role",
+            "payload": { "key": "planner" },
+            "fields": {
+                "role_program:planner": "grok",
+                "role_model:planner": "gemini-4-neon",
+                "role_effort:planner": "high"
+            },
+            "tab": "roles"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_role["ok"], true);
+    assert!(!ok_role["tree"]["banners"].as_array().unwrap().is_empty());
+
+    // dismiss_saved clears saved banner
+    let (st, dis_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "dismiss_saved", "tab": "roles" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dis_res["ok"], true);
+
+    // 7. save_intro rejects missing placeholders and accepts valid update
+    let (st, bad_intro) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_intro",
+            "fields": { "policy_intro_content": "incomplete intro" },
+            "tab": "security"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_intro["error"], "policy_violation");
+
+    // 8. check_public via SDUI action succeeds with 0 findings on clean repo copy
+    let (st, cp_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "check_public", "tab": "security" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_res["ok"], true);
+    assert!(cp_res["message"].as_str().unwrap().contains("0 findings"));
 }
 

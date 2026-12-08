@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
@@ -24,12 +25,13 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, broadcast};
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::db::{HubDb, HubError};
+use crate::ui_tree::{self, UiRuntimeCache};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 20;
@@ -50,6 +52,7 @@ pub struct AppState {
     pub roles_dir: Option<PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub local_config_path: Option<PathBuf>,
+    pub(crate) ui_cache: Arc<RwLock<UiRuntimeCache>>,
 }
 
 impl AppState {
@@ -74,6 +77,7 @@ impl AppState {
             roles_dir: inferred_roles,
             repo_root: inferred_root,
             local_config_path: None,
+            ui_cache: Arc::new(RwLock::new(UiRuntimeCache::default())),
         }
     }
 
@@ -97,11 +101,11 @@ impl AppState {
         self
     }
 
-    fn effective_token(&self) -> Option<&str> {
+    pub(crate) fn effective_token(&self) -> Option<&str> {
         self.token.as_deref().map(str::trim).filter(|t| !t.is_empty())
     }
 
-    fn auth_mode(&self) -> &'static str {
+    pub(crate) fn auth_mode(&self) -> &'static str {
         if self.effective_token().is_none() {
             "none"
         } else if self.require_read_auth {
@@ -158,7 +162,7 @@ impl AppState {
         home_dir().join(".o-mode").join("local.json")
     }
 
-    fn policy_dir_writable(&self) -> bool {
+    pub(crate) fn policy_dir_writable(&self) -> bool {
         let probe = self.policy_dir.join("roles.json");
         if probe.exists() {
             fs::OpenOptions::new().write(true).open(&probe).is_ok()
@@ -208,7 +212,7 @@ impl AppState {
         }
     }
 
-    fn sync_capability(&self) -> (bool, Option<String>, Option<PathBuf>, Option<PathBuf>) {
+    pub(crate) fn sync_capability(&self) -> (bool, Option<String>, Option<PathBuf>, Option<PathBuf>) {
         let cfg_path = self.resolved_local_config_path();
         if !cfg_path.exists() {
             return (
@@ -271,7 +275,7 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     p.len() == e.len() && bool::from(p.ct_eq(e))
 }
 
-fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
+pub(crate) fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(token) = auth
             .strip_prefix("Bearer ")
@@ -636,11 +640,36 @@ async fn auth_status(
     })))
 }
 
-fn read_policy_json(state: &AppState, name: &str) -> Result<Value, HubError> {
+pub(crate) fn read_policy_json(state: &AppState, name: &str) -> Result<Value, HubError> {
     let file_path = state.policy_read_path(name);
     let raw = fs::read_to_string(&file_path)
         .map_err(|_| HubError::not_found("policy_not_found", format!("Policy {name} not found")))?;
     serde_json::from_str(&raw).map_err(HubError::Json)
+}
+
+pub(crate) fn read_role_prompts(state: &AppState) -> Result<BTreeMap<String, String>, HubError> {
+    let roles_val = read_policy_json(state, "roles")?;
+    let roles_doc: RolesDoc = serde_json::from_value(roles_val).map_err(HubError::Json)?;
+    let mut items = BTreeMap::new();
+    for role in &roles_doc.roles {
+        let path = state.role_prompt_read_path(&role.key);
+        let body = fs::read_to_string(&path).unwrap_or_default();
+        items.insert(role.key.clone(), body);
+    }
+    Ok(items)
+}
+
+pub(crate) fn read_ste_orwell(state: &AppState) -> Result<String, HubError> {
+    let path = state.policy_dir.join("ste-orwell.md");
+    fs::read_to_string(&path)
+        .map_err(|_| HubError::not_found("policy_not_found", "ste-orwell.md not found"))
+}
+
+pub(crate) fn read_policy_intro(state: &AppState) -> Result<(String, &'static str), HubError> {
+    let (path, storage) = state.policy_intro_read_path();
+    let content = fs::read_to_string(&path)
+        .map_err(|_| HubError::not_found("policy_not_found", "intro.md not found"))?;
+    Ok((normalize_newlines(&content), storage))
 }
 
 async fn get_policy(
@@ -657,21 +686,12 @@ async fn get_policy(
 }
 
 async fn get_policy_prompts(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let roles_val = read_policy_json(&state, "roles")?;
-    let roles_doc: RolesDoc = serde_json::from_value(roles_val).map_err(HubError::Json)?;
-    let mut items = BTreeMap::new();
-    for role in &roles_doc.roles {
-        let path = state.role_prompt_read_path(&role.key);
-        let body = fs::read_to_string(&path).unwrap_or_default();
-        items.insert(role.key.clone(), body);
-    }
+    let items = read_role_prompts(&state)?;
     Ok(Json(json!({ "items": items })))
 }
 
 async fn get_ste_orwell(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let path = state.policy_dir.join("ste-orwell.md");
-    let content = fs::read_to_string(&path)
-        .map_err(|_| HubError::not_found("policy_not_found", "ste-orwell.md not found"))?;
+    let content = read_ste_orwell(&state)?;
     Ok(Json(json!({ "content": content })))
 }
 
@@ -681,23 +701,18 @@ struct PutIntroRequest {
 }
 
 async fn get_policy_intro(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let (path, storage) = state.policy_intro_read_path();
-    let content = fs::read_to_string(&path)
-        .map_err(|_| HubError::not_found("policy_not_found", "intro.md not found"))?;
+    let (content, storage) = read_policy_intro(&state)?;
     Ok(Json(json!({
-        "content": normalize_newlines(&content),
+        "content": content,
         "placeholders": INTRO_REQUIRED_PLACEHOLDERS,
         "storage": storage
     })))
 }
 
-async fn put_policy_intro(
-    State(state): State<AppState>,
-    Json(payload): Json<PutIntroRequest>,
-) -> Result<Json<Value>, AppError> {
-    let clean = normalize_newlines(&payload.content);
+pub(crate) async fn save_policy_intro(state: &AppState, content: &str) -> Result<Value, HubError> {
+    let clean = normalize_newlines(content);
     if let Err(msg) = validate_intro_template(&clean) {
-        return Err(HubError::bad_request("policy_violation", msg).into());
+        return Err(HubError::bad_request("policy_violation", msg));
     }
     let final_text = format!("{}\n", clean.trim());
 
@@ -737,25 +752,34 @@ async fn put_policy_intro(
         )
         .await?;
 
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "name": "intro",
         "storage": storage,
         "eventId": ev.id,
         "content": final_text,
         "placeholders": INTRO_REQUIRED_PLACEHOLDERS
-    })))
+    }))
 }
 
-async fn put_policy(
+async fn put_policy_intro(
     State(state): State<AppState>,
-    AxumPath(name): AxumPath<String>,
-    Json(mut payload): Json<Value>,
+    Json(payload): Json<PutIntroRequest>,
 ) -> Result<Json<Value>, AppError> {
-    if !matches!(name.as_str(), "roles" | "baton" | "programs") {
-        return Err(
-            HubError::not_found("policy_not_found", format!("Policy {name} not found")).into(),
-        );
+    let res = save_policy_intro(&state, &payload.content).await?;
+    Ok(Json(res))
+}
+
+pub(crate) async fn save_policy_doc(
+    state: &AppState,
+    name: &str,
+    mut payload: Value,
+) -> Result<Value, HubError> {
+    if !matches!(name, "roles" | "baton" | "programs") {
+        return Err(HubError::not_found(
+            "policy_not_found",
+            format!("Policy {name} not found"),
+        ));
     }
 
     // Extract optional rolePrompts map before validating RolesDoc
@@ -765,20 +789,22 @@ async fn put_policy(
             .and_then(|o| o.remove("rolePrompts"))
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|e| HubError::bad_request("invalid_prompts", format!("Invalid rolePrompts: {e}")))?
+            .map_err(|e| {
+                HubError::bad_request("invalid_prompts", format!("Invalid rolePrompts: {e}"))
+            })?
     } else {
         None
     };
 
     // Load current sibling policy docs so full validate_policy runs
-    let cur_roles: RolesDoc = serde_json::from_value(read_policy_json(&state, "roles")?)
-        .map_err(HubError::Json)?;
-    let cur_baton: BatonPolicy = serde_json::from_value(read_policy_json(&state, "baton")?)
-        .map_err(HubError::Json)?;
+    let cur_roles: RolesDoc =
+        serde_json::from_value(read_policy_json(state, "roles")?).map_err(HubError::Json)?;
+    let cur_baton: BatonPolicy =
+        serde_json::from_value(read_policy_json(state, "baton")?).map_err(HubError::Json)?;
     let cur_programs: ProgramsPolicy =
-        serde_json::from_value(read_policy_json(&state, "programs")?).map_err(HubError::Json)?;
+        serde_json::from_value(read_policy_json(state, "programs")?).map_err(HubError::Json)?;
 
-    let (next_roles, next_baton, next_programs, normalized_value) = match name.as_str() {
+    let (next_roles, next_baton, next_programs, normalized_value) = match name {
         "roles" => {
             let doc: RolesDoc = serde_json::from_value(payload.clone()).map_err(|e| {
                 HubError::bad_request("invalid_policy_schema", format!("Invalid roles JSON: {e}"))
@@ -790,8 +816,7 @@ async fn put_policy(
                         return Err(HubError::bad_request(
                             "invalid_role_key",
                             format!("Unknown role prompt key: {k}"),
-                        )
-                        .into());
+                        ));
                     }
                 }
             }
@@ -806,8 +831,7 @@ async fn put_policy(
                 return Err(HubError::bad_request(
                     "policy_violation",
                     "retryMinutes and fallbackHours must be >= 1",
-                )
-                .into());
+                ));
             }
             if let Some(pats) = baton.extra.get("patterns").and_then(|v| v.as_object()) {
                 for (prog, list) in pats {
@@ -819,12 +843,12 @@ async fn put_policy(
                                     format!("patterns.{prog}[{idx}] must be a string"),
                                 )
                             })?;
-                            if let Err(err) = RegexBuilder::new(pat).case_insensitive(true).build() {
+                            if let Err(err) = RegexBuilder::new(pat).case_insensitive(true).build()
+                            {
                                 return Err(HubError::bad_request(
                                     "invalid_regex",
                                     format!("Invalid regex in patterns.{prog}[{}]: {err}", idx + 1),
-                                )
-                                .into());
+                                ));
                             }
                         }
                     }
@@ -845,8 +869,7 @@ async fn put_policy(
                 return Err(HubError::bad_request(
                     "policy_violation",
                     "aliases.cursor must remain locked to \"grok\"",
-                )
-                .into());
+                ));
             }
             for (k, v) in &progs.programs {
                 let cmd = v
@@ -866,8 +889,7 @@ async fn put_policy(
                     return Err(HubError::bad_request(
                         "invalid_policy_schema",
                         format!("programs.{k}.command must contain non-empty strings"),
-                    )
-                    .into());
+                    ));
                 }
             }
             let out_val = serde_json::to_value(&progs).map_err(HubError::Json)?;
@@ -888,7 +910,7 @@ async fn put_policy(
         intro: cur_intro,
     };
     if let Err(err) = validate_policy(&loaded) {
-        return Err(HubError::bad_request("policy_violation", err.to_string()).into());
+        return Err(HubError::bad_request("policy_violation", err.to_string()));
     }
 
     let formatted = format!(
@@ -898,12 +920,10 @@ async fn put_policy(
 
     let storage = if state.policy_dir_writable() {
         let primary = state.policy_dir.join(format!("{name}.json"));
-        atomic_write_file(&primary, &formatted).map_err(|e| {
-            HubError::Http {
-                status: 500,
-                code: "policy_write_failed",
-                message: format!("Failed writing policy {name}: {e}"),
-            }
+        atomic_write_file(&primary, &formatted).map_err(|e| HubError::Http {
+            status: 500,
+            code: "policy_write_failed",
+            message: format!("Failed writing policy {name}: {e}"),
         })?;
         let overlay = state.policy_overlay_dir().join(format!("{name}.json"));
         if overlay.exists() {
@@ -912,12 +932,10 @@ async fn put_policy(
         "policy-dir"
     } else {
         let overlay = state.policy_overlay_dir().join(format!("{name}.json"));
-        atomic_write_file(&overlay, &formatted).map_err(|e| {
-            HubError::Http {
-                status: 500,
-                code: "policy_write_failed",
-                message: format!("Failed writing policy overlay {name}: {e}"),
-            }
+        atomic_write_file(&overlay, &formatted).map_err(|e| HubError::Http {
+            status: 500,
+            code: "policy_write_failed",
+            message: format!("Failed writing policy overlay {name}: {e}"),
         })?;
         "data-overlay"
     };
@@ -951,7 +969,7 @@ async fn put_policy(
         .record_event(
             "policy.update",
             Some("policy"),
-            Some(&name),
+            Some(name),
             Some("console"),
             Some(json!({
                 "policy": name,
@@ -961,14 +979,23 @@ async fn put_policy(
         )
         .await?;
 
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "name": name,
         "storage": storage,
         "promptsSaved": prompts_saved,
         "eventId": ev.id,
         "data": normalized_value
-    })))
+    }))
+}
+
+async fn put_policy(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, AppError> {
+    let res = save_policy_doc(&state, &name, payload).await?;
+    Ok(Json(res))
 }
 
 fn summarize_targets(cfg: &LocalConfig) -> Value {
@@ -1000,13 +1027,13 @@ fn summarize_targets(cfg: &LocalConfig) -> Value {
     })
 }
 
-async fn get_sync_status(
-    State(state): State<AppState>,
-    Query(q): Query<SyncStatusQuery>,
-) -> Result<Json<Value>, AppError> {
+pub(crate) async fn get_sync_status_value(
+    state: &AppState,
+    run_check: bool,
+) -> Result<Value, HubError> {
     let (available, reason, cfg_path, repo_root) = state.sync_capability();
     if !available {
-        return Ok(Json(json!({
+        return Ok(json!({
             "available": false,
             "reason": reason,
             "targets": {
@@ -1016,13 +1043,13 @@ async fn get_sync_status(
                 "orca": { "configured": false, "enabled": false, "path": "" }
             },
             "report": null
-        })));
+        }));
     }
     let cfg_str = cfg_path.as_ref().map(|p| p.to_string_lossy().to_string());
     let (_, local_cfg) = load_local_config(cfg_str.as_deref()).map_err(|e| {
         HubError::bad_request("local_config_error", format!("Failed to read local.json: {e}"))
     })?;
-    let report = if q.check.unwrap_or(true)
+    let report = if run_check
         && let Some(ref root) = repo_root
     {
         match run_sync(root, cfg_str.as_deref(), SyncMode::Check, None).await {
@@ -1036,36 +1063,37 @@ async fn get_sync_status(
         None
     };
 
-    Ok(Json(json!({
+    Ok(json!({
         "available": true,
         "reason": null,
         "backupDir": local_cfg.backup_dir.clone().unwrap_or_else(|| "~/.o-mode/backups".into()),
         "targets": summarize_targets(&local_cfg),
         "report": report
-    })))
+    }))
 }
 
-async fn post_sync(
+async fn get_sync_status(
     State(state): State<AppState>,
-    Json(req): Json<SyncRequest>,
+    Query(q): Query<SyncStatusQuery>,
 ) -> Result<Json<Value>, AppError> {
+    let val = get_sync_status_value(&state, q.check.unwrap_or(true)).await?;
+    Ok(Json(val))
+}
+
+pub(crate) async fn execute_sync(
+    state: &AppState,
+    mode_str: &str,
+    only_list: Option<Vec<String>>,
+) -> Result<Value, HubError> {
     let (available, reason, cfg_path, repo_root) = state.sync_capability();
     if !available {
         return Err(HubError::Http {
             status: 422,
             code: "sync_unavailable",
             message: reason.unwrap_or_else(|| "Sync is unavailable in this environment".into()),
-        }
-        .into());
+        });
     }
-    let mode = match req
-        .mode
-        .as_deref()
-        .unwrap_or("dry-run")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
         "dry-run" | "dry_run" | "dryrun" => SyncMode::DryRun,
         "check" => SyncMode::Check,
         "apply" => SyncMode::Apply,
@@ -1073,11 +1101,10 @@ async fn post_sync(
             return Err(HubError::bad_request(
                 "invalid_sync_mode",
                 format!("Unsupported sync mode '{other}' (expected check, dry-run, or apply)"),
-            )
-            .into());
+            ));
         }
     };
-    let only: Option<HashSet<String>> = req.only.map(|items| {
+    let only: Option<HashSet<String>> = only_list.map(|items| {
         items
             .into_iter()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -1090,8 +1117,7 @@ async fn post_sync(
                 return Err(HubError::bad_request(
                     "invalid_adapter",
                     format!("Unknown adapter '{name}'"),
-                )
-                .into());
+                ));
             }
         }
     }
@@ -1122,44 +1148,56 @@ async fn post_sync(
         )
         .await;
 
-    Ok(Json(serde_json::to_value(report).map_err(HubError::Json)?))
+    serde_json::to_value(report).map_err(HubError::Json)
 }
 
-async fn get_sync_backups(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+async fn post_sync(
+    State(state): State<AppState>,
+    Json(req): Json<SyncRequest>,
+) -> Result<Json<Value>, AppError> {
+    let val = execute_sync(&state, req.mode.as_deref().unwrap_or("dry-run"), req.only).await?;
+    Ok(Json(val))
+}
+
+pub(crate) fn get_sync_backups_value(state: &AppState) -> Result<Value, HubError> {
     let (available, reason, cfg_path, _) = state.sync_capability();
     if !available {
-        return Ok(Json(json!({
+        return Ok(json!({
             "available": false,
             "reason": reason,
             "backupDir": null,
             "items": []
-        })));
+        }));
     }
     let cfg_str = cfg_path.as_ref().map(|p| p.to_string_lossy().to_string());
     let list = list_backups(cfg_str.as_deref())
         .map_err(|e| HubError::bad_request("backups_error", e.to_string()))?;
-    Ok(Json(json!({
+    Ok(json!({
         "available": true,
         "backupDir": list.backup_dir,
         "items": list.items
-    })))
+    }))
 }
 
-async fn post_sync_restore(
-    State(state): State<AppState>,
-    Json(req): Json<RestoreRequest>,
-) -> Result<Json<Value>, AppError> {
+async fn get_sync_backups(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let val = get_sync_backups_value(&state)?;
+    Ok(Json(val))
+}
+
+pub(crate) async fn execute_sync_restore(
+    state: &AppState,
+    backup: &str,
+) -> Result<Value, HubError> {
     let (available, reason, cfg_path, _) = state.sync_capability();
     if !available {
         return Err(HubError::Http {
             status: 422,
             code: "sync_unavailable",
             message: reason.unwrap_or_else(|| "Sync restore unavailable".into()),
-        }
-        .into());
+        });
     }
     let cfg_str = cfg_path.as_ref().map(|p| p.to_string_lossy().to_string());
-    let report = restore_backup(cfg_str.as_deref(), req.backup.trim())
+    let report = restore_backup(cfg_str.as_deref(), backup.trim())
         .await
         .map_err(|e| HubError::bad_request("restore_failed", e.to_string()))?;
 
@@ -1174,21 +1212,28 @@ async fn post_sync_restore(
         )
         .await;
 
-    Ok(Json(serde_json::to_value(report).map_err(HubError::Json)?))
+    serde_json::to_value(report).map_err(HubError::Json)
 }
 
-async fn put_local_config(
+async fn post_sync_restore(
     State(state): State<AppState>,
-    Json(patch): Json<LocalConfigPatch>,
+    Json(req): Json<RestoreRequest>,
 ) -> Result<Json<Value>, AppError> {
+    let val = execute_sync_restore(&state, &req.backup).await?;
+    Ok(Json(val))
+}
+
+pub(crate) async fn update_local_config_targets(
+    state: &AppState,
+    patch_targets: &HashMap<String, bool>,
+) -> Result<Value, HubError> {
     let (available, reason, cfg_path, _) = state.sync_capability();
     if !available {
         return Err(HubError::Http {
             status: 422,
             code: "local_config_unavailable",
             message: reason.unwrap_or_else(|| "local.json unavailable".into()),
-        }
-        .into());
+        });
     }
     let path = cfg_path.unwrap();
     let raw = fs::read_to_string(&path).map_err(|e| {
@@ -1202,17 +1247,16 @@ async fn put_local_config(
         .ok_or_else(|| HubError::bad_request("local_config_error", "local.json missing targets"))?;
 
     let mut changed = Vec::new();
-    for (name, toggle) in &patch.targets {
+    for (name, &enabled) in patch_targets {
         if !matches!(name.as_str(), "herdr" | "paseo" | "loom" | "orca") {
             return Err(HubError::bad_request(
                 "invalid_adapter",
                 format!("Unknown adapter '{name}'"),
-            )
-            .into());
+            ));
         }
         if let Some(obj) = targets.get_mut(name).and_then(|v| v.as_object_mut()) {
-            obj.insert("enabled".into(), json!(toggle.enabled));
-            changed.push(format!("{name}={}", toggle.enabled));
+            obj.insert("enabled".into(), json!(enabled));
+            changed.push(format!("{name}={enabled}"));
         }
     }
 
@@ -1239,13 +1283,26 @@ async fn put_local_config(
         )
         .await;
 
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "targets": summarize_targets(&updated_cfg)
-    })))
+    }))
 }
 
-async fn post_check_public(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+async fn put_local_config(
+    State(state): State<AppState>,
+    Json(patch): Json<LocalConfigPatch>,
+) -> Result<Json<Value>, AppError> {
+    let map: HashMap<String, bool> = patch
+        .targets
+        .into_iter()
+        .map(|(k, v)| (k, v.enabled))
+        .collect();
+    let val = update_local_config_targets(&state, &map).await?;
+    Ok(Json(val))
+}
+
+pub(crate) async fn execute_check_public(state: &AppState) -> Result<Value, HubError> {
     let (scan_root, scope) = match state.resolved_repo_root() {
         Some(root) if root.join("crates").exists() || root.join(".git").exists() => {
             (root, "repo".to_string())
@@ -1283,27 +1340,32 @@ async fn post_check_public(State(state): State<AppState>) -> Result<Json<Value>,
         )
         .await;
 
-    Ok(Json(json!({
+    Ok(json!({
         "ok": ok,
         "scope": scope,
         "scannedFiles": report.scanned_files,
         "extraRules": report.extra_rules,
         "findings": report.findings,
         "checkedAt": checked_at
-    })))
+    }))
 }
 
-async fn get_grok_config() -> Json<Value> {
+async fn post_check_public(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let val = execute_check_public(&state).await?;
+    Ok(Json(val))
+}
+
+pub(crate) fn read_grok_config_value() -> Value {
     let cfg_path = home_dir().join(".grok").join("config.toml");
     let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return Json(json!({
+        return json!({
             "available": false,
             "path": "~/.grok/config.toml",
             "permissionMode": null,
             "followUpBehavior": null,
             "ok": false,
             "reason": "~/.grok/config.toml 이 현재 환경에 없습니다."
-        }));
+        });
     };
     let mut in_ui = false;
     let mut permission_mode: Option<String> = None;
@@ -1329,13 +1391,17 @@ async fn get_grok_config() -> Json<Value> {
     }
     let ok = permission_mode.as_deref() == Some("always-approve")
         && follow_up.as_deref() == Some("steer");
-    Json(json!({
+    json!({
         "available": true,
         "path": "~/.grok/config.toml",
         "permissionMode": permission_mode,
         "followUpBehavior": follow_up,
         "ok": ok
-    }))
+    })
+}
+
+async fn get_grok_config() -> Json<Value> {
+    Json(read_grok_config_value())
 }
 
 async fn import_herdr_state(
@@ -1850,6 +1916,8 @@ pub fn build_router(state: AppState) -> Router {
 
 pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> Router {
     let protected = Router::new()
+        .route("/api/v1/ui/tree", get(ui_tree::get_ui_tree))
+        .route("/api/v1/ui/action", post(ui_tree::post_ui_action))
         .route("/api/v1/status", get(status))
         .route("/api/v1/cross-view", get(cross_view))
         .route("/api/v1/tracking", get(tracking))

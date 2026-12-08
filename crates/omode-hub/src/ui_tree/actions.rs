@@ -1,0 +1,296 @@
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use omode_common::{BatonPolicy, ProgramsPolicy, RolesDoc, normalize_program};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::db::HubError;
+use crate::server::{
+    AppError, AppState, execute_check_public, execute_sync, execute_sync_restore, read_policy_json,
+    save_policy_doc, save_policy_intro, update_local_config_targets,
+};
+
+use super::{
+    UiTreeResponse, auth_meta_for, build_ui_tree, normalize_runtime_opt, normalize_tab,
+    normalize_viewport,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct UiActionRequest {
+    pub action: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub fields: HashMap<String, String>,
+    #[serde(default)]
+    pub tab: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub state: Map<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiActionResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_keys: Vec<String>,
+    pub tree: UiTreeResponse,
+}
+
+fn field_str<'a>(fields: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    fields.get(key).map(String::as_str)
+}
+
+pub async fn post_ui_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UiActionRequest>,
+) -> Result<Json<UiActionResponse>, AppError> {
+    let mut clear_keys: Vec<String> = Vec::new();
+    let action_name = req.action.trim();
+
+    let message = match action_name {
+        "answer_question" => {
+            let qid = req
+                .payload
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| HubError::bad_request("missing_question_id", "Missing question id"))?;
+            let q = state
+                .db
+                .get_question(&qid.to_string())
+                .await?
+                .ok_or_else(|| HubError::not_found("question_not_found", format!("Q{qid} not found")))?;
+            let opts = q.opts.as_ref().and_then(Value::as_array);
+            let choice = req
+                .payload
+                .get("choice")
+                .and_then(Value::as_i64)
+                .or(q.rec)
+                .or_else(|| opts.filter(|a| !a.is_empty()).map(|_| 1));
+            let txt_key = format!("q_txt_{qid}");
+            let text = field_str(&req.fields, &txt_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let chosen_label = choice.and_then(|c| {
+                let idx = usize::try_from(c - 1).ok()?;
+                let opt = opts?.get(idx)?;
+                opt.as_str()
+                    .map(str::to_string)
+                    .or_else(|| opt.get("label").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| opt.get("text").and_then(Value::as_str).map(str::to_string))
+            });
+            let label = text
+                .clone()
+                .or(chosen_label)
+                .or_else(|| choice.map(|c| format!("{c}번")))
+                .unwrap_or_default();
+            if label.is_empty() && choice.is_none() {
+                return Err(HubError::bad_request(
+                    "empty_answer",
+                    "답변 옵션을 고르거나 직접 입력하세요.",
+                )
+                .into());
+            }
+            let mut body = json!({
+                "choice": choice,
+                "label": label,
+                "by": "console"
+            });
+            if let Some(t) = text {
+                body["text"] = json!(t);
+            }
+            state.db.answer_question(&qid.to_string(), body).await?;
+            clear_keys.push(txt_key);
+            format!("Q{qid} 답변을 보냈습니다.")
+        }
+        "save_role" => {
+            let key = req
+                .payload
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| HubError::bad_request("missing_role_key", "Missing role key"))?;
+            let mut roles_doc: RolesDoc =
+                serde_json::from_value(read_policy_json(&state, "roles")?)
+                    .map_err(HubError::Json)?;
+            let role = roles_doc
+                .roles
+                .iter_mut()
+                .find(|r| r.key == key)
+                .ok_or_else(|| HubError::not_found("role_not_found", format!("Unknown role: {key}")))?;
+            if let Some(p) = field_str(&req.fields, &format!("role_program:{key}")) {
+                role.program = normalize_program(p);
+            }
+            if let Some(e) = field_str(&req.fields, &format!("role_effort:{key}")) {
+                role.effort = e.trim().to_string();
+            }
+            if let Some(m) = field_str(&req.fields, &format!("role_model:{key}")) {
+                role.model = m.trim().to_string();
+            }
+            if let Some(fb) = field_str(&req.fields, &format!("role_fallback:{key}")) {
+                role.fallback = fb.trim().to_string();
+            }
+            if let Some(duty) = field_str(&req.fields, &format!("role_duty:{key}")) {
+                role.duty = duty.trim().to_string();
+            }
+            let mut doc_val = serde_json::to_value(&roles_doc).map_err(HubError::Json)?;
+            if let Some(prompt) = field_str(&req.fields, &format!("role_prompt:{key}"))
+                && let Some(obj) = doc_val.as_object_mut()
+            {
+                obj.insert("rolePrompts".into(), json!({ key: prompt }));
+            }
+            save_policy_doc(&state, "roles", doc_val).await?;
+            let notice = format!("역할 정책({key})을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.");
+            state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
+            notice
+        }
+        "save_baton" => {
+            let mut baton: BatonPolicy =
+                serde_json::from_value(read_policy_json(&state, "baton")?)
+                    .map_err(HubError::Json)?;
+            if let Some(raw) = field_str(&req.fields, "baton_retry") {
+                let n: u64 = raw.trim().parse().map_err(|_| {
+                    HubError::bad_request("invalid_number", "retryMinutes must be a positive integer")
+                })?;
+                baton.retry_minutes = n;
+            }
+            if let Some(raw) = field_str(&req.fields, "baton_fbh") {
+                let n: u64 = raw.trim().parse().map_err(|_| {
+                    HubError::bad_request("invalid_number", "fallbackHours must be a positive integer")
+                })?;
+                baton.fallback_hours = n;
+            }
+            if let Some(tpl) = field_str(&req.fields, "baton_tpl") {
+                baton.switch_template = tpl.to_string();
+            }
+            let val = serde_json::to_value(&baton).map_err(HubError::Json)?;
+            save_policy_doc(&state, "baton", val).await?;
+            let notice = "바통 정책을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
+            state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
+            notice
+        }
+        "save_programs" => {
+            let mut progs: ProgramsPolicy =
+                serde_json::from_value(read_policy_json(&state, "programs")?)
+                    .map_err(HubError::Json)?;
+            for (k, v) in progs.programs.iter_mut() {
+                if let Some(cmd_raw) = field_str(&req.fields, &format!("prog_cmd:{k}"))
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    let parts: Vec<Value> = cmd_raw
+                        .split_whitespace()
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    obj.insert("command".into(), Value::Array(parts));
+                }
+            }
+            let val = serde_json::to_value(&progs).map_err(HubError::Json)?;
+            save_policy_doc(&state, "programs", val).await?;
+            let notice = "프로그램 정책을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
+            state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
+            notice
+        }
+        "toggle_sync_target" => {
+            let target = req
+                .payload
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::bad_request("missing_target", "Missing target"))?;
+            let enabled = req
+                .payload
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| HubError::bad_request("missing_enabled", "Missing enabled"))?;
+            let mut map = HashMap::new();
+            map.insert(target.to_string(), enabled);
+            update_local_config_targets(&state, &map).await?;
+            format!("{target} 동기화를 {} 상태로 변경했습니다.", if enabled { "켜짐" } else { "꺼짐" })
+        }
+        "sync_dry_run" => {
+            let rep = execute_sync(&state, "dry-run", None).await?;
+            let total = rep.get("total").and_then(Value::as_i64).unwrap_or(0);
+            let changed = rep.get("changedCount").and_then(Value::as_i64).unwrap_or(0);
+            state.ui_cache.write().await.last_sync_report = Some(rep);
+            format!("미리보기 완료: {total}개 중 {changed}개 변경 예정")
+        }
+        "sync_apply" => {
+            let rep = execute_sync(&state, "apply", None).await?;
+            let changed = rep.get("changedCount").and_then(Value::as_i64).unwrap_or(0);
+            let bk = rep
+                .get("backupRoot")
+                .and_then(Value::as_str)
+                .map(|b| format!(" · 백업 {b}"))
+                .unwrap_or_default();
+            state.ui_cache.write().await.last_sync_report = Some(rep);
+            format!("적용 완료: {changed}개 반영{bk}")
+        }
+        "sync_restore" => {
+            let backup = req
+                .payload
+                .get("backup")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::bad_request("missing_backup", "Missing backup id"))?;
+            let res = execute_sync_restore(&state, backup).await?;
+            let cnt = res.get("restoredCount").and_then(Value::as_i64).unwrap_or(0);
+            let bid = res.get("backupId").and_then(Value::as_str).unwrap_or(backup);
+            format!("복원 완료: {cnt}개 파일 ({bid})")
+        }
+        "save_intro" => {
+            let content = field_str(&req.fields, "policy_intro_content")
+                .ok_or_else(|| HubError::bad_request("missing_content", "Missing intro content"))?;
+            save_policy_intro(&state, content).await?;
+            let notice = "부트 프롬프트(intro.md)를 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
+            state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
+            notice
+        }
+        "check_public" => {
+            let rep = execute_check_public(&state).await?;
+            let ok = rep.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let cnt = rep
+                .get("findings")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            state.ui_cache.write().await.last_check_public = Some(rep);
+            if ok {
+                "공개 안전 검사 통과 (0 findings)".to_string()
+            } else {
+                format!("공개 안전 검사 발견 {cnt}건")
+            }
+        }
+        "dismiss_saved" => {
+            state.ui_cache.write().await.last_saved_banner = None;
+            "알림을 닫았습니다.".to_string()
+        }
+        other => {
+            return Err(HubError::bad_request(
+                "unknown_ui_action",
+                format!("Unsupported UI action: {other}"),
+            )
+            .into());
+        }
+    };
+
+    let tab = normalize_tab(req.tab.as_deref());
+    let viewport = normalize_viewport(req.viewport.as_deref());
+    let runtime = normalize_runtime_opt(req.runtime.as_deref());
+    let auth = auth_meta_for(&state, &headers);
+    let tree = build_ui_tree(&state, tab, viewport, runtime, req.state, auth).await?;
+
+    Ok(Json(UiActionResponse {
+        ok: true,
+        message,
+        clear_keys,
+        tree,
+    }))
+}
