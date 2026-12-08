@@ -169,15 +169,72 @@ fn unwrap_numbered_choice(s: &str) -> &str {
     let t = s.trim();
     let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 {
-        let after = t[digits..].trim_start();
-        if let Some(inner) = after.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let rest = &t[digits..];
+        let trimmed_rest = rest.trim_start();
+        if let Some(inner) = trimmed_rest
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+        {
             let inner = inner.trim();
             if !inner.is_empty() {
                 return inner;
             }
         }
+        for sep in ["—", "-", ".", ")"] {
+            if let Some(tail) = trimmed_rest.strip_prefix(sep) {
+                let has_boundary = sep == ")"
+                    || rest.starts_with(char::is_whitespace)
+                    || tail.starts_with(char::is_whitespace);
+                if has_boundary {
+                    let cleaned = tail.trim();
+                    if !cleaned.is_empty() {
+                        return cleaned;
+                    }
+                }
+            }
+        }
     }
     t
+}
+
+fn collapse_single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_conclusion_fragment(s: &str) -> String {
+    let mut cur = s.trim();
+    for _ in 0..3 {
+        let next = unwrap_numbered_choice(strip_etc_prefix(strip_part_key_prefix(cur)));
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    collapse_single_line(cur)
+}
+
+fn extract_clean_conclusion_picks(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut items: Vec<String> = Vec::new();
+    let mut extra_notes: Vec<String> = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("[o-mode ") && line.contains("] 답변") {
+            continue;
+        }
+        if let Some(note) = line
+            .strip_prefix("추가 지시:")
+            .or_else(|| line.strip_prefix("추가 지시 :"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra_notes.push(collapse_single_line(note));
+            continue;
+        }
+        let cleaned = clean_conclusion_fragment(line);
+        if !cleaned.is_empty() && !items.contains(&cleaned) {
+            items.push(cleaned);
+        }
+    }
+    (items, extra_notes)
 }
 
 fn summarize_doc_last_answer(la: &Value) -> String {
@@ -189,26 +246,7 @@ fn summarize_doc_last_answer(la: &Value) -> String {
         .filter(|s| !s.is_empty());
 
     if let Some(txt) = raw {
-        let mut items: Vec<String> = Vec::new();
-        let mut extra_notes: Vec<String> = Vec::new();
-        for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if line.starts_with("[o-mode ") && line.contains("] 답변") {
-                continue;
-            }
-            if let Some(note) = line
-                .strip_prefix("추가 지시:")
-                .or_else(|| line.strip_prefix("추가 지시 :"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                extra_notes.push(note.to_string());
-                continue;
-            }
-            let cleaned = unwrap_numbered_choice(strip_etc_prefix(strip_part_key_prefix(line)));
-            if !cleaned.is_empty() && !items.iter().any(|existing| existing == cleaned) {
-                items.push(cleaned.to_string());
-            }
-        }
+        let (items, extra_notes) = extract_clean_conclusion_picks(txt);
         if !items.is_empty() {
             return items.join(" · ");
         }
@@ -218,7 +256,7 @@ fn summarize_doc_last_answer(la: &Value) -> String {
     }
 
     let fallback = resolve_choice_label(la, &[]);
-    strip_etc_prefix(&fallback).to_string()
+    clean_conclusion_fragment(&fallback)
 }
 
 fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
@@ -241,7 +279,7 @@ fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_bare_choice_label(s))
     {
-        return lbl.to_string();
+        return unwrap_numbered_choice(lbl).to_string();
     }
     if let Some(c) = ans.get("choice").and_then(Value::as_i64)
         && let Ok(idx) = usize::try_from(c - 1)
@@ -255,15 +293,88 @@ fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return lbl.to_string();
+        return unwrap_numbered_choice(lbl).to_string();
     }
     if let Some(c) = ans.get("choice").and_then(Value::as_i64) {
         return format!("{c}번");
     }
     if let Some(s) = ans.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return s.to_string();
+        return unwrap_numbered_choice(s).to_string();
     }
     String::new()
+}
+
+/// Normalizes `q.answer.parts` from either JSON Object (`{"D1": {...}}`)
+/// or JSON Array (`[{"key": "D1", ...}]`, as stored by `POST /api/v1/docs/answer`)
+/// into ordered `(part_id, resolved_label)` pairs.
+fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
+    let Some(raw_parts) = q.answer.as_ref().and_then(|a| a.get("parts")) else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(String, &Value)> = Vec::new();
+    match raw_parts {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let pid = k.trim();
+                if !pid.is_empty() {
+                    entries.push((pid.to_string(), v));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                let pid = v
+                    .get("key")
+                    .or_else(|| v.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("p{}", i + 1));
+                entries.push((pid, v));
+            }
+        }
+        _ => return Vec::new(),
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let mut part_order: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
+        for (i, p) in p_arr.iter().enumerate() {
+            let pid = p
+                .get("id")
+                .or_else(|| p.get("key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("p{}", i + 1));
+            part_order.push((pid, extract_opt_labels(p.get("opts"))));
+        }
+    }
+    for (pid, _) in &entries {
+        if !part_order.iter().any(|(k, _)| k.eq_ignore_ascii_case(pid)) {
+            part_order.push((pid.clone(), Vec::new()));
+        }
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (pid, opts) in part_order {
+        let Some((actual_pid, p_ans)) = entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&pid))
+        else {
+            continue;
+        };
+        let chosen = resolve_choice_label(p_ans, &opts);
+        if !chosen.is_empty() {
+            out.push((actual_pid.clone(), chosen));
+        }
+    }
+    out
 }
 
 fn doc_link_btn(key: &str, doc: &str) -> UiNode {
@@ -318,14 +429,7 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
     // Count expanded decision log rows for accurate badge
     let log_total: usize = answered_list
         .iter()
-        .map(|q| {
-            q.answer
-                .as_ref()
-                .and_then(|a| a.get("parts"))
-                .and_then(Value::as_object)
-                .map(|m| m.len().max(1))
-                .unwrap_or(1)
-        })
+        .map(|q| extract_answer_parts(q).len().max(1))
         .sum();
 
     let seg = UiNode::Stack {
@@ -414,40 +518,10 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                 .unwrap_or_else(|| format!("Q{}", q.id));
             let iss_bit = q.issue.map(|n| format!(" · #{n}")).unwrap_or_default();
 
-            let ans_parts = q
-                .answer
-                .as_ref()
-                .and_then(|a| a.get("parts"))
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty());
+            let ans_parts = extract_answer_parts(q);
 
-            if let Some(parts_map) = ans_parts {
-                // Build ordered part list from q.parts when present
-                let mut part_order: Vec<(String, Vec<String>)> = Vec::new();
-                if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
-                    for (i, p) in p_arr.iter().enumerate() {
-                        let pid = p
-                            .get("id")
-                            .or_else(|| p.get("key"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("p{}", i + 1));
-                        part_order.push((pid, extract_opt_labels(p.get("opts"))));
-                    }
-                }
-                for pid in parts_map.keys() {
-                    if !part_order.iter().any(|(k, _)| k == pid) {
-                        part_order.push((pid.clone(), vec![]));
-                    }
-                }
-                for (idx, (pid, opts)) in part_order.into_iter().enumerate() {
-                    let Some(p_ans) = parts_map.get(&pid) else {
-                        continue;
-                    };
-                    let chosen = resolve_choice_label(p_ans, &opts);
-                    if chosen.is_empty() {
-                        continue;
-                    }
+            if !ans_parts.is_empty() {
+                for (idx, (pid, chosen)) in ans_parts.into_iter().enumerate() {
                     let meta_txt = format!("{id_prefix} {pid}{iss_bit} · {time_s}");
                     let hay = format!("{chosen} {meta_txt} Q{} {}", q.id, q.text).to_ascii_lowercase();
                     rows.push(LogRow {
@@ -2168,13 +2242,16 @@ fn doc_conclusion_line(
                 if let Some(ref sm) = t.summary
                     && !sm.trim().is_empty()
                 {
-                    return (format!("해결: {}", truncate(sm.trim(), 84)), false);
+                    return (format!("해결: {}", truncate(&collapse_single_line(sm), 84)), false);
                 }
             }
             if let Some(last) = iss.done.last()
                 && !last.text.trim().is_empty()
             {
-                return (format!("해결: {}", truncate(last.text.trim(), 84)), false);
+                return (
+                    format!("해결: {}", truncate(&collapse_single_line(&last.text), 84)),
+                    false,
+                );
             }
         }
         if let Some(sm) = d
@@ -2184,7 +2261,7 @@ fn doc_conclusion_line(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return (format!("해결: {}", truncate(sm, 84)), false);
+            return (format!("해결: {}", truncate(&collapse_single_line(sm), 84)), false);
         }
         if let Some(la) = d.last_answer.as_ref() {
             let txt = summarize_doc_last_answer(la);
@@ -2206,37 +2283,23 @@ fn doc_conclusion_line(
     let mut picks: Vec<String> = Vec::new();
     for q in all_questions {
         if q.status != "open" && question_matches_doc(q, d) {
-            if let Some(parts_map) = q
-                .answer
-                .as_ref()
-                .and_then(|a| a.get("parts"))
-                .and_then(Value::as_object)
-                .filter(|m| !m.is_empty())
-            {
-                let mut opts_by_pid: HashMap<String, Vec<String>> = HashMap::new();
-                if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
-                    for (i, p) in p_arr.iter().enumerate() {
-                        let pid = p
-                            .get("id")
-                            .or_else(|| p.get("key"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("p{}", i + 1));
-                        opts_by_pid.insert(pid, extract_opt_labels(p.get("opts")));
-                    }
-                }
-                for (pid, p_ans) in parts_map {
-                    let opts = opts_by_pid.get(pid).map(Vec::as_slice).unwrap_or(&[]);
-                    let lbl = resolve_choice_label(p_ans, opts);
+            let parts = extract_answer_parts(q);
+            if !parts.is_empty() {
+                for (_, raw_lbl) in parts {
+                    let lbl = clean_conclusion_fragment(&raw_lbl);
                     if !lbl.is_empty() && !picks.contains(&lbl) {
                         picks.push(lbl);
                     }
                 }
             } else if let Some(ref ans) = q.answer {
                 let opts = extract_opt_labels(q.opts.as_ref());
-                let lbl = resolve_choice_label(ans, &opts);
-                if !lbl.is_empty() && !picks.contains(&lbl) {
-                    picks.push(lbl);
+                let raw_lbl = resolve_choice_label(ans, &opts);
+                let (items, extra_notes) = extract_clean_conclusion_picks(&raw_lbl);
+                let chosen = if !items.is_empty() { items } else { extra_notes };
+                for lbl in chosen {
+                    if !lbl.is_empty() && !picks.contains(&lbl) {
+                        picks.push(lbl);
+                    }
                 }
             }
         }
@@ -2288,19 +2351,22 @@ fn render_m6_doc_row(
     } else {
         d.id.clone().unwrap_or_default()
     };
-    let doc_id = d
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| short_doc_label(&doc_ref));
-    let title = d
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&doc_ref);
+    let doc_id = collapse_single_line(
+        &d.id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| short_doc_label(&doc_ref)),
+    );
+    let title = collapse_single_line(
+        d.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&doc_ref),
+    );
+    let clean_line2 = collapse_single_line(line2);
     let url = format!("/doc?p={}", pct_encode_query(&doc_ref));
     let mmdd = kst_mm_dd(doc_timestamp_str(d));
 
@@ -2309,7 +2375,7 @@ fn render_m6_doc_row(
             "m6_dr:{}:{doc_ref}",
             if is_conc { "conc" } else { "plain" }
         )),
-        label: format!("{doc_id}\t{title}\n{line2}"),
+        label: format!("{doc_id}\t{title}\n{clean_line2}"),
         variant: Some("ghost".to_string()),
         size: Some("md".to_string()),
         pressed: false,

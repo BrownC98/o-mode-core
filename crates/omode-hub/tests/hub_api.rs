@@ -3576,8 +3576,6 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
         ".ix-card",
         ".ix-hd",
         ".ix-l1",
-        ".ix-l3",
-        ".ix-lanes",
         ".sg",
         ".tl",
         ".tl .nd",
@@ -3589,7 +3587,6 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
         ".ox-stp",
         ".ox-sl",
         ".ix-swim",
-        ".ix-sec",
         "renderMock005Node",
     ] {
         assert!(html.contains(needle), "console.html missing MOCK-005 v3 rule/hook `{needle}`");
@@ -5010,6 +5007,202 @@ async fn hub_api_mock006_v3_review_fixes_regression() {
     assert!(
         doc_rpt_s.contains("\"key\":\"m6_empty\"") && doc_rpt_s.contains("조건에 맞는 문서가 없습니다."),
         "0 filtered docs must render empty state even when review queue is non-empty: {doc_rpt_s}"
+    );
+}
+
+#[tokio::test]
+async fn hub_api_mock006_v3_array_answer_parts_questions_log_and_docs_conclusion() {
+    let tok = "mock006-arr-parts-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    let doc_path = "/path/to/MOCK-005-omode-issues-ux.html";
+
+    // 1. Seed MOCK-005 doc + 2-part (D1, D2) open question linked to MOCK-005
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": doc_path,
+            "id": "MOCK-005",
+            "kind": "mockup",
+            "title": "이슈 탭 UX 개선",
+            "state": "review",
+            "open": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, q_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "[MOCK-005] D1/D2 결정 요청",
+            "from": "herdr://wsl/t15k",
+            "doc": doc_path,
+            "issue": 135,
+            "parts": [
+                { "id": "D1", "text": "기본 카드 밀도", "opts": ["1안 — 간략 기본", "2안 — 자세히 기본"], "rec": 1 },
+                { "id": "D2", "text": "묶기 기준", "opts": ["1안 — 상태별", "2안 — 프로젝트별"], "rec": 2 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_res["id"].as_i64().unwrap();
+
+    // 2. Submit via POST /api/v1/docs/answer with D1 numbered choice + D2 custom text
+    let (st, ans_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some(tok),
+        Some(json!({
+            "path": doc_path,
+            "doc_id": "MOCK-005",
+            "text": "[o-mode MOCK-005] 답변\nD1: 1 (1안 — 간략 기본)\nD2: 기타 — 프로젝트별 정렬 + 접기\n추가 지시: 모바일 여백 축소",
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let resolved = ans_res["resolved_questions"].as_array().unwrap();
+    assert_eq!(resolved.len(), 1, "expected 1 linked question auto-resolved: {ans_res}");
+
+    // Confirm stored answer.parts is a JSON Array (production shape from POST /api/v1/docs/answer)
+    let (st, qs_list) = send_json(&app, Method::GET, "/api/v1/questions", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let q_item = qs_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["id"].as_i64() == Some(qid))
+        .expect("question present");
+    assert!(
+        q_item["answer"]["parts"].is_array(),
+        "POST /api/v1/docs/answer must store answer.parts as JSON Array: {q_item}"
+    );
+    assert_eq!(q_item["answer"]["parts"].as_array().unwrap().len(), 2);
+
+    // 3. Questions tab decision log (q_filter=log) must emit 2 separate per-part rows (D1 & D2)
+    let log_state = serde_json::to_string(&json!({ "q_filter": "log" })).unwrap();
+    let (st, q_log_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=questions&viewport=compact&state={}",
+            urlencoding_simple(&log_state)
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let q_log_s = serde_json::to_string(&q_log_tree["body"]).unwrap();
+    assert!(
+        q_log_s.contains("결정 기록 2"),
+        "decision log badge must count 2 array parts: {q_log_s}"
+    );
+    assert!(
+        q_log_s.contains(&format!("\"key\":\"m6_lr:{qid}:0\"")),
+        "decision log must emit first per-part row: {q_log_s}"
+    );
+    assert!(
+        q_log_s.contains(&format!("\"key\":\"m6_lr:{qid}:1\"")),
+        "decision log must emit second per-part row: {q_log_s}"
+    );
+    assert!(
+        q_log_s.contains("MOCK-005 D1 · #135") && q_log_s.contains("1안 — 간략 기본"),
+        "D1 row must show unwrapped choice & part id: {q_log_s}"
+    );
+    assert!(
+        q_log_s.contains("MOCK-005 D2 · #135") && q_log_s.contains("프로젝트별 정렬 + 접기"),
+        "D2 row must show custom answer & part id: {q_log_s}"
+    );
+
+    // 4. Finalize doc (open: 0, state: final) and verify Docs tab conclusion row derives from Array answer.parts
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": doc_path,
+            "id": "MOCK-005",
+            "kind": "mockup",
+            "title": "이슈 탭 UX 개선",
+            "state": "final",
+            "open": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Docs tab conclusion row must emit a single-line summary containing BOTH D1 & D2 with no \n and no '기타 — '
+    let (st, docs_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    fn find_node_by_key<'a>(node: &'a Value, target: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(target) {
+            return Some(node);
+        }
+        for field in ["children", "header_extra", "summary"] {
+            if let Some(arr) = node.get(field).and_then(Value::as_array) {
+                for ch in arr {
+                    if let Some(found) = find_node_by_key(ch, target) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    let doc_key = format!("m6_dr:conc:{doc_path}");
+    let doc_row = find_node_by_key(&docs_tree["body"], &doc_key)
+        .unwrap_or_else(|| panic!("missing conclusion doc row `{doc_key}` in {}", docs_tree["body"]));
+    let label = doc_row["label"].as_str().unwrap();
+    let lines: Vec<&str> = label.split('\n').collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "m6_dr label must have exactly 1 header line + 1 single-line conclusion (no extra \\n): {label:?}"
+    );
+    let conc = lines[1];
+    assert!(
+        conc.starts_with("확정: "),
+        "conclusion must start with 확정: prefix: {conc:?}"
+    );
+    assert!(
+        conc.contains("1안 — 간략 기본"),
+        "conclusion must include D1 choice: {conc:?}"
+    );
+    assert!(
+        conc.contains("프로젝트별 정렬 + 접기"),
+        "conclusion must include D2 custom choice: {conc:?}"
+    );
+    assert!(
+        !conc.contains("기타 — "),
+        "conclusion must strip 기타 — prefix: {conc:?}"
+    );
+    assert!(
+        !conc.contains("D1: 1 ("),
+        "conclusion must strip raw D1: 1 (...) prefix: {conc:?}"
+    );
+    assert!(
+        !conc.contains("[o-mode "),
+        "conclusion must strip [o-mode ...] header: {conc:?}"
     );
 }
 
