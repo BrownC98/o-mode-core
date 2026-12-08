@@ -1,0 +1,12 @@
+node_modules/
+.state/
+*.db
+*.db-shm
+*.db-wal
+*.bak
+.env
+.env.*
+local.json
+*.local.json
+backups/
+.DS_Store

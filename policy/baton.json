@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "cursorRedirect": "grok",
+  "targetProvider": "grok",
+  "targetProfile": "Grok Build",
+  "legacyDrainProviders": ["cursor"],
+  "defaultModel": "gemini-4-neon",
+  "defaultEffort": "high",
+  "defaultFallback": "gemini-4-neon-high",
+  "retryMinutes": 15,
+  "fallbackHours": 5,
+  "table": [
+    {
+      "match": { "label": { "key": "o-mode.role", "value": "UI/UX 설계" } },
+      "model": "claude-opus-5-5",
+      "thinkingOptionId": "medium"
+    },
+    {
+      "match": { "label": { "key": "o-mode.job", "value": "designer" } },
+      "model": "claude-opus-5-5",
+      "thinkingOptionId": "medium"
+    },
+    {
+      "match": { "model": "claude-opus-5-5" },
+      "model": "gemini-4-neon",
+      "thinkingOptionId": "high"
+    },
+    {
+      "match": { "model": "claude-fable-5-2" },
+      "model": "gemini-4-neon",
+      "thinkingOptionId": "high"
+    },
+    {
+      "match": {},
+      "model": "gemini-4-neon",
+      "thinkingOptionId": "high"
+    }
+  ],
+  "herdrRules": {
+    "claude": {
+      "to": "grok",
+      "model": "gemini-4-neon-high",
+      "fallback": "gemini-4-neon-high",
+      "group": true
+    }
+  },
+  "orcaRules": {
+    "claude": {
+      "to": "grok",
+      "model": "gemini-4-neon-high",
+      "fallback": "gemini-4-neon-high",
+      "group": true
+    }
+  },
+  "switchTemplate": "Role: {label:o-mode.role}\nYou replace agent {oldAgentId} (provider session {oldSessionId}; Claude usage limit, resets {reset}). Read that agent's history and continue its work. Continue this seat with the same role, title, and parent, and do not spawn a replacement or parallel agent for it."
+}

@@ -1,0 +1,20 @@
+{
+  "name": "o-mode-core",
+  "version": "0.1.0",
+  "description": "Unified o-mode single source of truth (policy, sync adapters, and Dockerized hub for Herdr, Paseo, Loom, Orca)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "omode-sync": "./bin/omode-sync.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check:public": "node scripts/check-public-safe.mjs",
+    "sync:dry": "node bin/omode-sync.mjs --dry-run",
+    "sync:apply": "node bin/omode-sync.mjs --apply",
+    "sync:check": "node bin/omode-sync.mjs --check"
+  }
+}

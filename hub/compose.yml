@@ -1,0 +1,26 @@
+services:
+  omode-hub:
+    build:
+      context: ..
+      dockerfile: hub/Dockerfile
+    container_name: omode-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:47721:47721"
+    environment:
+      OMODE_HUB_HOST: "0.0.0.0"
+      OMODE_HUB_PORT: "47721"
+      OMODE_DATA_DIR: "/data"
+      OMODE_HUB_TOKEN: "${OMODE_HUB_TOKEN:-}"
+    volumes:
+      - omode_hub_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:47721/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  omode_hub_data:
+    driver: local

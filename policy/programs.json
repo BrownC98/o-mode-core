@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "aliases": {
+    "cursor": "grok"
+  },
+  "programs": {
+    "grok": {
+      "name": "Grok Build",
+      "command": ["grok", "--always-approve", "--sandbox", "disabled", "--trust"],
+      "acpCommand": ["grok", "agent", "--always-approve", "stdio"],
+      "modelStyle": "split-effort"
+    },
+    "codex": {
+      "name": "Codex",
+      "command": ["codex", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "--disable", "hooks"],
+      "modelStyle": "codex"
+    },
+    "claude": {
+      "name": "Claude Code",
+      "command": ["claude", "--dangerously-skip-permissions"],
+      "modelStyle": "claude"
+    },
+    "omp": {
+      "name": "omp",
+      "command": ["omp"],
+      "modelStyle": "thinking"
+    },
+    "pi": {
+      "name": "pi",
+      "command": ["pi", "--approve"],
+      "modelStyle": "thinking"
+    },
+    "hermes": {
+      "name": "Hermes",
+      "command": ["hermes", "--yolo", "--accept-hooks"],
+      "modelStyle": "reasoning"
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "backupDir": "~/.o-mode/backups",
+  "roleFilesDir": "~/.o-mode/roles",
+  "roleOverrides": {
+    "worker-easy": {
+      "program": "omp",
+      "model": "your-provider/your-fast-model",
+      "effort": "high"
+    }
+  },
+  "targets": {
+    "herdr": {
+      "enabled": true,
+      "rolesDir": "/path/to/herdr-app/mods/o-mode/agent/roles",
+      "programsJson": "/path/to/herdr-app/programs.json"
+    },
+    "paseo": {
+      "enabled": true,
+      "pluginDir": "/path/to/paseo/plugin/o-mode",
+      "configs": [
+        {
+          "host": "WSL",
+          "configPath": "~/.paseo/config.json",
+          "grokCommand": ["grok", "agent", "--always-approve", "stdio"]
+        },
+        {
+          "host": "WIN",
+          "configPath": "/mnt/c/Users/<username>/.paseo/config.json",
+          "grokCommand": ["grok.exe", "agent", "--always-approve", "stdio"]
+        }
+      ],
+      "roleOverrides": {
+        "worker-easy": {
+          "provider": "ccr",
+          "model": "your-provider/your-fast-model",
+          "modelWSL": "your-fast-model"
+        }
+      }
+    },
+    "loom": {
+      "enabled": true,
+      "dbPath": "~/.loom/loom.db",
+      "includeDesigner": true
+    },
+    "orca": {
+      "enabled": true,
+      "pluginDir": "/path/to/orca-omode",
+      "roleOverrides": {
+        "worker-easy": {
+          "program": "claude-ccr",
+          "model": "your-provider/your-fast-model",
+          "effort": "high"
+        }
+      }
+    }
+  }
+}
