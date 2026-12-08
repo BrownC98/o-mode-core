@@ -3543,3 +3543,229 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     assert!(html.contains("관리 · 설정"));
 }
 
+#[tokio::test]
+async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
+    let tok = "mock005-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    // 1. Verify /console embeds verbatim MOCK-005 v3 CSS & 1:1 markup hooks
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        ".ix-card",
+        ".ix-hd",
+        ".ix-l1",
+        ".ix-l3",
+        ".ix-lanes",
+        ".sg",
+        ".tl",
+        ".tl .nd",
+        ".tl-pb",
+        ".tl-par",
+        "@container (min-width:520px)",
+        ".ox-td",
+        ".ox-live",
+        ".ox-stp",
+        ".ox-sl",
+        ".ix-swim",
+        ".ix-sec",
+        "renderMock005Node",
+    ] {
+        assert!(html.contains(needle), "console.html missing MOCK-005 v3 rule/hook `{needle}`");
+    }
+
+    // 2. Seed agent + issue with done fold, parallel errored/asking todos, sub-steps, remaining todo, open question
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({
+            "uri": "herdr://wsl/t201",
+            "role": "worker-high",
+            "status": "working",
+            "project": "/path/to/o-mode-core"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({
+            "id": 201,
+            "title": "o-mode-core MOCK-005 v3 parity issue",
+            "by": "herdr://wsl/t201"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 4 done todos -> triggers fold (>3 on wide)
+    for idx in 1..=4 {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/201/todos",
+            Some(tok),
+            Some(json!({
+                "text": format!("Done task {idx}"),
+                "state": "done",
+                "agent": "herdr://wsl/t201",
+                "phase": format!("단계{idx}"),
+                "summary": format!("Summary {idx}"),
+                "evidence": { "commit": format!("abc000{idx}"), "tests": "cargo test PASS 10/10" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Active #5: errored with sub-steps + raw command that must NOT leak
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/201/todos",
+        Some(tok),
+        Some(json!({
+            "text": "Errored parallel worker task",
+            "state": "doing",
+            "agent": "herdr://wsl/t201",
+            "phase": "리뷰 반영",
+            "progress_note": "Run secret-cli --token xyz",
+            "steps": [
+                { "id": "s1", "text": "스텝 1", "done": true, "at": "2026-12-08T08:00:00Z" },
+                { "id": "s2", "text": "스텝 2", "done": false, "at": "2026-12-08T08:05:00Z" }
+            ],
+            "evidence": {
+                "worktree": "/path/to/201-retry",
+                "files_changed": 3,
+                "error_reason": "StopFailure: rate_limit",
+                "last_tool": "Bash secret-tool --dump"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Active #6: ask state linked to open question
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/201/todos",
+        Some(tok),
+        Some(json!({
+            "text": "Waiting for user answer",
+            "state": "ask",
+            "agent": "herdr://wsl/t201",
+            "phase": "사용자 확인"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, q_created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "승인 범위 확인",
+            "from": "herdr://wsl/t201",
+            "issue": 201,
+            "todo": 6,
+            "opts": ["승인", "수정"],
+            "rec": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_created["id"].as_i64().unwrap();
+
+    // Remaining #7
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/201/todos",
+        Some(tok),
+        Some(json!({
+            "text": "Deploy after review",
+            "state": "todo",
+            "agent": "herdr://wsl/t201",
+            "phase": "배포"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. Wide Kanban (default board) emits unified .ix-swim 3-col grid + project dedup
+    let (st, kanban_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=wide",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let kanban_s = serde_json::to_string(&kanban_tree["body"]).unwrap();
+    assert!(kanban_s.contains("\"key\":\"ix_swim\""), "wide board must emit unified ix_swim grid");
+    assert!(kanban_s.contains("\"columns\":3"), "ix_swim must keep columns=3");
+    assert!(kanban_s.contains("\"key\":\"swim_sh:att\""), "ix_swim must emit sticky column headers");
+    assert!(kanban_s.contains("\"key\":\"swim_lh:o-mode-core\""), "ix_swim must emit project lane header");
+    assert!(kanban_s.contains("\"key\":\"swim_cell:o-mode-core:att\""), "ix_swim must emit cell containers");
+
+    // 4. Expanded issue (errored auto-opens) emits .sg, .tl, .tl_done_fold, .tl_pb, .tl_par, .ox_live, .step, Korean warnings + CTAs, and NO raw command leak
+    assert!(kanban_s.contains("\"key\":\"sg\""), "expanded card must emit dynamic stage strip sg");
+    assert!(kanban_s.contains("\"key\":\"tl\""), "expanded card must emit chronological timeline tl");
+    assert!(kanban_s.contains("\"key\":\"tl_done_fold:201\""), "expected >3 done fold key");
+    assert!(kanban_s.contains("\"key\":\"tl_pb:201\""), "expected parallel execution box tl_pb");
+    assert!(kanban_s.contains("\"key\":\"tl_par:201\""), "expected parallel fork rail tl_par");
+    assert!(kanban_s.contains("\"key\":\"ox_live\""), "expected flat ox_live strip");
+    assert!(kanban_s.contains("\"key\":\"step:201:5:1/2\""), "expected sub-steps collapsible with done/total");
+    assert!(kanban_s.contains("\"key\":\"tl_rem_hd:201\""), "expected remaining header in timeline");
+    assert!(kanban_s.contains("\"key\":\"tl_todo:201:7\""), "expected individual remaining node in timeline");
+    assert!(kanban_s.contains("터미널 열기"), "errored TODO must include 터미널 열기 CTA");
+    assert!(kanban_s.contains(&format!("질문 열기 · Q{qid}")), "ask TODO must include 질문 열기 · Qn CTA");
+    assert!(kanban_s.contains("에서 멈췄습니다"), "errored TODO must show Korean stop message");
+    assert!(!kanban_s.contains("secret-cli"), "must never leak progress_note raw command");
+    assert!(!kanban_s.contains("secret-tool"), "must never leak evidence.last_tool raw command");
+
+    // 5. Project deduplication: inside sec:p:o-mode-core, issue card's ix_pj must omit o-mode-core (no ix_pj_item)
+    let list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_sort%22%3A%22proj%22%7D";
+    let (st, list_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={list_state}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list_s = serde_json::to_string(&list_tree["body"]).unwrap();
+    assert!(list_s.contains("\"key\":\"sec:p:o-mode-core\""), "expected project section sec:p:o-mode-core");
+    assert!(!list_s.contains("\"key\":\"ix_pj_item\""), "single-project card inside its own project group must not duplicate project chip");
+    assert!(list_s.contains("\"key\":\"ix_pj_loc\""), "project chip keeps location label (WSL)");
+}
+
+

@@ -41,9 +41,23 @@
   --wt-bd: rgba(195, 139, 43, 0.45);
   --font: "Pretendard", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
   --mono: "JetBrains Mono", Consolas, "D2Coding", monospace;
+  /* MOCK-005 v3 .pv-dark tokens (aliasing existing :root where identical) */
+  --c-bg: var(--bg);
+  --c-card: var(--card);
+  --c-sub: var(--sub);
+  --c-line: #363a40;
+  --c-fg: var(--fg);
+  --c-mute: #a3a5a8;
+  --c-working: var(--working);
+  --c-blocked: var(--blocked);
+  --c-done: var(--done);
+  --c-acc: var(--acc);
+  --c-warn: #e3b341;
+  --c-bad: var(--blocked);
+  --c-info: #8db8e4;
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font: 13.5px/1.45 var(--font); font-variant-numeric: tabular-nums; overflow-x: hidden; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font: 13.5px/1.45 var(--font); font-variant-numeric: tabular-nums; overflow-x: clip; }
 h1, h2, h3, p, dl, dd, dt { margin: 0; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
@@ -128,41 +142,172 @@ button { cursor: pointer; }
 .s-col-sum { padding: 6px 11px 9px; display: grid; gap: 4px; border-top: 1px solid var(--line-s); }
 .s-col-bd { padding: 8px 10px 10px; display: grid; gap: 7px; border-top: 1px solid var(--line-s); }
 
-/* MOCK-005 Issue Card 2-line header */
-.s-col[data-node-key^="issue:"] { border-radius: 9px; background: var(--card); }
-.s-col[data-node-key^="issue:"].tone-bad { border-color: var(--bad-bd); }
-.s-col[data-node-key^="issue:"].tone-warn { border-color: var(--warn-bd); }
-.s-col[data-node-key^="issue:"] > .s-col-hd { padding: 8px 11px 7px; }
-.ix-hd-btn { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 100%; background: none; border: 0; padding: 0; text-align: left; color: var(--fg); }
-.ix-hd-top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; flex-wrap: wrap; }
-.ix-hd-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--mute); }
-.ix-hd-dot.tone-bad { background: var(--blocked); }
-.ix-hd-dot.tone-warn { background: var(--working); }
-.ix-hd-dot.tone-ok { background: var(--done); }
-.ix-hd-id { font: 600 11.5px var(--mono); color: var(--mute); }
-.ix-hd-right { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.ix-hd-ttl { font-size: 13.5px; font-weight: 700; color: var(--fg); line-height: 1.38; overflow-wrap: anywhere; }
-
-/* MOCK-005 Project Section Header (flat, borderless) */
-.s-col[data-node-key^="sec:"] { background: transparent; border: 0; border-radius: 0; overflow: visible; }
-.s-col[data-node-key^="sec:"] > .s-col-hd { padding: 2px 2px 6px; border-bottom: 1px solid var(--line-s); }
-.s-col[data-node-key^="sec:"] > .s-col-hd:hover { background: transparent; }
-.s-col[data-node-key^="sec:"] > .s-col-bd { border-top: 0; padding: 7px 0 0; gap: 7px; }
-
-/* MOCK-005 4-column Fleet Summary Bar */
-.s-grid[data-node-key="issues_fleet"] { gap: 5px; }
-.s-btn.v-fleet { width: 100%; min-height: 30px; padding: 4px 5px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--mute); font-size: 11.5px; font-weight: 500; gap: 4px; }
-.s-btn.v-fleet:hover:not(:disabled) { border-color: #494f59; color: var(--fg); }
-.s-btn.v-fleet[aria-pressed="true"] { background: var(--sel); border-color: #6b7280; color: var(--fg); font-weight: 700; }
-.s-btn.v-fleet.tone-bad:not([aria-pressed="true"]) { border-color: var(--bad-bd); background: var(--bad-bg); color: var(--bad-fg); }
-.s-btn.v-fleet.tone-ok:not([aria-pressed="true"]) { border-color: var(--line); background: var(--card); color: var(--mute); }
-.s-btn.v-fleet .s-btn-b { font: 700 11.5px var(--mono); opacity: 1; }
-
-/* MOCK-005 Segmented Control Group */
-.s-stack[data-node-key^="seg_"] { background: var(--card); border: 1px solid var(--line); border-radius: 7px; padding: 2px; gap: 2px; flex: 0 0 auto; }
-.s-btn.v-seg { min-height: 24px; padding: 0 8px; border: 0; border-radius: 5px; background: transparent; color: var(--mute); font-size: 11.5px; font-weight: 500; }
-.s-btn.v-seg:hover:not(:disabled) { color: var(--fg); background: rgba(255, 255, 255, 0.04); }
-.s-btn.v-seg[aria-pressed="true"] { background: var(--sel); color: var(--fg); font-weight: 700; border: 0; }
+/* ===== MOCK-005 v3 Verbatim CSS (1:1 from MOCK-005-omode-issues-ux.html) ===== */
+.ox{display:grid;gap:8px;min-width:0}
+.ox ul,.ox ol{padding-left:0}.ox li{margin-top:0}.ox p{margin:0}
+.ox button{font-family:inherit;touch-action:manipulation}
+.ox :focus-visible{outline:2px solid var(--c-acc);outline-offset:2px}
+.ox ::selection{background:color-mix(in srgb,var(--c-acc) 35%,transparent)}
+.ox-seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--c-sub)}
+.ox-seg button{flex:1;height:26px;border:1px solid transparent;border-radius:5px;background:none;color:var(--c-mute);font-size:12px;cursor:pointer;padding:0 10px;white-space:nowrap}
+.ox-seg button:hover{color:var(--c-fg)}
+.ox-seg button[aria-pressed=true]{background:var(--c-card);border-color:var(--c-line);color:var(--c-fg);font-weight:600}
+.ox-tb{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ox-tb input{flex:1 1 110px;min-width:0;height:28px;padding:0 9px;border-radius:6px;border:1px solid var(--c-line);background:var(--c-card);color:var(--c-fg);font:12.5px inherit;caret-color:var(--c-acc)}
+.ox-tb input::placeholder{color:var(--c-mute)}
+.ox-tb select{height:28px;border-radius:6px;border:1px solid var(--c-line);background:var(--c-card);color:var(--c-fg);font-size:12px;padding:0 6px}
+.ox-btn{height:24px;padding:0 9px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-sub);color:var(--c-fg);font-size:11.5px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center}
+.ox-btn:hover{border-color:var(--c-acc)}
+.ox-btn.pri{background:var(--c-acc);border-color:var(--c-acc);color:var(--c-bg);font-weight:600}
+.ox-tb .ox-btn{height:28px;border-radius:6px;font-size:12px}
+.ox-tb .ox-btn[aria-pressed=true]{background:var(--c-fg);color:var(--c-bg);border-color:var(--c-fg);font-weight:600}
+.ox-hint{font-size:11.5px;color:var(--c-mute)}
+.ox-ph{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:700;color:var(--c-working);border:1px solid color-mix(in srgb,var(--c-working) 50%,transparent);white-space:nowrap}
+.ox-hp{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.ox-hp.act{color:var(--c-done);background:color-mix(in srgb,var(--c-done) 15%,transparent)}
+.ox-hp.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 17%,transparent)}
+.ox-hp.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 16%,transparent)}
+.ox-hp.wait,.ox-hp.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
+.ox-hp.err{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 16%,transparent)}
+.ox-td{display:grid;gap:5px;padding:8px 9px;border-radius:7px;border:1px solid var(--c-line);background:var(--c-bg);min-width:0;align-content:start}
+.ox-td.doing{border-color:color-mix(in srgb,var(--c-working) 55%,transparent)}
+.ox-td.ask{border-color:color-mix(in srgb,var(--c-blocked) 55%,transparent)}
+.ox-td.stl{border-color:color-mix(in srgb,var(--c-warn) 70%,transparent)}
+.ox-td.idl,.ox-td.err{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent)}
+.ox-tdh{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
+.ox-bd{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+.ox-bd.doing{color:var(--c-working);background:color-mix(in srgb,var(--c-working) 16%,transparent)}
+.ox-bd.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 15%,transparent)}
+.ox-n{font:700 11px "JetBrains Mono",Consolas,monospace;color:var(--c-mute)}
+.ox-who{display:inline-flex;align-items:stretch;border:1px solid var(--c-line);border-radius:5px;background:var(--c-card);max-width:100%;min-width:0;overflow:hidden}
+.ox-who button{border:0;background:none;color:var(--c-fg);font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;padding:0 7px;height:24px;white-space:nowrap}
+.ox-who button:hover{background:var(--c-sub)}
+.ox-who .cp{color:var(--c-mute);border-left:1px solid var(--c-line);padding:0 6px}
+.ox-who.none{padding:0 7px;align-items:center;height:24px;font-size:11.5px;color:var(--c-mute)}
+.dt{width:8px;height:8px;border-radius:50%;flex:none;border:1.5px solid currentColor;display:inline-block;box-sizing:border-box}
+.dt.working{color:var(--c-working)}.dt.blocked{color:var(--c-blocked);background:var(--c-blocked)}.dt.done{color:var(--c-done);background:var(--c-done)}
+.dt.idle{color:var(--c-mute)}.dt.warn{color:var(--c-warn);background:var(--c-warn)}.dt.gone{color:var(--c-bad)}
+.ox-tx{font-size:13px;line-height:1.5;color:var(--c-fg);word-break:keep-all;overflow-wrap:anywhere}
+.ox-tx.clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ox-lk{justify-self:start;background:none;border:0;padding:0;color:var(--c-acc);font-size:11.5px;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.ox-live{display:grid;gap:5px;padding:7px 8px;border-radius:6px;background:var(--c-sub)}
+.ox-note{font-size:12.5px}
+.ox-stp{justify-self:start;display:inline-flex;align-items:center;gap:7px;height:22px;padding:0 8px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-card);color:var(--c-fg);font-size:11.5px;cursor:pointer;white-space:nowrap}
+.ox-stp:hover{border-color:var(--c-acc)}
+.ox-stp .mb{width:40px;height:4px;border-radius:2px;background:var(--c-sub);overflow:hidden}.ox-stp .mb i{display:block;height:100%;background:var(--c-done)}
+.ox-sl{list-style:none;margin:0;display:grid;gap:2px;font-size:12px;padding-left:2px}
+.ox-sl li{display:flex;gap:7px}.ox-sl .i{width:12px;flex:none;text-align:center}
+.ox-sl .d .i{color:var(--c-done)}.ox-sl .c{color:var(--c-working);font-weight:600}.ox-sl .r{color:var(--c-mute)}
+.ox-evs{display:flex;gap:5px;flex-wrap:wrap}
+.ox-ev{display:inline-flex;align-items:center;min-height:20px;padding:2px 7px;max-width:100%;overflow-wrap:anywhere;border-radius:4px;border:1px solid var(--c-line);background:var(--c-card);font:11px/1.35 "JetBrains Mono",Consolas,monospace;color:var(--c-fg)}
+.ox-ev.pass{color:var(--c-done);border-color:color-mix(in srgb,var(--c-done) 45%,transparent)}.ox-ev.doc{color:var(--c-info)}
+.ox-ev.err{color:var(--c-bad);border-color:color-mix(in srgb,var(--c-bad) 45%,transparent)}
+button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
+.ix-segw{display:flex;gap:6px;flex:none}
+.ix-segw .ox-seg button{flex:none;height:24px;padding:0 9px}
+.ix-fleetw{position:sticky;top:0;z-index:6;background:var(--c-bg);padding:2px 0 4px}
+.ix-fleet{display:flex;gap:4px}
+.ix-fleet button{flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;padding:0 6px;border-radius:7px;border:1px solid var(--c-line);background:var(--c-card);color:var(--c-mute);font-size:12px;cursor:pointer;white-space:nowrap}
+.ix-fleet button b{color:var(--c-fg);font-size:13px;font-variant-numeric:tabular-nums}
+.ix-fleet button:hover{border-color:var(--c-acc)}
+.ix-fleet button[aria-pressed=true]{background:var(--c-sub);border-color:var(--c-fg);color:var(--c-fg)}
+.ix-fleet .att.has{color:var(--c-bad);border-color:color-mix(in srgb,var(--c-bad) 60%,transparent);background:color-mix(in srgb,var(--c-bad) 10%,var(--c-card))}
+.ix-fleet .att.has b{color:var(--c-bad)}
+.ix-fleet .att.zero,.ix-fleet .att.zero b{color:var(--c-done)}
+.ix-list{display:grid;gap:12px;min-width:0}
+.ix-grp{display:grid;gap:6px;min-width:0}
+.ix-sec{display:flex;align-items:center;gap:6px;width:100%;min-height:24px;background:none;border:0;padding:0;font-size:12px;font-weight:700;color:var(--c-mute);cursor:pointer;text-align:left}
+.ix-sec .ln{flex:1;height:1px;background:var(--c-line)}
+.ix-sec .hint{font-weight:500;font-size:11.5px;color:var(--c-mute)}
+.ix-sec.att{color:var(--c-bad)}.ix-sec.run{color:var(--c-working)}.ix-sec.done{color:var(--c-done)}.ix-sec.pj{color:var(--c-fg)}
+.ix-sec .sq{width:8px;height:8px;border-radius:2px;flex:none}
+.ix-cards{display:grid;gap:6px;min-width:0}
+.w-wide .ix-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.ix-card{background:var(--c-card);border:1px solid var(--c-line);border-radius:9px;min-width:0}
+.ix-card.att.err,.ix-card.att.idl{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent);background:color-mix(in srgb,var(--c-bad) 6%,var(--c-card))}
+.ix-card.att.stl{border-color:color-mix(in srgb,var(--c-warn) 70%,transparent);background:color-mix(in srgb,var(--c-warn) 6%,var(--c-card))}
+.ix-card.att.ask{border-color:color-mix(in srgb,var(--c-blocked) 65%,transparent);background:color-mix(in srgb,var(--c-blocked) 5%,var(--c-card))}
+.ix-hd{display:grid;gap:3px;width:100%;padding:8px 10px 6px;background:none;border:0;border-radius:9px;text-align:left;color:var(--c-fg);cursor:pointer}
+.ix-hd:hover .ix-tt{text-decoration:underline;text-decoration-color:var(--c-mute);text-underline-offset:3px}
+.ix-l1{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.ix-l1 .no{font:700 11.5px "JetBrains Mono",Consolas,monospace;color:var(--c-mute)}
+.ix-l1 .sp{flex:1 1 0}
+.ix-l1 .fa{font-size:10px;color:var(--c-mute);width:10px;text-align:center}
+.ix-pj{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:5px;font-size:11px;background:var(--c-sub);color:var(--c-fg);border:1px solid var(--c-line);white-space:nowrap}
+.ix-pj .sq{width:8px;height:8px;border-radius:2px;flex:none}
+.ix-pj .lc{color:var(--c-mute)}
+.ix-stage{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;color:var(--c-working);background:color-mix(in srgb,var(--c-working) 14%,transparent)}
+.ix-stage b{font-variant-numeric:tabular-nums}
+.ix-stage.ok{color:var(--c-done);background:color-mix(in srgb,var(--c-done) 14%,transparent)}
+.ix-stage.none{color:var(--c-mute);background:var(--c-sub)}
+.ix-stage.err,.ix-stage.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}
+.ix-stage.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}
+.ix-stage.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
+.ix-tt{font-size:13.5px;font-weight:600;line-height:1.4;text-wrap:pretty;word-break:keep-all;overflow-wrap:anywhere}
+.ix-l3{display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px;padding:0 10px 8px 10px;font-size:12px;color:var(--c-mute);min-width:0}
+.ix-l3>b{font-weight:700}
+.ix-l3.err>b,.ix-l3.idl>b{color:var(--c-bad)}.ix-l3.stl>b{color:var(--c-warn)}.ix-l3.ask>b{color:var(--c-blocked)}
+.ix-l3 .ox-btn{margin-left:auto}
+.ix-l3 .ok{color:var(--c-done);font-weight:600}
+.ix-l3 code,.ix-warn code{font:11.5px "JetBrains Mono",Consolas,monospace;color:var(--c-fg);overflow-wrap:anywhere}
+.ix-wt{display:inline-flex;align-items:center;height:20px;padding:0 6px;border-radius:4px;border:1px dashed var(--c-mute);font:11px "JetBrains Mono",Consolas,monospace;color:var(--c-mute);white-space:nowrap}
+.ix-bd{display:grid;gap:8px;padding:2px 10px 10px;min-width:0;container-type:inline-size}
+.ix-ratio{flex:none;margin-left:6px;font:700 11.5px "JetBrains Mono",Consolas,monospace;color:var(--c-fg);font-variant-numeric:tabular-nums}
+.ix-warn{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:12px;color:var(--c-warn)}
+.ix-warn.bad{color:var(--c-bad)}
+.ix-warn .ox-btn{margin-left:auto}
+.ix-lr2{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.ix-par{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;color:var(--c-info);background:color-mix(in srgb,var(--c-info) 15%,transparent)}
+.ix-par .bars{display:inline-flex;gap:2px;align-items:center}.ix-par .bars i{width:2px;height:9px;border-radius:1px;background:currentColor;display:block}
+.ix-lanes{list-style:none;margin:0;padding:0 10px 8px 10px;display:grid;gap:3px;min-width:0}
+.ix-lanes li{display:flex;flex-wrap:wrap;align-items:center;gap:2px 7px;font-size:12px;color:var(--c-mute);min-width:0;margin:0}
+.ix-lanes .ag{font:11px "JetBrains Mono",Consolas,monospace;color:var(--c-fg);display:inline-flex;align-items:center;gap:5px}
+.ix-lanes li.att b{font-weight:700}.ix-lanes li.err b,.ix-lanes li.idl b{color:var(--c-bad)}.ix-lanes li.stl b{color:var(--c-warn)}.ix-lanes li.ask b{color:var(--c-blocked)}
+.ix-lanes .ox-btn{margin-left:auto}
+.ix-lanes .more{font-size:11.5px}
+.ix-gc{font-size:11px;font-weight:700;padding:0 6px;border-radius:999px;color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}
+.ix-gn{font-weight:500;font-size:11.5px;color:var(--c-mute)}
+.sg{display:flex;flex-wrap:wrap;align-items:center;gap:4px 5px;font-size:11.5px;color:var(--c-mute);min-width:0}
+.sg .p{color:var(--c-fg);white-space:nowrap}.sg .p::before{content:"✓ ";color:var(--c-done);font-weight:700}
+.sg .sep{color:var(--c-mute)}
+.sg .c{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:999px;font-weight:700;white-space:nowrap;color:var(--c-working);background:color-mix(in srgb,var(--c-working) 15%,transparent)}
+.sg .c.err,.sg .c.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}.sg .c.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}.sg .c.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
+.sg .par{font-weight:500;color:var(--c-mute)}
+.sg .nx{white-space:nowrap}.sg .nxl{font-weight:700;color:var(--c-mute)}
+.sg .more{font-style:normal;white-space:nowrap}
+.sg .ix-ratio{margin-left:auto}
+.tl{list-style:none;margin:0;padding:0;display:grid;gap:0;position:relative;min-width:0}
+.tl>li{position:relative;margin:0;padding:0 0 8px 20px;min-width:0}
+.tl>li::before{content:"";position:absolute;left:6px;top:0;bottom:0;width:2px;background:var(--c-line)}
+.tl>li:last-child::before{bottom:calc(100% - 10px)}
+.tl>li:first-child::before{top:10px}
+.tl .nd{position:absolute;left:0;top:3px;width:14px;height:14px;border-radius:50%;box-sizing:border-box;border:2px solid var(--c-mute);background:var(--c-card);display:grid;place-items:center;font-size:9px;font-weight:700;color:var(--c-card)}
+.tl .nd.done{background:var(--c-done);border-color:var(--c-done)}
+.tl .nd.act{border-color:var(--c-working);background:color-mix(in srgb,var(--c-working) 30%,var(--c-card))}
+.tl .nd.todo{border-color:var(--c-mute);background:var(--c-card)}
+.tl .nd.hd{width:10px;height:10px;left:2px;top:6px;border-width:0;background:var(--c-line)}
+.tl-h{display:flex;align-items:center;gap:6px;width:100%;background:none;border:0;padding:2px 0;font-size:12px;font-weight:700;color:var(--c-mute);cursor:pointer;text-align:left;min-height:22px}
+.tl-h.done{color:var(--c-done)}.tl-h.act{color:var(--c-working)}
+.tl-h .n{font-variant-numeric:tabular-nums}.tl-h .hint{font-weight:500;font-size:11.5px;color:var(--c-mute);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tl-d{display:grid;gap:3px;min-width:0}
+.tl-d .r1{display:flex;flex-wrap:wrap;gap:2px 7px;align-items:baseline;min-width:0}
+.tl-d .tx{font-size:12.5px;color:var(--c-fg);line-height:1.45}
+.tl-d .sm{font-size:12px;color:var(--c-mute);line-height:1.45}
+.tl-d .meta2{font:11px "JetBrains Mono",Consolas,monospace;color:var(--c-mute)}
+.tl-par{display:grid;gap:6px;position:relative;padding-left:14px;min-width:0;align-items:start}
+.tl-par::before{content:"";position:absolute;left:0;top:-4px;bottom:14px;width:2px;border-radius:1px;background:color-mix(in srgb,var(--c-working) 60%,transparent)}
+.tl-par>.ox-td{position:relative}
+.tl-par>.ox-td::before{content:"";position:absolute;left:-15px;top:14px;width:14px;height:2px;background:color-mix(in srgb,var(--c-working) 60%,transparent)}
+.tl-pb{display:grid;gap:6px;padding:7px;border-radius:8px;background:color-mix(in srgb,var(--c-working) 6%,transparent);border:1px solid color-mix(in srgb,var(--c-working) 30%,transparent);min-width:0}
+@container (min-width:520px){.tl-par{grid-template-columns:repeat(auto-fit,minmax(240px,1fr));padding-left:0}.tl-par::before,.tl-par>.ox-td::before{display:none}}
+.ix-swim{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px;align-items:start}
+.ix-swim .sh{position:sticky;top:36px;z-index:5;display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;background:var(--c-sub);font-size:12.5px;font-weight:700}
+.ix-swim .sh b{color:var(--c-fg);font-variant-numeric:tabular-nums}
+.ix-swim .sh.att{color:var(--c-bad)}.ix-swim .sh.run{color:var(--c-working)}.ix-swim .sh.done{color:var(--c-done)}
+.ix-swim .lh{grid-column:1/-1;display:flex;align-items:center;gap:6px;margin-top:6px;padding-bottom:2px;border-bottom:1px solid var(--c-line);font-size:12.5px;font-weight:700}
+.ix-swim .lh .sq{width:8px;height:8px;border-radius:2px}
+.ix-swim .cell{display:grid;gap:6px;align-content:start;min-width:0;min-height:8px}
+/* ===== MOCK-005 v3 Verbatim CSS End ===== */
 
 /* MOCK-002 Location Boxes & Derived Worktrees */
 .s-col[data-node-key^="locbox:"],
@@ -303,7 +448,7 @@ html.embed .main { padding: 8px 8px 20px; gap: 8px; }
 html.embed .s-card { padding: 8px 9px; gap: 6px; }
 html.embed .s-in, html.embed .s-sel { height: 27px; padding: 0 7px; font-size: 12px; }
 html.embed .s-btn.sz-sm { min-height: 24px; padding: 0 7px; font-size: 11px; }
-html.embed .s-btn.v-fleet { min-height: 27px; padding: 3px 3px; font-size: 11px; }
+html.embed .ix-fleet button { height: 28px; padding: 0 4px; font-size: 11.5px; }
 html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -596,9 +741,680 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     return { ch, bg: '#464d59' };
   }
 
+  function makeParBadge(label) {
+    const sp = el('span', 'ix-par');
+    sp.title = '이 이슈에서 동시에 도는 TODO 수';
+    const bars = el('span', 'bars');
+    bars.setAttribute('aria-hidden', 'true');
+    bars.appendChild(el('i'));
+    bars.appendChild(el('i'));
+    sp.appendChild(bars);
+    sp.appendChild(document.createTextNode(label || ''));
+    return sp;
+  }
+
+  function makeStageBadge(badgeText, cardKind) {
+    let cls = '';
+    if (cardKind === 'closed') cls = 'ok';
+    else if (cardKind === 'err' || cardKind === 'idl' || cardKind === 'stl' || cardKind === 'ask') cls = cardKind;
+    else if (String(badgeText || '').startsWith('TODO ')) cls = 'none';
+    const sp = el('span', `ix-stage${cls ? ` ${cls}` : ''}`);
+    const m = String(badgeText || '').match(/^(.*?)(\d+\/\d+)$/);
+    if (m) {
+      if (m[1]) sp.appendChild(document.createTextNode(m[1]));
+      sp.appendChild(el('b', '', m[2]));
+    } else {
+      sp.textContent = badgeText || '';
+    }
+    return sp;
+  }
+
+  function copyAddress(addr) {
+    if (!addr) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(addr).then(() => showToast(`주소 ${addr} 를 복사했습니다`, false)).catch(() => showToast(`주소: ${addr}`, false));
+    } else {
+      showToast(`주소: ${addr}`, false);
+    }
+  }
+
+  // 1:1 MOCK-005 v3 DOM mapper for keyed issues-tab SDUI nodes
+  function renderMock005Node(node) {
+    const k = typeof node.key === 'string' ? node.key : '';
+    if (!k) return null;
+    const t = node.type;
+
+    if (k === 'panel_issues' && t === 'stack') {
+      const d = el('div', `ox${viewportMode() === 'wide' ? ' w-wide' : ''}`);
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k === 'issues_fleet' && t === 'grid') {
+      const wrap = el('div', 'ix-fleetw');
+      const bar = el('div', 'ix-fleet');
+      bar.dataset.nodeKey = k;
+      bar.setAttribute('role', 'group');
+      bar.setAttribute('aria-label', '이슈 요약 · 거르기');
+      for (const ch of (node.children || [])) bar.appendChild(renderNode(ch));
+      wrap.appendChild(bar);
+      return wrap;
+    }
+
+    if (k.startsWith('fleet:') && t === 'button') {
+      const fk = k.slice(6);
+      const n = Number(node.badge || 0);
+      let cls = '';
+      if (fk === 'att') cls = n > 0 ? 'att has' : 'att zero';
+      const b = el('button', cls);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('aria-pressed', node.pressed ? 'true' : 'false');
+      b.appendChild(document.createTextNode(`${node.label || ''} `));
+      b.appendChild(el('b', '', node.badge ?? '0'));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k === 'issues_toolbar' && t === 'stack') {
+      const d = el('div', 'ox-tb');
+      d.dataset.nodeKey = k;
+      let segWrap = null;
+      const flushSeg = () => { if (segWrap) { d.appendChild(segWrap); segWrap = null; } };
+      for (const ch of (node.children || [])) {
+        const ck = ch && typeof ch.key === 'string' ? ch.key : '';
+        if (ck.startsWith('seg_')) {
+          if (!segWrap) segWrap = el('span', 'ix-segw');
+          segWrap.appendChild(renderNode(ch));
+          continue;
+        }
+        flushSeg();
+        if (ch.type === 'input') {
+          const inp = el('input', '');
+          inp.type = ch.input_type || 'search';
+          inp.dataset.inputKey = ch.key;
+          inp.setAttribute('aria-label', '이슈 검색');
+          inp.autocomplete = 'off';
+          inp.value = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
+          if (ch.placeholder) inp.placeholder = ch.placeholder;
+          inp.addEventListener('input', () => {
+            S.localInputs.set(ch.key, inp.value);
+            if (ch.on_change) {
+              clearTimeout(S.searchTimer);
+              S.searchTimer = setTimeout(() => dispatchAction(ch.on_change, inp.value), 160);
+            }
+          });
+          d.appendChild(inp);
+        } else if (ch.type === 'select') {
+          const sel = el('select', '');
+          sel.dataset.inputKey = ch.key;
+          sel.setAttribute('aria-label', '정렬');
+          const cur = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
+          for (const opt of (ch.options || [])) {
+            const o = el('option', '', opt.label);
+            o.value = opt.value;
+            if (opt.value === cur) o.selected = true;
+            sel.appendChild(o);
+          }
+          sel.addEventListener('change', () => {
+            S.localInputs.set(ch.key, sel.value);
+            if (ch.on_change) dispatchAction(ch.on_change, sel.value);
+          });
+          d.appendChild(sel);
+        } else if (ck === 'btn_closed_toggle') {
+          const b = el('button', 'ox-btn', ch.label || '');
+          b.type = 'button';
+          b.dataset.nodeKey = ck;
+          b.setAttribute('aria-pressed', ch.pressed ? 'true' : 'false');
+          b.addEventListener('click', () => dispatchAction(ch.action));
+          d.appendChild(b);
+        } else {
+          d.appendChild(renderNode(ch));
+        }
+      }
+      flushSeg();
+      return d;
+    }
+
+    if (k.startsWith('seg_') && t === 'stack') {
+      const d = el('div', 'ox-seg');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'group');
+      d.setAttribute('aria-label', k === 'seg_density' ? '카드 밀도' : '배치');
+      for (const ch of (node.children || [])) {
+        const b = el('button', '', ch.label || '');
+        b.type = 'button';
+        b.setAttribute('aria-pressed', ch.pressed ? 'true' : 'false');
+        b.addEventListener('click', () => dispatchAction(ch.action));
+        d.appendChild(b);
+      }
+      return d;
+    }
+
+    if (k === 'ix_list' && t === 'stack') {
+      const d = el('div', 'ix-list');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k === 'ix_cards' && t === 'grid') {
+      const d = el('div', 'ix-cards');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k.startsWith('sec:') && t === 'collapsible') {
+      const grp = el('div', 'ix-grp');
+      grp.dataset.nodeKey = k;
+      const cls = k.startsWith('sec:p:') ? 'pj' : (k.slice(6) || '');
+      const btn = el('button', `ix-sec${cls ? ` ${cls}` : ''}`);
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      const arr = el('span', '', node.open ? '▾' : '▸');
+      arr.setAttribute('aria-hidden', 'true');
+      btn.appendChild(arr);
+      if (node.color) {
+        const sq = el('i', 'sq');
+        sq.style.background = node.color;
+        sq.setAttribute('aria-hidden', 'true');
+        btn.appendChild(sq);
+      }
+      btn.appendChild(document.createTextNode(node.title || ''));
+      if (node.subtitle) btn.appendChild(el('span', 'hint', node.subtitle));
+      for (const ch of (node.header_extra || [])) btn.appendChild(renderNode(ch));
+      if (node.badge) btn.appendChild(el('span', 'ix-gn', node.badge));
+      btn.appendChild(el('span', 'ln'));
+      if (!node.open) btn.appendChild(el('span', 'hint', '펼치기'));
+      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
+      grp.appendChild(btn);
+      if (node.open && node.children && node.children.length) {
+        for (const ch of node.children) grp.appendChild(renderNode(ch));
+      }
+      return grp;
+    }
+
+    if (k === 'ix_swim' && t === 'grid') {
+      const d = el('div', 'ix-swim');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'table');
+      d.setAttribute('aria-label', '프로젝트 줄 x 상태 칸 칸반');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k.startsWith('swim_sh:') && t === 'card') {
+      const sk = k.slice(8);
+      const d = el('div', `sh ${sk}`);
+      d.setAttribute('role', 'columnheader');
+      d.appendChild(document.createTextNode(`${node.title || ''} `));
+      d.appendChild(el('b', '', node.badge ?? '0'));
+      return d;
+    }
+
+    if (k.startsWith('swim_lh:') && t === 'stack') {
+      const d = el('div', 'lh');
+      d.setAttribute('role', 'rowheader');
+      for (const ch of (node.children || [])) {
+        if (ch && ch.key === 'swim_lh_proj') {
+          const sq = el('i', 'sq');
+          if (ch.color) sq.style.background = ch.color;
+          sq.setAttribute('aria-hidden', 'true');
+          d.appendChild(sq);
+          d.appendChild(document.createTextNode(ch.label || ''));
+        } else {
+          d.appendChild(renderNode(ch));
+        }
+      }
+      return d;
+    }
+
+    if (k.startsWith('swim_cell:') && t === 'stack') {
+      const d = el('div', 'cell');
+      d.setAttribute('role', 'cell');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k.startsWith('issue:') && t === 'collapsible') {
+      const parts = k.split(':');
+      const issId = parts[1] || '';
+      const kind = parts[2] || 'run';
+      const isAtt = kind === 'err' || kind === 'idl' || kind === 'stl' || kind === 'ask';
+      const dotCls = kind === 'closed' ? 'done'
+        : (kind === 'err' || kind === 'idl') ? 'gone'
+        : kind === 'stl' ? 'warn'
+        : kind === 'ask' ? 'blocked'
+        : 'working';
+      const sec = el('section', `ix-card${isAtt ? ` att ${kind}` : ''}${kind === 'closed' ? ' closed' : ''}${node.open ? ' open' : ''}`);
+      sec.dataset.nodeKey = k;
+      sec.setAttribute('aria-label', `#${issId} 이슈`);
+
+      const btn = el('button', 'ix-hd');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      btn.title = node.open ? '눌러서 접기' : '눌러서 펼치기';
+      const l1 = el('span', 'ix-l1');
+      const dt = el('span', `dt ${dotCls}`);
+      dt.setAttribute('aria-hidden', 'true');
+      l1.appendChild(dt);
+      if (node.subtitle) l1.appendChild(el('span', 'no', node.subtitle));
+      for (const ch of (node.header_extra || [])) l1.appendChild(renderNode(ch));
+      l1.appendChild(el('span', 'sp'));
+      const rCluster = el('span', '');
+      rCluster.style.display = 'inline-flex';
+      rCluster.style.alignItems = 'center';
+      rCluster.style.gap = '6px';
+      rCluster.style.marginLeft = 'auto';
+      rCluster.style.flex = 'none';
+      if (!node.open && node.badge) rCluster.appendChild(makeStageBadge(node.badge, kind));
+      const fa = el('span', 'fa', node.open ? '▾' : '▸');
+      fa.setAttribute('aria-hidden', 'true');
+      rCluster.appendChild(fa);
+      l1.appendChild(rCluster);
+      btn.appendChild(l1);
+      btn.appendChild(el('span', 'ix-tt', node.title || ''));
+      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
+      sec.appendChild(btn);
+
+      if (!node.open && node.summary && node.summary.length) {
+        for (const ch of node.summary) sec.appendChild(renderNode(ch));
+      }
+      if (node.open && node.children && node.children.length) {
+        const bd = el('div', 'ix-bd');
+        for (const ch of node.children) bd.appendChild(renderNode(ch));
+        sec.appendChild(bd);
+      }
+      return sec;
+    }
+
+    if (k === 'ix_pj' && t === 'stack') {
+      const sp = el('span', 'ix-pj');
+      const items = (node.children || []).filter((c) => c && c.key === 'ix_pj_item');
+      const loc = (node.children || []).find((c) => c && c.key === 'ix_pj_loc');
+      items.forEach((p, idx) => {
+        if (idx > 0) sp.appendChild(document.createTextNode(' + '));
+        const sq = el('i', 'sq');
+        if (p.color) sq.style.background = p.color;
+        sq.setAttribute('aria-hidden', 'true');
+        sp.appendChild(sq);
+        sp.appendChild(document.createTextNode(p.label || ''));
+      });
+      if (loc && loc.text) {
+        if (items.length) sp.appendChild(document.createTextNode(' '));
+        sp.appendChild(el('span', 'lc', `${items.length ? '· ' : ''}${loc.text}`));
+      }
+      return sp;
+    }
+
+    if (k === 'ix_par' && t === 'badge') return makeParBadge(node.label);
+
+    if (k.startsWith('ix_l3:') && t === 'stack') {
+      const lk = k.slice(6);
+      const cls = (lk === 'err' || lk === 'idl' || lk === 'stl' || lk === 'ask') ? ` ${lk}` : '';
+      const d = el('div', `ix-l3${cls}`);
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k === 'ix_lanes' && t === 'stack') {
+      const ul = el('ul', 'ix-lanes');
+      for (const ch of (node.children || [])) ul.appendChild(renderNode(ch));
+      return ul;
+    }
+
+    if (k.startsWith('ix_lane:') && t === 'stack') {
+      const lk = k.slice(8);
+      const att = lk !== 'act';
+      const li = el('li', att ? `att ${lk}` : '');
+      for (const ch of (node.children || [])) li.appendChild(renderNode(ch));
+      return li;
+    }
+
+    if (k.startsWith('ix_lane_ag:') && t === 'badge') {
+      const dot = k.slice(11) || 'working';
+      const sp = el('span', 'ag');
+      const dt = el('span', `dt ${dot}`);
+      dt.setAttribute('aria-hidden', 'true');
+      sp.appendChild(dt);
+      sp.appendChild(document.createTextNode(node.label || ''));
+      return sp;
+    }
+
+    if (k === 'ix_lane_more' && t === 'text') return el('li', 'more', node.text || '');
+
+    if (k === 'sg' && t === 'stack') {
+      const d = el('div', 'sg');
+      d.setAttribute('aria-label', '지나온 단계, 지금 단계, 다음 단계');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'sg_more' && t === 'text') {
+      const f = document.createDocumentFragment();
+      f.appendChild(el('i', 'more', node.text || ''));
+      const sep = el('span', 'sep', '›');
+      sep.setAttribute('aria-hidden', 'true');
+      f.appendChild(sep);
+      return f;
+    }
+    if (k === 'sg_past' && t === 'text') {
+      const f = document.createDocumentFragment();
+      f.appendChild(el('span', 'p', node.text || ''));
+      const sep = el('span', 'sep', '›');
+      sep.setAttribute('aria-hidden', 'true');
+      f.appendChild(sep);
+      return f;
+    }
+    if (k === 'sg_par' && t === 'text') return el('span', 'par', node.text || '∥');
+    if (k.startsWith('sg_cur:') && t === 'badge') {
+      const ck = k.slice(7);
+      return el('span', `c${ck ? ` ${ck}` : ''}`, node.label || '');
+    }
+    if (k === 'sg_next' && t === 'text') {
+      const sp = el('span', 'nx');
+      sp.appendChild(el('span', 'nxl', '다음'));
+      sp.appendChild(document.createTextNode(` ${node.text || ''}`));
+      return sp;
+    }
+    if (k === 'ix_ratio' && t === 'badge') {
+      const sp = el('span', 'ix-ratio', node.label || '');
+      sp.title = '끝낸 TODO / 전체 TODO';
+      return sp;
+    }
+
+    if (k === 'tl' && t === 'stack') {
+      const ol = el('ol', 'tl');
+      ol.dataset.nodeKey = k;
+      const appendDoneLi = (ch) => {
+        const li = el('li');
+        const nd = el('span', 'nd done', '✓');
+        nd.setAttribute('aria-hidden', 'true');
+        li.appendChild(nd);
+        const box = el('div', 'tl-d');
+        for (const sub of (ch.children || [])) {
+          if (sub && sub.key === 'tl_sm') box.appendChild(el('p', 'sm', sub.text || ''));
+          else box.appendChild(renderNode(sub));
+        }
+        li.appendChild(box);
+        ol.appendChild(li);
+      };
+      for (const ch of (node.children || [])) {
+        const ck = ch && typeof ch.key === 'string' ? ch.key : '';
+        if (ck.startsWith('tl_done_fold:')) {
+          const li = el('li');
+          const nd = el('span', 'nd hd');
+          nd.setAttribute('aria-hidden', 'true');
+          li.appendChild(nd);
+          const b = el('button', 'tl-h done');
+          b.type = 'button';
+          b.setAttribute('aria-expanded', ch.open ? 'true' : 'false');
+          const arr = el('span', '', ch.open ? '▾' : '▸');
+          arr.setAttribute('aria-hidden', 'true');
+          b.appendChild(arr);
+          const m = String(ch.title || '').match(/^✓\s*(\d+)(.*)$/);
+          if (m) {
+            b.appendChild(document.createTextNode('✓ '));
+            b.appendChild(el('span', 'n', m[1]));
+            b.appendChild(document.createTextNode(m[2]));
+          } else {
+            b.appendChild(document.createTextNode(ch.title || ''));
+          }
+          if (ch.subtitle) b.appendChild(el('span', 'hint', ch.subtitle));
+          b.addEventListener('click', () => dispatchAction(ch.on_toggle));
+          li.appendChild(b);
+          ol.appendChild(li);
+          if (ch.open && ch.children && ch.children.length) {
+            for (const sub of ch.children) appendDoneLi(sub);
+          }
+        } else if (ck.startsWith('tl_done:')) {
+          appendDoneLi(ch);
+        } else if (ck.startsWith('tl_pb:')) {
+          const li = el('li');
+          const nd = el('span', 'nd act');
+          nd.setAttribute('aria-hidden', 'true');
+          li.appendChild(nd);
+          const pb = el('div', 'tl-pb');
+          const hd = el('div', 'tl-h act');
+          hd.style.cursor = 'default';
+          if (ch.badge) hd.appendChild(makeParBadge(ch.badge));
+          hd.appendChild(document.createTextNode(ch.title || ''));
+          pb.appendChild(hd);
+          for (const sub of (ch.children || [])) pb.appendChild(renderNode(sub));
+          li.appendChild(pb);
+          ol.appendChild(li);
+        } else if (ck.startsWith('tl_act_one:')) {
+          const li = el('li');
+          const nd = el('span', 'nd act');
+          nd.setAttribute('aria-hidden', 'true');
+          li.appendChild(nd);
+          for (const sub of (ch.children || [])) {
+            if (sub && sub.key === 'tl_act_hd') {
+              const hd = el('div', 'tl-h act', sub.text || '작업 중');
+              hd.style.cursor = 'default';
+              li.appendChild(hd);
+            } else {
+              li.appendChild(renderNode(sub));
+            }
+          }
+          ol.appendChild(li);
+        } else if (ck.startsWith('tl_rem_hd:')) {
+          const li = el('li');
+          const nd = el('span', 'nd hd');
+          nd.setAttribute('aria-hidden', 'true');
+          li.appendChild(nd);
+          const hd = el('div', 'tl-h');
+          hd.style.cursor = 'default';
+          const m = String(ch.text || '').match(/^(.*?)(\d+)$/);
+          if (m) {
+            hd.appendChild(document.createTextNode(m[1]));
+            hd.appendChild(el('span', 'n', m[2]));
+          } else {
+            hd.textContent = ch.text || '';
+          }
+          li.appendChild(hd);
+          ol.appendChild(li);
+        } else if (ck.startsWith('tl_todo:')) {
+          const li = el('li');
+          const nd = el('span', 'nd todo');
+          nd.setAttribute('aria-hidden', 'true');
+          li.appendChild(nd);
+          const box = el('div', 'tl-d');
+          for (const sub of (ch.children || [])) box.appendChild(renderNode(sub));
+          li.appendChild(box);
+          ol.appendChild(li);
+        } else {
+          const li = el('li');
+          li.appendChild(renderNode(ch));
+          ol.appendChild(li);
+        }
+      }
+      return ol;
+    }
+
+    if (k.startsWith('tl_par:') && t === 'stack') {
+      const d = el('div', 'tl-par');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'tl_r1' && t === 'stack') {
+      const d = el('div', 'r1');
+      for (const ch of (node.children || [])) {
+        if (ch && ch.key === 'tl_sm') d.appendChild(el('span', 'sm', ch.text || ''));
+        else d.appendChild(renderNode(ch));
+      }
+      return d;
+    }
+    if (k === 'tl_tx' && t === 'text') return el('span', 'tx', node.text || '');
+    if (k === 'tl_sm' && t === 'text') return el('span', 'sm', node.text || '');
+    if (k === 'tl_meta2' && t === 'text') return el('span', 'meta2', node.text || '');
+
+    if (k.startsWith('todo:') && t === 'card') {
+      const parts = k.split(':');
+      const issId = parts[1] || '';
+      const todoN = parts[2] || '';
+      const stCls = parts[3] || '';
+      const lvCls = parts[4] || '';
+      const art = el('article', `ox-td${stCls ? ` ${stCls}` : ''}${lvCls ? ` ${lvCls}` : ''}`);
+      art.dataset.nodeKey = k;
+      art.setAttribute('aria-label', `#${issId} TODO ${todoN}`);
+      for (const ch of (node.children || [])) art.appendChild(renderNode(ch));
+      return art;
+    }
+
+    if (k === 'ox_tdh' && t === 'stack') {
+      const d = el('div', 'ox-tdh');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('ox_bd:') && t === 'badge') return el('span', `ox-bd ${k.slice(6)}`, node.label || '');
+    if (k === 'ox_n' && t === 'badge') return el('span', 'ox-n', node.label || '');
+    if (k === 'ox_ph' && t === 'badge') return el('span', 'ox-ph', node.label || '');
+    if (k.startsWith('ox_who:') && t === 'button') {
+      const rest = k.slice(7);
+      const sep = rest.indexOf(':');
+      const dot = sep >= 0 ? rest.slice(0, sep) : 'working';
+      const addr = sep >= 0 ? rest.slice(sep + 1) : '';
+      const wrap = el('span', 'ox-who');
+      const go = el('button', 'go');
+      go.type = 'button';
+      go.title = '눌러서 이 터미널로 이동';
+      const dt = el('span', `dt ${dot}`);
+      dt.setAttribute('aria-hidden', 'true');
+      go.appendChild(dt);
+      go.appendChild(document.createTextNode(node.label || addr));
+      go.addEventListener('click', () => dispatchAction(node.action));
+      wrap.appendChild(go);
+      if (addr) {
+        const cp = el('button', 'cp', '복사');
+        cp.type = 'button';
+        cp.setAttribute('aria-label', `${addr} 주소 복사`);
+        cp.addEventListener('click', (ev) => { ev.stopPropagation(); copyAddress(addr); });
+        wrap.appendChild(cp);
+      }
+      return wrap;
+    }
+    if (k === 'ox_who_none' && t === 'text') return el('span', 'ox-who none', node.text || '담당 없음');
+    if (k === 'ox_tx' && t === 'text') return el('p', `ox-tx${node.clamp ? ' clamp' : ''}`, node.text || '');
+    if (k === 'ox_lk' && t === 'button') {
+      const b = el('button', 'ox-lk', node.label || '');
+      b.type = 'button';
+      b.setAttribute('aria-expanded', node.pressed ? 'true' : 'false');
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'ox_live' && t === 'stack') {
+      const d = el('div', 'ox-live');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'ix_lr2' && t === 'stack') {
+      const d = el('div', 'ix-lr2');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('ox_hp:') && t === 'badge') return el('span', `ox-hp ${k.slice(6)}`, node.label || '');
+    if (k === 'ix_wt' && t === 'badge') {
+      const sp = el('span', 'ix-wt', node.label || '');
+      sp.title = '작업 폴더(worktree) · 바뀐 파일 수';
+      return sp;
+    }
+    if (k.startsWith('ix_warn:') && t === 'stack') {
+      const isBad = k.slice(8) === 'bad';
+      const d = el('div', `ix-warn${isBad ? ' bad' : ''}`);
+      const msg = el('span');
+      const btns = [];
+      for (const ch of (node.children || [])) {
+        if (ch && ch.type === 'button') {
+          btns.push(renderNode(ch));
+        } else if (ch && ch.key === 'ox_code') {
+          msg.appendChild(el('code', '', ch.text || ''));
+          msg.appendChild(document.createTextNode(' '));
+        } else if (ch && ch.type === 'text') {
+          msg.appendChild(document.createTextNode(ch.text || ''));
+        } else {
+          msg.appendChild(renderNode(ch));
+        }
+      }
+      d.appendChild(msg);
+      for (const b of btns) d.appendChild(b);
+      return d;
+    }
+    if (k.startsWith('step:') && t === 'collapsible') {
+      const frag = document.createDocumentFragment();
+      const ratioPart = k.split(':')[3] || '';
+      const [doneS, totalS] = ratioPart.split('/');
+      const doneN = Number(doneS) || 0;
+      const totalN = Math.max(1, Number(totalS) || (node.children ? node.children.length : 1));
+      const pct = Math.min(100, Math.round((doneN / totalN) * 100));
+      const b = el('button', 'ox-stp');
+      b.type = 'button';
+      b.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      b.appendChild(document.createTextNode(`${node.open ? '▾ ' : '▸ '}${node.title || ''}`));
+      const mb = el('span', 'mb');
+      mb.setAttribute('aria-hidden', 'true');
+      const bar = el('i');
+      bar.style.width = `${pct}%`;
+      mb.appendChild(bar);
+      b.appendChild(mb);
+      b.addEventListener('click', () => dispatchAction(node.on_toggle));
+      frag.appendChild(b);
+      if (node.open && node.children && node.children.length) {
+        const ol = el('ol', 'ox-sl');
+        for (const ch of node.children) {
+          const ck = ch && typeof ch.key === 'string' && ch.key.startsWith('ox_sl:') ? ch.key.slice(6) : 'r';
+          const li = el('li', ck);
+          const ic = el('span', 'i', ck === 'd' ? '✓' : ck === 'c' ? '◐' : '○');
+          ic.setAttribute('aria-hidden', 'true');
+          li.appendChild(ic);
+          li.appendChild(document.createTextNode(`${ch.text || ''}${ck === 'c' ? ' (지금)' : ''}`));
+          ol.appendChild(li);
+        }
+        frag.appendChild(ol);
+      }
+      return frag;
+    }
+    if (k === 'ox_evs' && t === 'stack') {
+      const d = el('div', 'ox-evs');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('ox_ev:')) {
+      const ek = k.slice(6);
+      const cls = `ox-ev${ek && ek !== 'commit' && ek !== 'branch' && ek !== 'files' && ek !== 'test' ? ` ${ek}` : ''}`;
+      if (t === 'button') {
+        const b = el('button', cls, node.label || '');
+        b.type = 'button';
+        b.addEventListener('click', () => dispatchAction(node.action));
+        return b;
+      }
+      return el('span', cls, node.label || '');
+    }
+    if (k.startsWith('ox_cta:') && t === 'button') {
+      const pri = k.slice(7) === 'pri';
+      const b = el('button', `ox-btn${pri ? ' pri' : ''}`, node.label || '');
+      b.type = 'button';
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'ix_b' && t === 'text') return el('b', '', node.text || '');
+    if (k === 'ix_ok' && t === 'text') return el('span', 'ok', node.text || '');
+    if (k === 'ix_s' && t === 'text') return el('span', '', node.text || '');
+    if (k === 'ox_code' && t === 'text') return el('code', '', node.text || '');
+    if (k === 'ox_note' && t === 'text') return el('span', 'ox-note', node.text || '');
+    if (k === 'ox_hint' && t === 'text') return el('p', 'ox-hint', node.text || '');
+    if (k === 'ix_gc' && t === 'badge') return el('span', 'ix-gc', node.label || '');
+    if (k === 'ix_gn' && t === 'text') return el('span', 'ix-gn', node.text || '');
+
+    return null;
+  }
+
   // Universal 13-primitive SDUI DOM renderer
   function renderNode(node) {
     if (!node || !node.type) return document.createTextNode('');
+    const mapped = renderMock005Node(node);
+    if (mapped) return mapped;
     const t = node.type;
 
     if (t === 'stack') {
@@ -647,46 +1463,23 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       const d = el('section', `s-col${node.tone ? ` tone-${node.tone}` : ''}`);
       if (node.key) d.dataset.nodeKey = node.key;
       const hd = el('div', 's-col-hd');
-      if (node.key && node.key.startsWith('issue:')) {
-        const btn = el('button', 'ix-hd-btn');
-        btn.type = 'button';
-        btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
-        const top = el('div', 'ix-hd-top');
-        const dot = el('span', `ix-hd-dot${node.tone ? ` tone-${node.tone}` : ''}`);
-        if ((!node.tone || node.tone === 'default') && node.color) dot.style.background = node.color;
-        top.appendChild(dot);
-        if (node.subtitle) top.appendChild(el('span', 'ix-hd-id', node.subtitle));
-        const right = el('span', 'ix-hd-right');
-        for (const ch of (node.header_extra || [])) {
-          const isRight = ch && typeof ch.label === 'string' && ch.label.includes('병렬');
-          (isRight ? right : top).appendChild(renderNode(ch));
-        }
-        if (node.badge) right.appendChild(el('span', `s-badge${node.badge_tone ? ` tone-${node.badge_tone}` : ''}`, node.badge));
-        right.appendChild(el('span', 's-col-arr', node.open ? '▾' : '▸'));
-        top.appendChild(right);
-        btn.appendChild(top);
-        btn.appendChild(el('div', 'ix-hd-ttl', node.title || ''));
-        btn.addEventListener('click', () => dispatchAction(node.on_toggle));
-        hd.appendChild(btn);
-      } else {
-        const btn = el('button', 's-col-btn');
-        btn.type = 'button';
-        btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
-        btn.appendChild(el('span', 's-col-arr', node.open ? '▾' : '▸'));
-        if (node.color) {
-          const sq = el('span', 's-col-sq');
-          sq.style.background = node.color;
-          btn.appendChild(sq);
-        }
-        btn.appendChild(el('span', 's-col-ttl', node.title || ''));
-        if (node.subtitle) btn.appendChild(el('span', 's-col-sub', node.subtitle));
-        btn.addEventListener('click', () => dispatchAction(node.on_toggle));
-        hd.appendChild(btn);
-        const ex = el('span', 's-col-extra');
-        for (const ch of (node.header_extra || [])) ex.appendChild(renderNode(ch));
-        if (node.badge) ex.appendChild(el('span', `s-badge${node.badge_tone ? ` tone-${node.badge_tone}` : ''}`, node.badge));
-        if (ex.childNodes.length) hd.appendChild(ex);
+      const btn = el('button', 's-col-btn');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      btn.appendChild(el('span', 's-col-arr', node.open ? '▾' : '▸'));
+      if (node.color) {
+        const sq = el('span', 's-col-sq');
+        sq.style.background = node.color;
+        btn.appendChild(sq);
       }
+      btn.appendChild(el('span', 's-col-ttl', node.title || ''));
+      if (node.subtitle) btn.appendChild(el('span', 's-col-sub', node.subtitle));
+      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
+      hd.appendChild(btn);
+      const ex = el('span', 's-col-extra');
+      for (const ch of (node.header_extra || [])) ex.appendChild(renderNode(ch));
+      if (node.badge) ex.appendChild(el('span', `s-badge${node.badge_tone ? ` tone-${node.badge_tone}` : ''}`, node.badge));
+      if (ex.childNodes.length) hd.appendChild(ex);
       d.appendChild(hd);
       if (!node.open && node.summary && node.summary.length) {
         const sm = el('div', 's-col-sum');
