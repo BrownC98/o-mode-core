@@ -511,28 +511,6 @@ fn compute_dynamic_stages(
     }
 }
 
-fn last_tool_text(t: &Todo) -> Option<String> {
-    if let Some(ref ev) = t.evidence
-        && let Some(lt) = ev.extra.get("last_tool")
-    {
-        if let Some(obj) = lt.as_object() {
-            let nm = obj.get("name").and_then(Value::as_str).unwrap_or("");
-            let tg = obj.get("target").and_then(Value::as_str).unwrap_or("");
-            let s = format!("{nm} {tg}").trim().to_string();
-            if !s.is_empty() {
-                return Some(truncate(&s, 72));
-            }
-        } else if let Some(s) = lt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(truncate(s, 72));
-        }
-    }
-    t.progress_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate(s, 84))
-}
-
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut it = s.chars();
     let out: String = it.by_ref().take(max_chars).collect();
@@ -737,9 +715,6 @@ fn render_todo_card(
         let mut lr = Vec::new();
         if let Some(ref lv) = live {
             lr.push(badge_node(lv.label.clone(), Some(live_tone(lv.kind)), false));
-        }
-        if let Some(tool) = last_tool_text(t) {
-            lr.push(text_node(tool, Some("code"), Some(Tone::Info)));
         }
         if let Some(wt) = worktree_chip(t) {
             lr.push(wt);
@@ -1050,12 +1025,11 @@ fn render_timeline(
             }
             rem_nodes.push(hstack("xs", true, row));
             let ag = short_agent(t.agent.as_deref());
-            let note = t
-                .progress_note
-                .as_deref()
-                .unwrap_or("아직 시작하지 않았습니다");
             rem_nodes.push(text_node(
-                format!("{} · {note}", if ag.is_empty() { "담당 없음" } else { &ag }),
+                format!(
+                    "{} · 아직 시작하지 않았습니다",
+                    if ag.is_empty() { "담당 없음" } else { &ag }
+                ),
                 Some("muted"),
                 Some(Tone::Muted),
             ));
@@ -1109,9 +1083,12 @@ fn render_collapsed_summary(
                 if is_att && let Some(ref l) = lv {
                     row.push(badge_node(l.label.clone(), Some(live_tone(k)), false));
                 }
-                if let Some(tool) = last_tool_text(t) {
-                    row.push(text_node(tool, Some("code"), Some(Tone::Info)));
-                }
+                let summary_txt = if !t.text.trim().is_empty() {
+                    truncate(t.text.trim(), 54)
+                } else {
+                    t.phase.as_deref().unwrap_or("작업 중").to_string()
+                };
+                row.push(text_node(summary_txt, Some("body"), None));
                 if !is_att {
                     row.push(text_node(
                         rel_time(t.last_heartbeat.as_deref().or(Some(t.updated.as_str()))),
@@ -1136,8 +1113,13 @@ fn render_collapsed_summary(
     }
     if let Some((Some(t), info)) = issue_attention(iss, alerts) {
         let mut row = vec![badge_node(info.label, Some(live_tone(info.kind)), false)];
-        if let Some(tool) = last_tool_text(t) {
-            row.push(text_node(tool, Some("code"), Some(Tone::Info)));
+        let summary_txt = if !t.text.trim().is_empty() {
+            truncate(t.text.trim(), 54)
+        } else {
+            t.phase.as_deref().unwrap_or("").to_string()
+        };
+        if !summary_txt.is_empty() {
+            row.push(text_node(summary_txt, Some("body"), None));
         }
         let ag = short_agent(t.agent.as_deref());
         row.push(text_node(
@@ -1149,16 +1131,23 @@ fn render_collapsed_summary(
     }
     if let Some(first) = actives.first() {
         let mut row = Vec::new();
-        if let Some(tool) = last_tool_text(first) {
-            row.push(text_node(tool, Some("code"), Some(Tone::Info)));
-        }
         let ag = short_agent(first.agent.as_deref());
+        row.push(UiNode::Badge {
+            key: None,
+            label: if ag.is_empty() { "미배정".to_string() } else { ag },
+            tone: Some(Tone::Warn),
+            dot: true,
+            color: None,
+            mono: true,
+        });
+        let summary_txt = if !first.text.trim().is_empty() {
+            truncate(first.text.trim(), 58)
+        } else {
+            first.phase.as_deref().unwrap_or("작업 중").to_string()
+        };
+        row.push(text_node(summary_txt, Some("body"), None));
         row.push(text_node(
-            format!(
-                "{} · {}",
-                rel_time(first.last_heartbeat.as_deref().or(Some(first.updated.as_str()))),
-                if ag.is_empty() { "미배정" } else { &ag }
-            ),
+            rel_time(first.last_heartbeat.as_deref().or(Some(first.updated.as_str()))),
             Some("muted"),
             Some(Tone::Muted),
         ));
@@ -1265,8 +1254,8 @@ fn render_issue_card(
 
     UiNode::Collapsible {
         key: Some(format!("issue:{}", iss.id)),
-        title: format!("#{} {}", iss.id, iss.title),
-        subtitle: None,
+        title: iss.title.clone(),
+        subtitle: Some(format!("#{}", iss.id)),
         open,
         tone: Some(card_tone),
         badge: stage_badge,
@@ -1385,10 +1374,6 @@ pub(crate) async fn build_issues_tab(
                     hay.push(' ');
                     hay.push_str(p);
                 }
-                if let Some(ref pn) = t.progress_note {
-                    hay.push(' ');
-                    hay.push_str(pn);
-                }
                 if let Some(ref sm) = t.summary {
                     hay.push(' ');
                     hay.push_str(sm);
@@ -1408,11 +1393,11 @@ pub(crate) async fn build_issues_tab(
         .filter(|e| fleet == "all" || e.bk == fleet)
         .collect();
 
-    // Controls: compact 2-row toolbar (MOCK-005 v3)
+    // Controls: MOCK-005 v3 — 4-column summary bar + single compact toolbar row
     let seg_btn = |label: &str, pressed: bool, action: super::UiAction| UiNode::Button {
         key: None,
         label: label.to_string(),
-        variant: Some("chip".to_string()),
+        variant: Some("seg".to_string()),
         size: Some("sm".to_string()),
         pressed,
         disabled: false,
@@ -1422,12 +1407,12 @@ pub(crate) async fn build_issues_tab(
         action,
     };
 
-    let fleet_btn = |k: &str, label: String, n: usize, tone: Option<Tone>| {
+    let fleet_btn = |k: &str, label: &str, n: usize, tone: Option<Tone>| {
         let next = if fleet == k && k != "all" { "all" } else { k };
         UiNode::Button {
-            key: None,
-            label,
-            variant: Some("chip".to_string()),
+            key: Some(format!("fleet:{k}")),
+            label: label.to_string(),
+            variant: Some("fleet".to_string()),
             size: Some("sm".to_string()),
             pressed: fleet == k,
             disabled: false,
@@ -1438,55 +1423,31 @@ pub(crate) async fn build_issues_tab(
         }
     };
 
-    let mut row1_left = vec![fleet_btn("all", "전체".to_string(), vis.len(), None)];
-    if cnt_att > 0 || fleet == "att" {
-        row1_left.push(fleet_btn(
-            "att",
-            "확인 필요".to_string(),
-            cnt_att,
-            Some(Tone::Bad),
-        ));
-    }
-    if cnt_run > 0 || fleet == "run" {
-        row1_left.push(fleet_btn("run", "진행 중".to_string(), cnt_run, None));
-    }
-    if cnt_done > 0 || fleet == "done" {
-        row1_left.push(fleet_btn("done", "완료".to_string(), cnt_done, Some(Tone::Ok)));
-    }
-    let show_closed = status == "all";
-    let row1 = UiNode::Stack {
-        key: Some("issues_row1".to_string()),
-        dir: "h".to_string(),
+    let row1 = UiNode::Grid {
+        key: Some("issues_fleet".to_string()),
+        columns: 4,
         gap: Some("xs".to_string()),
-        wrap: true,
-        align: Some("center".to_string()),
-        justify: Some("between".to_string()),
-        pad: None,
-        tone: None,
-        indent: None,
+        min_col_px: None,
         children: vec![
-            hstack("xs", true, row1_left),
-            UiNode::Button {
-                key: Some("btn_closed_toggle".to_string()),
-                label: "지난 이슈".to_string(),
-                variant: Some("chip".to_string()),
-                size: Some("sm".to_string()),
-                pressed: show_closed,
-                disabled: false,
-                write_gated: false,
-                badge: None,
-                tone: None,
-                action: act_set("issue_status", json!(if show_closed { "open" } else { "all" })),
-            },
+            fleet_btn("all", "전체", vis.len(), None),
+            fleet_btn(
+                "att",
+                "확인 필요",
+                cnt_att,
+                Some(if cnt_att > 0 { Tone::Bad } else { Tone::Ok }),
+            ),
+            fleet_btn("run", "진행 중", cnt_run, None),
+            fleet_btn("done", "완료", cnt_done, None),
         ],
     };
 
+    let show_closed = status == "all";
     let mut row2_items = vec![
         UiNode::Input {
             key: "issue_q".to_string(),
             label: None,
             value: query,
-            placeholder: Some("이슈 · TODO · 에이전트 · 프로젝트 찾기".to_string()),
+            placeholder: Some("이슈 · TODO · 담당 찾기".to_string()),
             input_type: Some("search".to_string()),
             mono: false,
             disabled: false,
@@ -1506,22 +1467,71 @@ pub(crate) async fn build_issues_tab(
             disabled: false,
             on_change: Some(act_set("issue_sort", json!("$value"))),
         },
-        seg_btn(
-            "간략",
-            density == "compact",
-            act_set_many(&[("issue_density", json!("compact"))], Some("open:")),
-        ),
-        seg_btn(
-            "자세히",
-            density == "full",
-            act_set_many(&[("issue_density", json!("full"))], Some("open:")),
-        ),
+        UiNode::Stack {
+            key: Some("seg_density".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: false,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: vec![
+                seg_btn(
+                    "간략",
+                    density == "compact",
+                    act_set_many(&[("issue_density", json!("compact"))], Some("open:")),
+                ),
+                seg_btn(
+                    "자세히",
+                    density == "full",
+                    act_set_many(&[("issue_density", json!("full"))], Some("open:")),
+                ),
+            ],
+        },
     ];
     if ctx.is_wide() {
-        row2_items.push(seg_btn("칸반", layout == "board", act_set("issue_layout", json!("board"))));
-        row2_items.push(seg_btn("목록", layout == "list", act_set("issue_layout", json!("list"))));
+        row2_items.push(UiNode::Stack {
+            key: Some("seg_layout".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: false,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: vec![
+                seg_btn("칸반", layout == "board", act_set("issue_layout", json!("board"))),
+                seg_btn("목록", layout == "list", act_set("issue_layout", json!("list"))),
+            ],
+        });
     }
-    let row2 = hstack("xs", true, row2_items);
+    row2_items.push(UiNode::Button {
+        key: Some("btn_closed_toggle".to_string()),
+        label: "지난 이슈".to_string(),
+        variant: Some("chip".to_string()),
+        size: Some("sm".to_string()),
+        pressed: show_closed,
+        disabled: false,
+        write_gated: false,
+        badge: None,
+        tone: None,
+        action: act_set("issue_status", json!(if show_closed { "open" } else { "all" })),
+    });
+    let row2 = UiNode::Stack {
+        key: Some("issues_toolbar".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: true,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: row2_items,
+    };
 
     let cmp_enriched = |mode: &str, a: &&Enriched<'_>, b: &&Enriched<'_>| -> std::cmp::Ordering {
         match mode {

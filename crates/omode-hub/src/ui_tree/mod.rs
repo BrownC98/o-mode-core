@@ -659,12 +659,15 @@ pub async fn get_ui_tree(
 
 pub(crate) async fn build_ui_tree(
     state: &AppState,
-    tab: String,
+    mut tab: String,
     viewport: String,
     runtime: Option<String>,
     ui_state: Map<String, Value>,
     auth: UiAuthMeta,
 ) -> Result<UiTreeResponse, HubError> {
+    if viewport == "compact" && !CORE_TABS.iter().any(|&(id, _)| id == tab) {
+        tab = "issues".to_string();
+    }
     let ctx = UiContext {
         tab: tab.clone(),
         viewport: viewport.clone(),

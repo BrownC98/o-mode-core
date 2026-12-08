@@ -513,15 +513,6 @@ impl AgentState {
         }
     }
 
-    fn glyph(self) -> &'static str {
-        match self {
-            Self::Blocked => "!",
-            Self::Done => "✓",
-            Self::Working => "●",
-            Self::Idle => "○",
-        }
-    }
-
     fn tone(self) -> Tone {
         match self {
             Self::Blocked => Tone::Bad,
@@ -802,6 +793,23 @@ struct RelTreeData<'a> {
     matched: HashSet<&'a str>,
 }
 
+fn format_program_name(raw: &str) -> String {
+    let t = raw.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "Claude Code".to_string(),
+        "codex" => "Codex".to_string(),
+        "grok" | "grok-build" => "Grok".to_string(),
+        "gemini" => "Gemini".to_string(),
+        _ => {
+            let mut chars = t.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 impl<'a> RelTreeData<'a> {
     fn count_subtree_states(&self, uris: &[&'a str]) -> [usize; 4] {
         // Order: [blocked, done, working, idle]
@@ -836,140 +844,60 @@ impl<'a> RelTreeData<'a> {
         let a = self.by_uri[uri];
         let st = self.states[uri];
         let is_ancestor_only = !self.matched.contains(uri);
+        let addr = short_agent(Some(&a.uri));
 
-        let mut row1: Vec<UiNode> = vec![
-            badge_node(
-                format!("{} {}", st.glyph(), st.label()),
-                Some(if is_ancestor_only { Tone::Muted } else { st.tone() }),
-                false,
-            ),
-            UiNode::Text {
-                key: None,
-                text: short_agent(Some(&a.uri)),
-                variant: Some("mono".to_string()),
-                tone: if is_ancestor_only { Some(Tone::Muted) } else { None },
-                bold: !is_ancestor_only,
-                clamp: None,
-                pre: false,
-            },
-        ];
-
-        if let Some(ref role) = a.role
-            && !role.trim().is_empty()
-        {
-            row1.push(badge_node(
-                role.clone(),
-                Some(if is_ancestor_only { Tone::Muted } else { Tone::Accent }),
-                false,
-            ));
+        // Line 1: Program · Model · Effort (MOCK-002 v7)
+        let mut title_parts: Vec<String> = Vec::new();
+        if let Some(prog) = a.program.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            title_parts.push(format_program_name(prog));
         }
-
-        if multi_rt && !a.runtime.is_empty() {
-            row1.push(badge_node(a.runtime.clone(), Some(Tone::Muted), true));
+        if let Some(model) = a.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            title_parts.push(model.to_string());
         }
+        if let Some(effort) = a.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            title_parts.push(effort.to_string());
+        }
+        let line1 = if title_parts.is_empty() {
+            addr.clone()
+        } else {
+            title_parts.join(" · ")
+        };
 
-        // Cross-box parent badge when parent lives in a different location box
+        // Line 2: addr · role · state · #issues · cross-box parent · runtime
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !addr.is_empty() && addr != line1 {
+            meta_parts.push(addr);
+        }
+        if let Some(role) = a.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta_parts.push(role.to_string());
+        }
+        meta_parts.push(st.label().to_string());
+        if let Some(iss_list) = self.issues_of.get(uri) {
+            for iss_id in iss_list.iter().take(2) {
+                meta_parts.push(format!("#{iss_id}"));
+            }
+        }
         if let Some(Some(p_uri)) = self.parent_of.get(uri)
             && let Some(p_loc) = self.locs.get(p_uri)
             && p_loc.key != *box_loc
         {
-            row1.push(badge_node(
-                format!("↑ {}", short_agent(Some(p_uri))),
-                Some(Tone::Muted),
-                true,
-            ));
+            meta_parts.push(format!("↑ {}", short_agent(Some(p_uri))));
+        }
+        if multi_rt && !a.runtime.is_empty() {
+            meta_parts.push(a.runtime.clone());
         }
 
-        if let Some(iss_list) = self.issues_of.get(uri) {
-            for iss_id in iss_list.iter().take(3) {
-                row1.push(badge_node(format!("#{iss_id}"), Some(Tone::Info), true));
-            }
-        }
-
-        let mut right_items = vec![
-            text_node(
-                rel_time(a.seen_at.as_deref().or(Some(a.updated_at.as_str()))),
-                Some("muted"),
-                Some(Tone::Muted),
-            ),
-            UiNode::Button {
-                key: None,
-                label: "포커스".to_string(),
-                variant: Some("ghost".to_string()),
-                size: Some("sm".to_string()),
-                pressed: false,
-                disabled: false,
-                write_gated: false,
-                badge: None,
-                tone: Some(Tone::Info),
-                action: act_client("focus_agent", json!({ "uri": a.uri })),
-            },
-        ];
-
-        let top_line = UiNode::Stack {
-            key: None,
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: Some("between".to_string()),
-            pad: None,
-            tone: None,
-            indent: None,
-            children: vec![
-                hstack("xs", true, row1),
-                hstack("xs", false, std::mem::take(&mut right_items)),
-            ],
-        };
-
-        let mut lines = vec![top_line];
-
-        let mut sub_bits: Vec<String> = Vec::new();
-        let spec = [a.program.as_deref(), a.model.as_deref(), a.effort.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !spec.is_empty() {
-            sub_bits.push(spec);
-        }
-        if let Some(job) = a
-            .meta
-            .as_ref()
-            .and_then(|m| m.get("job").or_else(|| m.get("tabName")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            sub_bits.push(job.to_string());
-        }
-        if !sub_bits.is_empty() {
-            lines.push(text_node(
-                sub_bits.join(" — "),
-                Some("muted"),
-                Some(Tone::Muted),
-            ));
-        }
-
-        UiNode::Card {
-            key: Some(format!("ag:{uri}")),
-            title: None,
-            subtitle: None,
-            badge: None,
-            badge_tone: None,
-            tone: if is_ancestor_only {
-                Some(Tone::Muted)
-            } else if st == AgentState::Blocked {
-                Some(Tone::Bad)
-            } else if st == AgentState::Working {
-                Some(Tone::Warn)
-            } else {
-                None
-            },
-            header_extra: vec![],
-            children: lines,
+        UiNode::Button {
+            key: Some(format!("agrow:{uri}")),
+            label: line1,
+            variant: Some("agent_row".to_string()),
+            size: Some(if is_ancestor_only { "muted" } else { "md" }.to_string()),
+            pressed: false,
+            disabled: false,
+            write_gated: false,
+            badge: Some(meta_parts.join(" · ")),
+            tone: Some(if is_ancestor_only { Tone::Muted } else { st.tone() }),
+            action: act_client("focus_agent", json!({ "uri": a.uri })),
         }
     }
 
@@ -985,7 +913,8 @@ impl<'a> RelTreeData<'a> {
         if let Some(kids) = self.children_of.get(uri)
             && !kids.is_empty()
         {
-            let kid_nodes = self.render_siblings(ctx, kids, Some(current_loc), depth + 1, multi_rt);
+            let kid_nodes =
+                self.render_siblings(ctx, kids, Some(uri), Some(current_loc), depth + 1, multi_rt);
             items.push(UiNode::Stack {
                 key: None,
                 dir: "v".to_string(),
@@ -1006,6 +935,7 @@ impl<'a> RelTreeData<'a> {
         &self,
         ctx: &UiContext,
         siblings: &[&'a str],
+        parent_uri: Option<&'a str>,
         parent_loc: Option<&LocKey>,
         depth: u8,
         multi_rt: bool,
@@ -1034,6 +964,7 @@ impl<'a> RelTreeData<'a> {
         }
 
         // Render each distinct child/root location group as a collapsible location box
+        let parent_key = parent_uri.unwrap_or("root");
         for loc_key in box_order {
             let group_uris = &box_groups[&loc_key];
             let sample_loc = &self.locs[group_uris[0]];
@@ -1042,25 +973,35 @@ impl<'a> RelTreeData<'a> {
             let counts = self.count_subtree_states(group_uris);
             let mut hextra: Vec<UiNode> = Vec::new();
             if let Some(ref base) = sample_loc.derived_from {
-                hextra.push(badge_node(format!("{base}에서 파생"), Some(Tone::Info), false));
+                hextra.push(badge_node("워크트리", Some(Tone::Warn), false));
+                hextra.push(text_node(
+                    format!("{base} 에서 파생"),
+                    Some("muted"),
+                    Some(Tone::Muted),
+                ));
             }
-            // Priority order: blocked > done > working > idle
+            // Compact state dot counters (priority: blocked > working > done > idle)
             if counts[0] > 0 {
-                hextra.push(badge_node(format!("! 막힘 {}", counts[0]), Some(Tone::Bad), false));
-            }
-            if counts[1] > 0 {
-                hextra.push(badge_node(format!("✓ 끝남 {}", counts[1]), Some(Tone::Ok), false));
+                hextra.push(badge_node(format!("! {}", counts[0]), Some(Tone::Bad), true));
             }
             if counts[2] > 0 {
-                hextra.push(badge_node(format!("● 작업 중 {}", counts[2]), Some(Tone::Warn), false));
+                hextra.push(badge_node(format!("● {}", counts[2]), Some(Tone::Warn), true));
+            }
+            if counts[1] > 0 {
+                hextra.push(badge_node(format!("✓ {}", counts[1]), Some(Tone::Ok), true));
             }
             if counts[3] > 0 {
-                hextra.push(badge_node(format!("○ 쉼 {}", counts[3]), Some(Tone::Muted), false));
+                hextra.push(badge_node(format!("○ {}", counts[3]), Some(Tone::Muted), true));
             }
 
+            let box_prefix = if sample_loc.derived_from.is_some() {
+                "locbox_wt"
+            } else {
+                "locbox"
+            };
             let box_state_key = format!(
-                "locbox:{}:{}:{}:{}",
-                depth, loc_key.host_id, loc_key.workspace, loc_key.worktree
+                "{box_prefix}:{parent_key}:{depth}:{}:{}:{}",
+                loc_key.host_id, loc_key.workspace, loc_key.worktree
             );
             let is_open = ctx.bool_val(&box_state_key, true);
             let children = if is_open {
@@ -1074,7 +1015,7 @@ impl<'a> RelTreeData<'a> {
 
             let box_tone = if counts[0] > 0 {
                 Some(Tone::Bad)
-            } else if counts[2] > 0 {
+            } else if sample_loc.derived_from.is_some() {
                 Some(Tone::Warn)
             } else {
                 None
@@ -1104,6 +1045,7 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
     let agent_rt = ctx.str_val("agent_rt", "");
     let agent_state = ctx.str_val("agent_state", "all");
     let agent_host = ctx.str_val("agent_host", "");
+    let agent_sort = ctx.str_val("agent_sort", "tree");
     let agent_q = ctx.str_val("agent_q", "");
     let q_low = agent_q.trim().to_ascii_lowercase();
 
@@ -1125,7 +1067,7 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
     let mut addr_to_uri: HashMap<String, &str> = HashMap::new();
     let mut locs: HashMap<&str, AgentLoc> = HashMap::new();
     let mut states: HashMap<&str, AgentState> = HashMap::new();
-    let mut distinct_hosts: BTreeMap<String, String> = BTreeMap::new();
+    let mut distinct_hosts: BTreeMap<String, (String, &'static str, usize)> = BTreeMap::new();
 
     for &a in &all_agents {
         by_uri.insert(a.uri.as_str(), a);
@@ -1136,9 +1078,10 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
             addr_to_uri.insert(addr.clone(), a.uri.as_str());
         }
         let loc = extract_agent_loc(a);
-        distinct_hosts
+        let entry = distinct_hosts
             .entry(loc.key.host_id.clone())
-            .or_insert_with(|| loc.host_label.clone());
+            .or_insert_with(|| (loc.host_label.clone(), loc.host_glyph, 0));
+        entry.2 += 1;
         locs.insert(a.uri.as_str(), loc);
         states.insert(a.uri.as_str(), AgentState::from_agent(a));
     }
@@ -1287,20 +1230,68 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         }
     }
     let sort_uris = |list: &mut Vec<&str>| {
-        list.sort_by(|&a, &b| {
-            states[a]
-                .sort_rank()
-                .cmp(&states[b].sort_rank())
-                .then_with(|| a.cmp(b))
-        });
+        if agent_sort == "state" {
+            list.sort_by(|&a, &b| {
+                states[a]
+                    .sort_rank()
+                    .cmp(&states[b].sort_rank())
+                    .then_with(|| a.cmp(b))
+            });
+        } else {
+            list.sort();
+        }
     };
     sort_uris(&mut roots);
     for list in children_of.values_mut() {
         sort_uris(list);
     }
 
-    // Toolbar: search + non-zero state chips + host chips (>1 host) + runtime chips (>1 runtime)
-    let mut chip_row: Vec<UiNode> = vec![filter_chip_badged(
+    // Toolbar (MOCK-002 v7): Row 1 search + sort toggle, Row 2 state pills, Row 3 host/runtime pills
+    let search_row = UiNode::Stack {
+        key: Some("agents_search_row".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: false,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![
+            UiNode::Input {
+                key: "agent_q".to_string(),
+                label: None,
+                value: agent_q,
+                placeholder: Some("모델 · 주소 · 이슈 · 폴더 검색".to_string()),
+                input_type: Some("search".to_string()),
+                mono: false,
+                disabled: false,
+                on_change: Some(act_set("agent_q", json!("$value"))),
+                on_submit: None,
+            },
+            UiNode::Button {
+                key: Some("btn_agent_sort".to_string()),
+                label: if agent_sort == "state" {
+                    "⇕ 상태 순".to_string()
+                } else {
+                    "⇕ 위계 순".to_string()
+                },
+                variant: Some("default".to_string()),
+                size: Some("sm".to_string()),
+                pressed: agent_sort == "state",
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set(
+                    "agent_sort",
+                    json!(if agent_sort == "state" { "tree" } else { "state" }),
+                ),
+            },
+        ],
+    };
+
+    let mut state_row: Vec<UiNode> = vec![filter_chip_badged(
         "전체",
         Some(base_pool.len().to_string()),
         None,
@@ -1308,14 +1299,14 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         act_set("agent_state", json!("all")),
     )];
     for (st, cnt) in [
-        (AgentState::Blocked, cnt_blocked),
         (AgentState::Working, cnt_working),
+        (AgentState::Blocked, cnt_blocked),
         (AgentState::Idle, cnt_idle),
         (AgentState::Done, cnt_done),
     ] {
         if cnt > 0 || agent_state == st.key() {
             let next = if agent_state == st.key() { "all" } else { st.key() };
-            chip_row.push(filter_chip_badged(
+            state_row.push(filter_chip_badged(
                 st.label(),
                 Some(cnt.to_string()),
                 Some(st.tone()),
@@ -1324,49 +1315,72 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
             ));
         }
     }
-    if distinct_hosts.len() > 1 {
-        for (hid, hlbl) in &distinct_hosts {
-            let active = agent_host == *hid;
-            chip_row.push(filter_chip(
-                hlbl,
-                active,
-                act_set("agent_host", json!(if active { "" } else { hid.as_str() })),
+
+    let mut toolbar_rows = vec![
+        search_row,
+        UiNode::Stack {
+            key: Some("agents_state_row".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: true,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: state_row,
+        },
+    ];
+
+    if distinct_hosts.len() > 1 || multi_rt {
+        let mut host_row: Vec<UiNode> = Vec::new();
+        if distinct_hosts.len() > 1 {
+            for (hid, (hlbl, glyph, cnt)) in &distinct_hosts {
+                let active = agent_host == *hid;
+                host_row.push(filter_chip_badged(
+                    &format!("{glyph} {hlbl}"),
+                    Some(cnt.to_string()),
+                    None,
+                    active,
+                    act_set("agent_host", json!(if active { "" } else { hid.as_str() })),
+                ));
+            }
+            host_row.push(text_node(
+                "호스트를 누르면 그 호스트만",
+                Some("muted"),
+                Some(Tone::Muted),
             ));
         }
-    }
-    if multi_rt {
-        for rt in &active_runtimes {
-            let mut chars = rt.chars();
-            let label = match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => continue,
-            };
-            let active = agent_rt == *rt;
-            chip_row.push(filter_chip(
-                &label,
-                active,
-                act_set("agent_rt", json!(if active { "" } else { rt.as_str() })),
-            ));
+        if multi_rt {
+            for rt in &active_runtimes {
+                let mut chars = rt.chars();
+                let label = match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => continue,
+                };
+                let active = agent_rt == *rt;
+                host_row.push(filter_chip(
+                    &label,
+                    active,
+                    act_set("agent_rt", json!(if active { "" } else { rt.as_str() })),
+                ));
+            }
         }
+        toolbar_rows.push(UiNode::Stack {
+            key: Some("agents_host_row".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: true,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: host_row,
+        });
     }
 
-    let toolbar = vstack(
-        "xs",
-        vec![
-            UiNode::Input {
-                key: "agent_q".to_string(),
-                label: None,
-                value: agent_q,
-                placeholder: Some("에이전트 · 역할 · 위치 · 이슈 찾기".to_string()),
-                input_type: Some("search".to_string()),
-                mono: false,
-                disabled: false,
-                on_change: Some(act_set("agent_q", json!("$value"))),
-                on_submit: None,
-            },
-            hstack("xs", true, chip_row),
-        ],
-    );
+    let toolbar = vstack("xs", toolbar_rows);
 
     let tree_nodes = if roots.is_empty() {
         vec![empty_card("표시할 에이전트가 없습니다.", None, None)]
@@ -1380,7 +1394,7 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
             issues_of,
             matched,
         };
-        data.render_siblings(ctx, &roots, None, 0, multi_rt)
+        data.render_siblings(ctx, &roots, None, None, 0, multi_rt)
     };
 
     UiNode::Stack {
@@ -1504,7 +1518,7 @@ fn render_doc_card(d: &Doc) -> UiNode {
         UiNode::Button {
             key: None,
             label: "열기 ↗".to_string(),
-            variant: Some("default".to_string()),
+            variant: Some("ghost".to_string()),
             size: Some("sm".to_string()),
             pressed: false,
             disabled: false,
@@ -1735,7 +1749,7 @@ pub(crate) async fn build_docs_tab(state: &AppState, ctx: &UiContext) -> Result<
             }
         };
 
-        for d in filtered.iter().take(40) {
+        for d in &filtered {
             let grp = kst_date_group(doc_timestamp_str(d), today_kst);
             if cur_group.as_deref() != Some(grp.as_str()) {
                 flush(&mut sections, cur_group.take(), &mut cur_cards);
@@ -1746,7 +1760,7 @@ pub(crate) async fn build_docs_tab(state: &AppState, ctx: &UiContext) -> Result<
         flush(&mut sections, cur_group, &mut cur_cards);
         vstack("md", sections)
     } else {
-        vstack("xs", filtered.iter().take(40).map(render_doc_card).collect())
+        vstack("xs", filtered.iter().map(render_doc_card).collect())
     };
 
     Ok(UiNode::Stack {

@@ -2960,7 +2960,7 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert_eq!(wide_tabs[4]["group"], "settings");
     assert_eq!(wide_tabs[4]["id"], "events");
 
-    // 2c. tab=rel alias maps to agents (관계) with MOCK-002 v7 location boxes & zero '조회 전용' boilerplate
+    // 2c. tab=rel alias maps to agents (관계) with MOCK-002 v7 location boxes & 1-click agent_row focus
     let (st, rel_tree) = send_json(
         &app,
         Method::GET,
@@ -2973,8 +2973,10 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert_eq!(rel_tree["tab"], "agents");
     let rel_str = serde_json::to_string(&rel_tree["body"]).unwrap();
     assert!(!rel_str.contains("조회 전용"), "관계 tab must remove 조회 전용 boilerplate");
-    assert!(rel_str.contains("포커스"), "관계 tab must keep 1-click 포커스");
+    assert!(rel_str.contains("\"variant\":\"agent_row\""), "관계 tab must render MOCK-002 2-line clickable agent rows");
+    assert!(rel_str.contains("\"name\":\"focus_agent\""), "관계 tab must keep 1-click focus_agent action");
     assert!(rel_str.contains("\"type\":\"collapsible\""), "관계 tab must render collapsible location boxes");
+    assert!(rel_str.contains("locbox:root:0:"), "root locbox key must include parent scope");
 
     // 2d. Docs tab uses Korean kind labels + date grouping + strips API subtitle
     let (st, docs_tree) = send_json(
@@ -3004,6 +3006,133 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     let qs_str = serde_json::to_string(&qs_tree["body"]).unwrap();
     assert!(!qs_str.contains("/api/v1/questions"), "질문 tab must strip API subtitle");
     assert!(qs_str.contains("답 기다림"), "질문 tab must show 답 기다림 chip");
+
+    // 2f. Round 2 reviewer & UX fixes:
+    // (1) Compact viewport coerces non-core settings tabs to 'issues' with active tab highlight
+    for settings_tab in ["events", "roles", "security", "sync"] {
+        let (st, coerced) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/ui/tree?tab={settings_tab}&viewport=compact"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(coerced["tab"], "issues", "compact must coerce {settings_tab} to issues");
+        let active_cnt = coerced["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["active"] == true)
+            .count();
+        assert_eq!(active_cnt, 1, "compact must always have exactly 1 active tab");
+        assert_eq!(coerced["body"]["key"], "panel_issues");
+    }
+
+    // (2) Issues tab uses 4-column issues_fleet + seg_density and NEVER leaks raw tool commands / progress_note
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/125/todos",
+        Some(tok),
+        Some(json!({
+            "text": "Clean human TODO title",
+            "state": "doing",
+            "agent": "herdr://wsl/t14q",
+            "phase": "verify",
+            "progress_note": "Run cargo test --secret-flag",
+            "evidence": { "last_tool": "Bash git status -sb" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    for state_q in [
+        "",
+        "&state=%7B%22issue_density%22%3A%22full%22%2C%22issue_layout%22%3A%22list%22%7D",
+    ] {
+        let (st, iss_tree) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/ui/tree?tab=issues&viewport=compact{state_q}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let body_s = serde_json::to_string(&iss_tree["body"]).unwrap();
+        assert!(body_s.contains("\"key\":\"issues_fleet\""), "issues must emit 4-col issues_fleet");
+        assert!(body_s.contains("\"key\":\"seg_density\""), "issues must emit segmented density control");
+        assert!(!body_s.contains("Bash git status -sb"), "must NEVER render raw evidence.last_tool");
+        assert!(!body_s.contains("Run cargo test --secret-flag"), "must NEVER render raw command progress_note");
+    }
+
+    // (3) Sibling parents at equal depth get distinct parent-scoped locbox keys
+    for (uri, parent, proj) in [
+        ("herdr://wsl/p1", None, "/path/to/repo-a"),
+        ("herdr://wsl/p2", None, "/path/to/repo-a"),
+        ("herdr://wsl/c1", Some("herdr://wsl/p1"), "/path/to/repo-b"),
+        ("herdr://wsl/c2", Some("herdr://wsl/p2"), "/path/to/repo-b"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/agents",
+            Some(tok),
+            Some(json!({
+                "uri": uri,
+                "role": "worker-mid",
+                "state": "working",
+                "project": proj,
+                "parent_uri": parent
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, sib_rel) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=agents&viewport=compact",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sib_rel_s = serde_json::to_string(&sib_rel["body"]).unwrap();
+    assert!(sib_rel_s.contains("locbox:herdr://wsl/p1:1:"), "child locbox must include parent p1 URI");
+    assert!(sib_rel_s.contains("locbox:herdr://wsl/p2:1:"), "child locbox must include parent p2 URI");
+
+    // (4) Docs tab does not silently truncate at 40 when >40 docs exist
+    for i in 1..=44 {
+        let (st, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/docs",
+            Some(tok),
+            Some(json!({
+                "path": format!("/path/to/RPT-{i:03}.html"),
+                "id": format!("RPT-{i:03}"),
+                "kind": "progress",
+                "title": format!("Report item {i}"),
+                "state": "final"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, many_docs) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let many_docs_s = serde_json::to_string(&many_docs["body"]).unwrap();
+    let doc_cards = many_docs_s.matches("\"key\":\"doc:/path/to/").count();
+    assert_eq!(doc_cards, 45, "docs tab must render all 45 docs without truncating at 40");
 
     // 3. POST /api/v1/ui/action enforces D3 write auth (401 without token)
     let (st, _) = send_json(
