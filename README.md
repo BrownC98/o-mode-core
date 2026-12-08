@@ -4,6 +4,11 @@ Herdr · Paseo · Loom · Orca 4개 도구에서 o-mode 정적 정책과 동적 
 
 Unified Single Source of Truth (SSOT) in Rust for o-mode static policy, cross-tool sync adapters, and the Dockerized HTTP/JSON + SQLite WAL runtime hub across Herdr, Paseo, Loom, and Orca.
 
+## 문서 / Documentation
+
+- [`AGENTS.md`](AGENTS.md) — 에이전트·개발자 공용 개발 지침 (저장소 구조, 불변 정책, 병렬 협업, Public 보안 및 표준 검증 명령)
+- [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) — 새 개발 플랫폼(macOS · Linux · Windows/WSL2)에서 `o-mode` 사용환경 구축 및 신규 어댑터 연동 런북
+
 ## 아키텍처 / Architecture
 
 Rust Cargo Workspace (단일 언어 코드베이스):
