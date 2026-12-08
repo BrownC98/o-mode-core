@@ -177,6 +177,14 @@ fn plan_herdr(policy: &LoadedPolicy, target: &HerdrTarget) -> Result<Vec<Planned
                 format!("herdr role {}", role.key),
             )?);
         }
+        if let Some(agent_dir) = roles_dir.parent() {
+            ops.push(plan_file_write(
+                "herdr",
+                agent_dir.join("intro.md"),
+                policy.intro.clone(),
+                "herdr agent/intro.md".into(),
+            )?);
+        }
     }
 
     if let Some(ref prog_str) = target.programs_json {
@@ -552,6 +560,12 @@ fn plan_paseo(policy: &LoadedPolicy, target: &PaseoTarget) -> Result<Vec<Planned
                 format!("paseo agent/roles/{}.md", role.key),
             )?);
         }
+        ops.push(plan_file_write(
+            "paseo",
+            pdir.join("agent").join("intro.md"),
+            policy.intro.clone(),
+            "paseo agent/intro.md".into(),
+        )?);
     }
 
     for cfg in &target.configs {
@@ -1129,6 +1143,9 @@ fn collect_allowed_targets(local_cfg: &crate::LocalConfig) -> HashSet<PathBuf> {
             ] {
                 allowed.insert(base.join(format!("{k}.md")));
             }
+            if let Some(parent) = base.parent() {
+                allowed.insert(parent.join("intro.md"));
+            }
         }
         if let Some(ref pj) = h.programs_json {
             allowed.insert(expand_home(pj));
@@ -1139,6 +1156,7 @@ fn collect_allowed_targets(local_cfg: &crate::LocalConfig) -> HashSet<PathBuf> {
             let base = expand_home(pd);
             allowed.insert(base.join("docs").join("roles").join("profiles.json"));
             allowed.insert(base.join("docs").join("roles").join("baton-switch.json"));
+            allowed.insert(base.join("agent").join("intro.md"));
             for k in [
                 "lead",
                 "planner",

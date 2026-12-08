@@ -15,9 +15,10 @@ use omode_common::public_check::{load_extra_denylist, scan_directory};
 use omode_common::sync::{SyncMode, list_backups, restore_backup, run_sync};
 use omode_common::{
     BatonPolicy, CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, HookIngestRequest,
-    LoadedPolicy, LocalConfig, ProgramsPolicy, RolesDoc, StreamEvent, TodoInput,
-    TodoProgressRequest, UpdateIssueRequest, UpsertAgentRequest, atomic_write_file, expand_home,
-    home_dir, load_local_config, now_iso, validate_policy,
+    INTRO_REQUIRED_PLACEHOLDERS, LoadedPolicy, LocalConfig, ProgramsPolicy, RolesDoc, StreamEvent,
+    TodoInput, TodoProgressRequest, UpdateIssueRequest, UpsertAgentRequest, atomic_write_file,
+    expand_home, home_dir, load_local_config, normalize_newlines, now_iso,
+    validate_intro_template, validate_policy,
 };
 use regex::RegexBuilder;
 use serde::Deserialize;
@@ -186,6 +187,15 @@ impl AppState {
             overlay
         } else {
             self.policy_dir.join(format!("{name}.json"))
+        }
+    }
+
+    fn policy_intro_read_path(&self) -> (PathBuf, &'static str) {
+        let overlay = self.policy_overlay_dir().join("intro.md");
+        if overlay.exists() {
+            (overlay, "data-overlay")
+        } else {
+            (self.policy_dir.join("intro.md"), "policy-dir")
         }
     }
 
@@ -665,6 +675,78 @@ async fn get_ste_orwell(State(state): State<AppState>) -> Result<Json<Value>, Ap
     Ok(Json(json!({ "content": content })))
 }
 
+#[derive(Deserialize)]
+struct PutIntroRequest {
+    content: String,
+}
+
+async fn get_policy_intro(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let (path, storage) = state.policy_intro_read_path();
+    let content = fs::read_to_string(&path)
+        .map_err(|_| HubError::not_found("policy_not_found", "intro.md not found"))?;
+    Ok(Json(json!({
+        "content": normalize_newlines(&content),
+        "placeholders": INTRO_REQUIRED_PLACEHOLDERS,
+        "storage": storage
+    })))
+}
+
+async fn put_policy_intro(
+    State(state): State<AppState>,
+    Json(payload): Json<PutIntroRequest>,
+) -> Result<Json<Value>, AppError> {
+    let clean = normalize_newlines(&payload.content);
+    if let Err(msg) = validate_intro_template(&clean) {
+        return Err(HubError::bad_request("policy_violation", msg).into());
+    }
+    let final_text = format!("{}\n", clean.trim());
+
+    let storage = if state.policy_dir_writable() {
+        let primary = state.policy_dir.join("intro.md");
+        atomic_write_file(&primary, &final_text).map_err(|e| HubError::Http {
+            status: 500,
+            code: "policy_write_failed",
+            message: format!("Failed writing policy intro: {e}"),
+        })?;
+        let overlay = state.policy_overlay_dir().join("intro.md");
+        if overlay.exists() {
+            let _ = fs::remove_file(&overlay);
+        }
+        "policy-dir"
+    } else {
+        let overlay = state.policy_overlay_dir().join("intro.md");
+        atomic_write_file(&overlay, &final_text).map_err(|e| HubError::Http {
+            status: 500,
+            code: "policy_write_failed",
+            message: format!("Failed writing policy intro overlay: {e}"),
+        })?;
+        "data-overlay"
+    };
+
+    let ev = state
+        .db
+        .record_event(
+            "policy.update",
+            Some("policy"),
+            Some("intro"),
+            Some("console"),
+            Some(json!({
+                "policy": "intro",
+                "storage": storage
+            })),
+        )
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "name": "intro",
+        "storage": storage,
+        "eventId": ev.id,
+        "content": final_text,
+        "placeholders": INTRO_REQUIRED_PLACEHOLDERS
+    })))
+}
+
 async fn put_policy(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
@@ -794,10 +876,16 @@ async fn put_policy(
         _ => unreachable!(),
     };
 
+    let (intro_path, _) = state.policy_intro_read_path();
+    let cur_intro = fs::read_to_string(&intro_path)
+        .map(|s| normalize_newlines(&s))
+        .map_err(|_| HubError::not_found("policy_not_found", "intro.md not found"))?;
+
     let loaded = LoadedPolicy {
         roles: next_roles,
         baton: next_baton,
         programs: next_programs,
+        intro: cur_intro,
     };
     if let Err(err) = validate_policy(&loaded) {
         return Err(HubError::bad_request("policy_violation", err.to_string()).into());
@@ -1768,6 +1856,10 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
         .route("/api/v1/handoff", post(handoff))
         .route("/api/v1/policy/prompts", get(get_policy_prompts))
         .route("/api/v1/policy/ste-orwell", get(get_ste_orwell))
+        .route(
+            "/api/v1/policy/intro",
+            get(get_policy_intro).put(put_policy_intro),
+        )
         .route("/api/v1/policy/{name}", get(get_policy).put(put_policy))
         .route("/api/v1/sync", post(post_sync))
         .route("/api/v1/sync/status", get(get_sync_status))

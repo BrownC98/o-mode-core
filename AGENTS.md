@@ -10,7 +10,7 @@ For initial setup on a new machine, follow [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.
 - `crates/omode-common`: static policy schema, local config (`~/.o-mode/local.json`) loader, `validate_policy`, domain models, standard runtime URIs (`herdr://`, `paseo://`, `loom://`, `orca://`).
 - `crates/omode-hub`: single-owner SQLite WAL HTTP/JSON daemon (`axum`, `sqlx`, `migrations/0001_initial.sql`), bound to `127.0.0.1:47721`.
 - `crates/omode-cli`: `omode-core` binary with `sync`, `migrate`, `hub`, and `check-public`.
-- `policy/`: static SSOT files (`roles.json`, `baton.json`, `programs.json`, `ste-orwell.md`) and local config template (`local.example.json`).
+- `policy/`: static SSOT files (`roles.json`, `baton.json`, `programs.json`, `ste-orwell.md`, `intro.md`) and local config template (`local.example.json`).
 - `roles/*.md`: default role instructions (`lead`, `planner`, `designer`, `worker-easy`, `worker-mid`, `worker-high`, `reviewer`, `inquiry-resolver`).
 - `hub/`: Docker hub files (`compose.yml`, `Dockerfile`).
 - `docs/BOOTSTRAP.md`: platform bootstrap and new adapter runbook.

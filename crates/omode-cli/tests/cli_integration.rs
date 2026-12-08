@@ -180,10 +180,14 @@ async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
     assert!(hp.contains("program: grok") && hp.contains("model: gemini-4-neon"));
     let hd = fs::read_to_string(herdr_roles.join("designer.md")).unwrap();
     assert!(hd.contains("model: claude-opus-5-5") && hd.contains("effort: medium"));
+    let herdr_intro = fs::read_to_string(herdr_roles.parent().unwrap().join("intro.md")).unwrap();
+    assert!(herdr_intro.contains("{{role}}") && herdr_intro.contains("Raptor-3:"));
     let progs: Value = serde_json::from_str(&fs::read_to_string(&herdr_programs).unwrap()).unwrap();
     assert_eq!(progs["programs"]["cursor"]["run"], json!(["grok", "--always-approve"]));
 
     // Verify Paseo
+    let paseo_intro = fs::read_to_string(paseo_plugin.join("agent/intro.md")).unwrap();
+    assert_eq!(paseo_intro, herdr_intro);
     let profiles: Value = serde_json::from_str(
         &fs::read_to_string(paseo_plugin.join("docs/roles/profiles.json")).unwrap(),
     )
@@ -244,6 +248,105 @@ async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
         .unwrap();
     assert!(check_after.ok);
     assert_eq!(check_after.changed_count, 0);
+}
+
+#[tokio::test]
+async fn sync_projects_policy_intro_to_herdr_and_paseo_agent_intro_md() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+
+    let herdr_agent = dir.join("herdr").join("agent");
+    let herdr_roles = herdr_agent.join("roles");
+    fs::create_dir_all(&herdr_roles).unwrap();
+    fs::write(herdr_agent.join("intro.md"), "old herdr intro\n").unwrap();
+
+    let paseo_plugin = dir.join("paseo").join("plugin");
+    fs::create_dir_all(paseo_plugin.join("agent").join("roles")).unwrap();
+    fs::create_dir_all(paseo_plugin.join("docs").join("roles")).unwrap();
+    fs::write(paseo_plugin.join("agent").join("intro.md"), "old paseo intro\n").unwrap();
+
+    let cfg_path = dir.join("local.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "backupDir": dir.join("backups").display().to_string(),
+            "targets": {
+                "herdr": {
+                    "enabled": true,
+                    "rolesDir": herdr_roles.display().to_string()
+                },
+                "paseo": {
+                    "enabled": true,
+                    "pluginDir": paseo_plugin.display().to_string()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    let expected = fs::read_to_string(repo_root().join("policy").join("intro.md")).unwrap();
+
+    // Apply projects policy/intro.md to both Herdr agent/intro.md and Paseo agent/intro.md
+    let applied = run_sync(&repo_root(), Some(cfg_str), SyncMode::Apply, None)
+        .await
+        .unwrap();
+    assert!(applied.ok);
+    assert!(
+        applied
+            .results
+            .iter()
+            .any(|r| r.adapter == "herdr" && r.label == "herdr agent/intro.md" && r.applied)
+    );
+    assert!(
+        applied
+            .results
+            .iter()
+            .any(|r| r.adapter == "paseo" && r.label == "paseo agent/intro.md" && r.applied)
+    );
+
+    let got_herdr = fs::read_to_string(herdr_agent.join("intro.md")).unwrap();
+    let got_paseo = fs::read_to_string(paseo_plugin.join("agent").join("intro.md")).unwrap();
+    assert_eq!(got_herdr, expected);
+    assert_eq!(got_paseo, expected);
+    for ph in [
+        "{{role}}",
+        "{{up}}",
+        "{{skill_path}}",
+        "{{omode_cmd}}",
+        "{{hc_cmd}}",
+        "{{wsl_note}}",
+    ] {
+        assert!(got_herdr.contains(ph), "herdr intro missing {ph}");
+        assert!(got_paseo.contains(ph), "paseo intro missing {ph}");
+    }
+
+    // Check passes with 0 drift
+    let chk = run_sync(&repo_root(), Some(cfg_str), SyncMode::Check, None)
+        .await
+        .unwrap();
+    assert!(chk.ok);
+    assert_eq!(chk.changed_count, 0);
+
+    // Backup restore restores both agent/intro.md files
+    let backup_id = PathBuf::from(applied.backup_root.as_ref().unwrap())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let restored = omode_cli::sync::restore_backup(Some(cfg_str), &backup_id)
+        .await
+        .unwrap();
+    assert!(restored.ok);
+    assert_eq!(
+        fs::read_to_string(herdr_agent.join("intro.md")).unwrap(),
+        "old herdr intro\n"
+    );
+    assert_eq!(
+        fs::read_to_string(paseo_plugin.join("agent").join("intro.md")).unwrap(),
+        "old paseo intro\n"
+    );
 }
 
 #[tokio::test]

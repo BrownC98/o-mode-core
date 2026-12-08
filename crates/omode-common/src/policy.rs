@@ -15,6 +15,14 @@ pub const GROK_DESIGNER_MODEL: &str = "claude-opus-5-5";
 pub const GROK_DESIGNER_EFFORT: &str = "medium";
 pub const GROK_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub const GROK_DEFAULT_EFFORT: &str = "high";
+pub const INTRO_REQUIRED_PLACEHOLDERS: &[&str] = &[
+    "{{role}}",
+    "{{up}}",
+    "{{skill_path}}",
+    "{{omode_cmd}}",
+    "{{hc_cmd}}",
+    "{{wsl_note}}",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +214,7 @@ pub struct LoadedPolicy {
     pub roles: Vec<Role>,
     pub baton: BatonPolicy,
     pub programs: ProgramsPolicy,
+    pub intro: String,
 }
 
 impl LoadedPolicy {
@@ -332,10 +341,42 @@ pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
         ));
     }
 
+    if let Err(msg) = validate_intro_template(&policy.intro) {
+        errors.push(msg);
+    }
+
     if !errors.is_empty() {
         return Err(CommonError::PolicyViolation(errors.join("\n- ")));
     }
     Ok(())
+}
+
+pub fn validate_intro_template(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("policy/intro.md must not be empty".to_string());
+    }
+    let missing: Vec<&str> = INTRO_REQUIRED_PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|ph| !content.contains(ph))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "policy/intro.md missing required placeholder(s): {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_intro_template(policy_dir: &Path) -> Result<String, CommonError> {
+    let intro_path = policy_dir.join("intro.md");
+    let raw = fs::read_to_string(&intro_path).map_err(|source| CommonError::Io {
+        path: intro_path.display().to_string(),
+        source,
+    })?;
+    let clean = normalize_newlines(&raw);
+    Ok(format!("{}\n", clean.trim()))
 }
 
 pub fn load_policy(repo_root: &Path, local: &LocalConfig) -> Result<LoadedPolicy, CommonError> {
@@ -350,6 +391,7 @@ pub fn load_policy_from_dirs(
     let roles_doc: RolesDoc = read_json_file(&policy_dir.join("roles.json"))?;
     let mut baton: BatonPolicy = read_json_file(&policy_dir.join("baton.json"))?;
     let programs: ProgramsPolicy = read_json_file(&policy_dir.join("programs.json"))?;
+    let intro = read_intro_template(policy_dir)?;
 
     let role_files_dir = local.role_files_dir.as_deref().map(expand_home);
     let mut roles = Vec::with_capacity(roles_doc.roles.len());
@@ -401,7 +443,7 @@ pub fn load_policy_from_dirs(
     }
 
     baton.target_provider = normalize_program(&baton.target_provider);
-    let policy = LoadedPolicy { roles, baton, programs };
+    let policy = LoadedPolicy { roles, baton, programs, intro };
     validate_policy(&policy)?;
     Ok(policy)
 }
@@ -552,6 +594,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Grok designer must be"));
+
+        let mut bad_intro = valid.clone();
+        bad_intro.intro = "missing placeholders".into();
+        assert!(validate_policy(&bad_intro)
+            .unwrap_err()
+            .to_string()
+            .contains("missing required placeholder"));
+
+        assert!(validate_intro_template("   \n").unwrap_err().contains("must not be empty"));
+    }
+
+    #[test]
+    fn load_policy_loads_canonical_intro_template() {
+        let policy = load_policy(&repo_root(), &LocalConfig::default()).expect("policy loads");
+        for ph in INTRO_REQUIRED_PLACEHOLDERS {
+            assert!(policy.intro.contains(ph), "missing placeholder {ph}");
+        }
+        assert!(policy.intro.contains("STE-Orwell"));
+        assert!(policy.intro.contains("Questions tab"));
+        assert!(policy.intro.contains("Raptor-3:"));
     }
 
     #[test]

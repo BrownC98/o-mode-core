@@ -1691,6 +1691,7 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
         "/api/v1/policy/roles",
         "/api/v1/policy/prompts",
         "/api/v1/policy/ste-orwell",
+        "/api/v1/policy/intro",
         "/api/v1/sync/status?check=true",
     ] {
         let (st, _) = send_json(&app, Method::GET, path, None, None).await;
@@ -1797,6 +1798,8 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     assert_eq!(st, StatusCode::OK);
     assert!(applied["changedCount"].as_u64().unwrap() > 0);
     assert!(herdr_roles_dir.join("worker-mid.md").exists());
+    let synced_intro = std::fs::read_to_string(herdr_dir.join("agent").join("intro.md")).unwrap();
+    assert!(synced_intro.contains("{{role}}") && synced_intro.contains("Raptor-3:"));
 
     // After apply, check reports 0 drift
     let (st, chk) = send_json(
@@ -2533,5 +2536,137 @@ async fn hub_api_q83_embed_doc_viewer_and_answer_sse() {
     assert!(sse_text.contains("\"from\":\"herdr://wsl/t101\""), "SSE: {sse_text}");
     assert!(sse_text.contains("\"to\":\"herdr://wsl/t101\""), "SSE: {sse_text}");
     assert!(sse_text.contains("\"by\":\"console\""), "SSE: {sse_text}");
+}
+
+#[tokio::test]
+async fn hub_api_policy_intro_get_put_d3_auth_and_validation() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let policy_dir = repo_root.join("policy");
+    let roles_dir = repo_root.join("roles");
+    let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    copy_dir_files(&real_root.join("policy"), &policy_dir);
+    copy_dir_files(&real_root.join("roles"), &roles_dir);
+
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = HubDb::connect(data_dir.join("intro.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(
+        AppState::new(
+            db,
+            data_dir.display().to_string(),
+            Some("intro-write-secret".into()),
+            policy_dir.clone(),
+        )
+        .with_roles_dir(Some(roles_dir))
+        .with_repo_root(Some(repo_root)),
+    );
+
+    // 1. D3 write-only mode allows unauthenticated GET /api/v1/policy/intro
+    let (st, intro) = send_json(&app, Method::GET, "/api/v1/policy/intro", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let content = intro["content"].as_str().unwrap();
+    for ph in [
+        "{{role}}",
+        "{{up}}",
+        "{{skill_path}}",
+        "{{omode_cmd}}",
+        "{{hc_cmd}}",
+        "{{wsl_note}}",
+    ] {
+        assert!(content.contains(ph), "missing placeholder {ph}");
+    }
+    assert!(content.contains("STE-Orwell"));
+    assert!(content.contains("Questions tab"));
+    assert!(content.contains("Raptor-3:"));
+    assert_eq!(intro["placeholders"].as_array().unwrap().len(), 6);
+
+    // 2. PUT /api/v1/policy/intro rejects unauthenticated write with 401
+    let (st, unauth) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/intro",
+        None,
+        Some(json!({ "content": content })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth["error"], "unauthorized");
+
+    // 3. PUT /api/v1/policy/intro rejects missing placeholders with 400
+    let (st, bad) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/intro",
+        Some("intro-write-secret"),
+        Some(json!({ "content": "[o-mode] Role: {{role}}. Missing rest." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["error"], "policy_violation");
+
+    // 4. Valid PUT /api/v1/policy/intro persists and is returned by subsequent GET
+    let updated = format!("{content}# updated-marker\n");
+    let (st, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/intro",
+        Some("intro-write-secret"),
+        Some(json!({ "content": updated })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["name"], "intro");
+    assert_eq!(saved["storage"], "policy-dir");
+    assert!(saved["eventId"].as_i64().unwrap() > 0);
+
+    let (st, reloaded) = send_json(&app, Method::GET, "/api/v1/policy/intro", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(reloaded["content"].as_str().unwrap().contains("# updated-marker"));
+    assert!(
+        std::fs::read_to_string(policy_dir.join("intro.md"))
+            .unwrap()
+            .contains("# updated-marker")
+    );
+
+    // 5. Read-only policy_dir falls back to data-overlay for PUT and GET
+    let ro_dir = tmp.path().join("ro-policy");
+    copy_dir_files(&policy_dir, &ro_dir);
+    let mut perms = std::fs::metadata(ro_dir.join("roles.json"))
+        .unwrap()
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(ro_dir.join("roles.json"), perms).unwrap();
+    let ro_data = tmp.path().join("ro-data");
+    std::fs::create_dir_all(&ro_data).unwrap();
+    let ro_db = HubDb::connect(ro_data.join("ro.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let ro_app = build_router(AppState::new(
+        ro_db,
+        ro_data.display().to_string(),
+        Some("intro-write-secret".into()),
+        ro_dir.clone(),
+    ));
+    let overlay_text = format!("{content}# overlay-marker\n");
+    let (st, ov_saved) = send_json(
+        &ro_app,
+        Method::PUT,
+        "/api/v1/policy/intro",
+        Some("intro-write-secret"),
+        Some(json!({ "content": overlay_text })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov_saved["storage"], "data-overlay");
+    let (st, ov_got) = send_json(&ro_app, Method::GET, "/api/v1/policy/intro", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov_got["storage"], "data-overlay");
+    assert!(ov_got["content"].as_str().unwrap().contains("# overlay-marker"));
 }
 
