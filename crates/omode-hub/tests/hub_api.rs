@@ -3252,8 +3252,8 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(intro_res["clear_keys"], json!(["policy_intro_content"]));
 
-    // P1 #4: sync_apply reaches 0 drift; subsequent policy edit invalidates last_sync_report
-    // so GET /api/v1/ui/tree?tab=sync runs SyncMode::Check and surfaces live drift immediately.
+    // P1 #4 + Round 2 P1: sync_apply directly reflects 0 drift in apply_res.tree (no dry-run needed);
+    // subsequent policy edit invalidates last_sync_report so GET /api/v1/ui/tree?tab=sync runs SyncMode::Check.
     let (st, apply_res) = send_json(
         &app,
         Method::POST,
@@ -3263,19 +3263,15 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let _ = apply_res;
-    // After apply, a fresh dry-run should report 0 changes
-    let (st, dry_after) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/ui/action",
-        Some(tok),
-        Some(json!({ "action": "sync_dry_run", "tab": "sync" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let synced_hdr = serde_json::to_string(&dry_after["tree"]["header"]).unwrap();
-    assert!(synced_hdr.contains("4도구 동기화 일치"), "expected clean sync badge: {synced_hdr}");
+    let applied_hdr = serde_json::to_string(&apply_res["tree"]["header"]).unwrap();
+    assert!(
+        applied_hdr.contains("4도구 동기화 일치"),
+        "expected apply_res.tree header to reflect 0 drift immediately: {applied_hdr}"
+    );
+    assert!(
+        !applied_hdr.contains("드리프트"),
+        "apply_res.tree must not retain stale pre-apply drift: {applied_hdr}"
+    );
 
     // Mutate role prompt (synced to herdr rolesDir) -> must invalidate last_sync_report
     let (st, _) = send_json(
@@ -3333,5 +3329,9 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     assert!(html.contains("parsed.protocol !== 'http:' && parsed.protocol !== 'https:'"));
     assert!(html.contains("if (rawV !== '$value') S.localInputs.delete(k)"));
     assert!(html.contains("S.localInputs.clear()"));
+    assert!(html.contains("S.sseState === 'connecting'"));
+    assert!(html.contains("id=\"offline-banner\" role=\"alert\""));
+    assert!(html.contains("id=\"toast-banner\" role=\"status\" aria-live=\"polite\""));
+    assert!(html.contains("tr.tabIndex = 0;"));
 }
 

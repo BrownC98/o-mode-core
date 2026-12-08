@@ -1132,6 +1132,10 @@ pub(crate) async fn execute_sync(
         .await
         .map_err(|e| HubError::bad_request("sync_failed", e.to_string()))?;
 
+    if matches!(mode, SyncMode::Apply) {
+        state.ui_cache.write().await.last_sync_report = None;
+    }
+
     let kind = match mode {
         SyncMode::Check => "sync.check",
         SyncMode::DryRun => "sync.dry_run",

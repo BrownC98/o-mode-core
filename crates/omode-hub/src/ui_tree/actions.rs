@@ -247,7 +247,6 @@ pub async fn post_ui_action(
                 .and_then(Value::as_str)
                 .map(|b| format!(" · 백업 {b}"))
                 .unwrap_or_default();
-            state.ui_cache.write().await.last_sync_report = Some(rep);
             format!("적용 완료: {changed}개 반영{bk}")
         }
         "sync_restore" => {

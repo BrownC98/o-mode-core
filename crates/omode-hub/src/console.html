@@ -190,15 +190,15 @@ html.embed .s-card { padding: 9px; gap: 7px; }
     <span class="badge-o">o-mode</span>
     <span class="ttl">콘솔</span>
     <div class="hdr-slot" id="hdr-slot"></div>
-    <span class="s-badge tone-ok" id="sse-badge" role="status"><span class="s-dot"></span>SSE 연결 중</span>
+    <span class="s-badge tone-muted" id="sse-badge" role="status"><span class="s-dot"></span>SSE 연결 중</span>
   </header>
 
   <div>
-    <div class="banner bad" id="offline-banner" hidden>
+    <div class="banner bad" id="offline-banner" role="alert" hidden>
       <span class="grow"><b>허브에 연결할 수 없습니다.</b> 마지막 값을 표시하며 저장 · 동기화 · 답 보내기가 잠깁니다.</span>
       <button type="button" class="s-btn sz-sm" id="btn-reconnect">지금 다시 연결</button>
     </div>
-    <div class="banner ok" id="toast-banner" hidden>
+    <div class="banner ok" id="toast-banner" role="status" aria-live="polite" hidden>
       <span class="grow" id="toast-msg"></span>
       <button type="button" class="s-btn sz-sm" id="btn-toast-close">닫기</button>
     </div>
@@ -278,6 +278,10 @@ html.embed .s-card { padding: 9px; gap: 7px; }
     if (S.sseState === 'live') {
       b.className = 's-badge tone-ok';
       b.innerHTML = '<span class="s-dot"></span>SSE 실시간';
+      $('#offline-banner').hidden = true;
+    } else if (S.sseState === 'connecting') {
+      b.className = 's-badge tone-muted';
+      b.innerHTML = '<span class="s-dot"></span>SSE 연결 중';
       $('#offline-banner').hidden = true;
     } else if (S.sseState === 'reconnecting') {
       const sec = Math.max(1, Math.floor((Date.now() - S.sseDownAt) / 1000));
@@ -572,6 +576,7 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       const inp = el('input', `s-in${node.mono ? ' mono' : ''}`);
       inp.type = node.input_type || 'text';
       inp.dataset.inputKey = node.key;
+      if (!node.label) inp.setAttribute('aria-label', node.placeholder || node.key || '입력');
       inp.value = S.localInputs.has(node.key) ? S.localInputs.get(node.key) : (node.value || '');
       if (node.placeholder) inp.placeholder = node.placeholder;
       inp.disabled = !!node.disabled;
@@ -599,6 +604,7 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       if (node.label) wrap.appendChild(el('span', '', node.label));
       const ta = el('textarea', `s-ta${node.mono ? ' mono' : ''}`);
       ta.dataset.inputKey = node.key;
+      if (!node.label) ta.setAttribute('aria-label', node.placeholder || node.key || '텍스트 입력');
       ta.rows = node.rows || 4;
       ta.value = S.localInputs.has(node.key) ? S.localInputs.get(node.key) : (node.value || '');
       if (node.placeholder) ta.placeholder = node.placeholder;
@@ -614,6 +620,7 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       if (node.label) wrap.appendChild(el('span', '', node.label));
       const sel = el('select', 's-sel');
       sel.dataset.inputKey = node.key;
+      if (!node.label) sel.setAttribute('aria-label', node.key || '선택');
       sel.disabled = !!node.disabled;
       const cur = S.localInputs.has(node.key) ? S.localInputs.get(node.key) : (node.value || '');
       for (const opt of (node.options || [])) {
@@ -664,9 +671,21 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       } else {
         for (const r of node.rows) {
           const tr = document.createElement('tr');
-          if (r.on_click) tr.classList.add('click');
-          if (r.selected) tr.classList.add('sel');
-          if (r.on_click) tr.addEventListener('click', () => dispatchAction(r.on_click));
+          if (r.on_click) {
+            tr.classList.add('click');
+            tr.tabIndex = 0;
+            tr.addEventListener('click', () => dispatchAction(r.on_click));
+            tr.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                dispatchAction(r.on_click);
+              }
+            });
+          }
+          if (r.selected) {
+            tr.classList.add('sel');
+            tr.setAttribute('aria-selected', 'true');
+          }
           for (const cell of (r.cells || [])) {
             const td = document.createElement('td');
             td.appendChild(renderNode(cell));
@@ -819,6 +838,12 @@ html.embed .s-card { padding: 9px; gap: 7px; }
   }
 
   $('#btn-gate-open').addEventListener('click', () => tryUnlock($('#gate-tok').value));
+  $('#gate-tok').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      tryUnlock($('#gate-tok').value);
+    }
+  });
   $('#btn-reconnect').addEventListener('click', () => { fetchTree(); connectSse(); });
   $('#btn-toast-close').addEventListener('click', () => { $('#toast-banner').hidden = true; });
 
