@@ -1149,10 +1149,12 @@ dependencies = [
 name = "omode-common"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "regex",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
 ]
 
@@ -1165,6 +1167,7 @@ dependencies = [
  "chrono",
  "hex",
  "omode-common",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

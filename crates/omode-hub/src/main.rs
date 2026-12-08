@@ -85,9 +85,27 @@ async fn main() -> anyhow::Result<()> {
     let allow_unauth_non_loopback = std::env::var("OMODE_HUB_ALLOW_UNAUTH_NON_LOOPBACK")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let require_read_auth = std::env::var("OMODE_HUB_REQUIRE_READ_AUTH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let policy_dir = std::env::var("OMODE_POLICY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("policy"));
+    let roles_dir = std::env::var("OMODE_ROLES_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let repo_root = std::env::var("OMODE_CORE_ROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let local_config_path = std::env::var("OMODE_LOCAL_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     if !addr.ip().is_loopback() && token.is_none() && !allow_unauth_non_loopback {
@@ -100,15 +118,24 @@ async fn main() -> anyhow::Result<()> {
 
     let db = HubDb::connect(&db_path).await?;
     let health = db.get_health(&data_dir, token.is_some()).await?;
-    let state = AppState {
-        db,
-        data_dir,
-        token: token.clone(),
-        policy_dir,
-    };
+    let mut state = AppState::new(db, data_dir, token.clone(), policy_dir)
+        .with_require_read_auth(require_read_auth);
+    if roles_dir.is_some() {
+        state = state.with_roles_dir(roles_dir);
+    }
+    if repo_root.is_some() {
+        state = state.with_repo_root(repo_root);
+    }
+    if local_config_path.is_some() {
+        state = state.with_local_config_path(local_config_path);
+    }
 
     let auth_mode = if token.is_some() {
-        "bearer"
+        if require_read_auth {
+            "bearer-strict"
+        } else {
+            "bearer-write-only"
+        }
     } else if addr.ip().is_loopback() {
         "loopback"
     } else {

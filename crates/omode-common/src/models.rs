@@ -157,6 +157,14 @@ pub struct HealthResponse {
     pub data_dir: String,
     #[serde(rename = "authRequired")]
     pub auth_required: bool,
+    #[serde(rename = "writeAuthRequired", default)]
+    pub write_auth_required: bool,
+    #[serde(rename = "readAuthRequired", default)]
+    pub read_auth_required: bool,
+    #[serde(default)]
+    pub authenticated: bool,
+    #[serde(rename = "authMode", default)]
+    pub auth_mode: String,
     pub time: String,
 }
 

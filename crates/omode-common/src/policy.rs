@@ -79,6 +79,8 @@ pub struct RoleOverride {
 pub struct RolesDoc {
     pub schema_version: u32,
     pub roles: Vec<Role>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +278,11 @@ pub fn validate_role_invariants(
             "role {role_key}: program \"cursor\" is forbidden (must be \"grok\")"
         ));
     }
+    if program == "claude" {
+        return Err(format!(
+            "role {role_key}: program \"claude\" is forbidden for default roles (use --force-program on explicit human order)"
+        ));
+    }
     if program == "grok" {
         if role_key == "designer" {
             if model != GROK_DESIGNER_MODEL || effort != GROK_DESIGNER_EFFORT {
@@ -332,9 +339,17 @@ pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
 }
 
 pub fn load_policy(repo_root: &Path, local: &LocalConfig) -> Result<LoadedPolicy, CommonError> {
-    let roles_doc: RolesDoc = read_json_file(&repo_root.join("policy").join("roles.json"))?;
-    let mut baton: BatonPolicy = read_json_file(&repo_root.join("policy").join("baton.json"))?;
-    let programs: ProgramsPolicy = read_json_file(&repo_root.join("policy").join("programs.json"))?;
+    load_policy_from_dirs(&repo_root.join("policy"), &repo_root.join("roles"), local)
+}
+
+pub fn load_policy_from_dirs(
+    policy_dir: &Path,
+    roles_dir: &Path,
+    local: &LocalConfig,
+) -> Result<LoadedPolicy, CommonError> {
+    let roles_doc: RolesDoc = read_json_file(&policy_dir.join("roles.json"))?;
+    let mut baton: BatonPolicy = read_json_file(&policy_dir.join("baton.json"))?;
+    let programs: ProgramsPolicy = read_json_file(&policy_dir.join("programs.json"))?;
 
     let role_files_dir = local.role_files_dir.as_deref().map(expand_home);
     let mut roles = Vec::with_capacity(roles_doc.roles.len());
@@ -371,7 +386,7 @@ pub fn load_policy(repo_root: &Path, local: &LocalConfig) -> Result<LoadedPolicy
         role.program = normalize_program(&role.program);
 
         let local_body = role_files_dir.as_ref().map(|d| d.join(format!("{}.md", role.key)));
-        let default_body = repo_root.join("roles").join(format!("{}.md", role.key));
+        let default_body = roles_dir.join(format!("{}.md", role.key));
         let body_path = local_body.filter(|p| p.exists()).unwrap_or(default_body);
         role.body = if body_path.exists() {
             let raw = fs::read_to_string(&body_path).map_err(|source| CommonError::Io {

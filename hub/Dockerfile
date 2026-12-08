@@ -35,18 +35,20 @@ WORKDIR /app
 
 RUN groupadd --gid 10001 --system omode && \
     useradd --uid 10001 --gid omode --system --no-create-home --shell /usr/sbin/nologin omode && \
-    mkdir -p /data /app/policy && \
+    mkdir -p /data /app/policy /app/roles && \
     chown -R omode:omode /data
 
 COPY --from=builder /build/target/release/omode-hub /usr/local/bin/omode-hub
 COPY --chown=root:root policy /app/policy
-RUN chmod -R a-w /app/policy
+COPY --chown=root:root roles /app/roles
+RUN chmod -R a-w /app/policy /app/roles
 
 ENV OMODE_HUB_HOST=0.0.0.0 \
     OMODE_HUB_PORT=47721 \
     OMODE_DATA_DIR=/data \
     OMODE_DB_PATH=/data/omode-hub.db \
     OMODE_POLICY_DIR=/app/policy \
+    OMODE_ROLES_DIR=/app/roles \
     RUST_LOG=info
 
 USER omode

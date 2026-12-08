@@ -136,14 +136,32 @@ Use `omode-hub` REST API as the primary SSOT for all dynamic state (issues, TODO
 
 | Domain | Method and Path | Use |
 |---|---|---|
+| Embedded console & auth | `GET /console`, `GET /api/v1/auth/status` | Built-in web console UI and write/read auth state |
 | Health & summary | `GET /api/v1/health`, `GET /api/v1/status` | SQLite WAL check, aggregate counts |
 | Cross-view & handoff | `GET /api/v1/cross-view`, `POST /api/v1/handoff` | Multi-runtime view and handoff |
-| Static policy | `GET /api/v1/policy/{roles\|baton\|programs}` | Remote policy JSON read |
+| Tracking & progress | `GET /api/v1/tracking`, `POST /api/v1/issues/{id}/todos/{n}/progress` | Reconciled TODO buckets, liveness alerts, sub-steps, and evidence |
+| Real-time SSE stream | `GET /api/v1/events/stream`, `GET /api/v1/events` | Live event stream (`Last-Event-ID`/`after_id` replay, `resync`, 20s keepalive) |
+| Static policy & sync | `GET/PUT /api/v1/policy/{roles\|baton\|programs}`, `GET /api/v1/sync/status`, `POST /api/v1/sync`, `POST /api/v1/check-public` | Policy validation/save, 4-tool drift preview/apply, public safety scan |
 | Issues & TODOs | `GET/POST /api/v1/issues`, `PATCH /api/v1/issues/{id}`, `POST /api/v1/issues/{id}/todos`, `PATCH/DELETE /api/v1/issues/{id}/todos/{todo_id}` | Issue and TODO lifecycle (auto-close issue when all TODOs finish) |
 | Questions & answers | `GET/POST /api/v1/questions`, `POST /api/v1/questions/{id}/answer` | Human choice questions and answers |
 | Docs & answers | `GET/POST /api/v1/docs`, `GET /api/v1/docs/{id}`, `POST /api/v1/docs/{id}/answers` | `MOCK`/`DEC`/`RPT` docs and human decisions |
 | Agents | `GET/POST/DELETE /api/v1/agents` (`?uri=...`), `GET /api/v1/agents/resolve?uri=...` | Register, query, and clean ghost agents |
 | Baton log | `GET/POST /api/v1/baton/log` | Failover and quota switch log |
+
+#### 2-2a. Tracking, Progress, and Real-Time SSE Contract (`#111`)
+
+- **Progress updates (`POST /api/v1/issues/{id}/todos/{n}/progress`)**:
+  - Update `state`, `phase`, `progress_note`, `steps` (upsert or toggle by `id`/`text`), `summary`, `evidence` (merge `branch`, `commit`, `tests`, `files_changed`, `url`), `last_heartbeat`, and `liveness` (`active`, `stalled`, `unreported_idle`, `waiting_human`, `queued`, `completed`).
+  - Auto-close single-remaining-TODO issues when `state="done"` completes the last TODO.
+- **Reconciled tracking (`GET /api/v1/tracking?status=open|all&stale_sec=300`)**:
+  - Group each issue into `working` (`doing` + `ask`), `remaining` (`todo`), and `done` buckets with counts.
+  - Reconcile live agent heartbeats to emit `stalled_todos`, `unreported_idle_todos`, and `untracked_agents`.
+- **Real-time SSE (`GET /api/v1/events/stream`)**:
+  - Stream all hub mutations as Server-Sent Events (`text/event-stream`) with monotonic integer `id:` and `event: <kind>`.
+  - Resume after disconnect via `Last-Event-ID` header or `?after_id=<id>` query parameter (up to `?limit=500`, max `1000`).
+  - Emit `event: resync` (`reason: "gap_exceeded"` or `"lagged"`) when missed events exceed replay capacity; clients re-fetch REST state on `resync`.
+  - Send `: keepalive` comment every 20 seconds so proxies and browsers keep the connection open.
+  - Authenticate with `Authorization: Bearer <token>` or `?token=<token>` (for browser `EventSource`) when `OMODE_HUB_REQUIRE_READ_AUTH=1`. In default D3=2 mode (`OMODE_HUB_REQUIRE_READ_AUTH=0`), reads and SSE stay open while mutations require `OMODE_HUB_TOKEN`.
 
 #### 2-3. Offline Fallback and Watcher Loop
 

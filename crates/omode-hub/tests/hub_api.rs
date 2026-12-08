@@ -49,12 +49,12 @@ async fn hub_api_full_crud_wal_and_events() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("omode-hub.db");
     let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     // Health
     let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
@@ -290,12 +290,15 @@ async fn hub_api_full_crud_wal_and_events() {
 #[tokio::test]
 async fn hub_api_bearer_token_auth_keeps_health_open() {
     let db = HubDb::connect(":memory:").await.unwrap();
-    let app = build_router(AppState {
-        db,
-        data_dir: "/tmp".into(),
-        token: Some("test-hub-secret".into()),
-        policy_dir: repo_policy_dir(),
-    });
+    let app = build_router(
+        AppState::new(
+            db,
+            "/tmp",
+            Some("test-hub-secret".into()),
+            repo_policy_dir(),
+        )
+        .with_require_read_auth(true),
+    );
 
     // Health stays open without token
     let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
@@ -345,12 +348,12 @@ async fn hub_api_stage3_status_cross_view_resolve_and_handoff() {
     let db = HubDb::connect(tmp.path().join("stage3.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     // Register agents across all 4 URI schemes (including uppercase scheme canonicalization)
     for payload in [
@@ -662,12 +665,12 @@ async fn hub_api_concurrent_wal_writes_and_cors_hardening() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("concurrent.db");
     let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: dir.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        dir.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     // P0 regression: 16 concurrent POST /api/v1/issues must ALL succeed with BEGIN IMMEDIATE (0 SQLITE_BUSY)
     let mut handles = Vec::new();
@@ -772,12 +775,12 @@ async fn hub_api_cross_view_and_agents_filters_and_concurrent_wal_writes() {
     let db = HubDb::connect(tmp.path().join("filters.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     for payload in [
         json!({
@@ -991,12 +994,12 @@ async fn hub_api_migration_v1_to_v2_preserves_existing_todos_and_extra_tracking(
 
     // Reconnect via HubDb::connect which applies 0002_todo_tracking.sql
     let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1019,12 +1022,12 @@ async fn hub_api_todo_progress_and_tracking_reconciliation() {
     let db = HubDb::connect(tmp.path().join("tracking.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_policy_dir(),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_policy_dir(),
+    ));
 
     // Register runtime agents:
     // - root (active, excluded from untracked_agents)
@@ -1328,12 +1331,13 @@ async fn hub_api_sse_events_stream_live_replay_keepalive_resync_and_auth() {
     .await
     .unwrap();
     let app = build_router_with_keepalive(
-        AppState {
+        AppState::new(
             db,
-            data_dir: tmp.path().display().to_string(),
-            token: Some("sse-secret".into()),
-            policy_dir: repo_policy_dir(),
-        },
+            tmp.path().display().to_string(),
+            Some("sse-secret".into()),
+            repo_policy_dir(),
+        )
+        .with_require_read_auth(true),
         Duration::from_millis(40),
     );
 
@@ -1561,4 +1565,296 @@ async fn hub_api_sse_events_stream_live_replay_keepalive_resync_and_auth() {
         lag_text.contains("event: resync") && lag_text.contains("\"reason\":\"lagged\""),
         "expected lagged resync event, got: {lag_text}"
     );
+}
+
+fn copy_dir_files(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_file() {
+            std::fs::copy(&path, dst.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let policy_dir = repo_root.join("policy");
+    let roles_dir = repo_root.join("roles");
+    let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    copy_dir_files(&real_root.join("policy"), &policy_dir);
+    copy_dir_files(&real_root.join("roles"), &roles_dir);
+
+    let herdr_dir = tmp.path().join("herdr");
+    let herdr_roles_dir = herdr_dir.join("agent").join("roles");
+    std::fs::create_dir_all(&herdr_roles_dir).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let local_cfg_path = tmp.path().join("local.json");
+    let local_cfg = json!({
+        "backupDir": backup_dir.to_string_lossy(),
+        "targets": {
+            "herdr": {
+                "enabled": true,
+                "rolesDir": herdr_roles_dir.to_string_lossy(),
+                "programsJson": herdr_dir.join("programs.json").to_string_lossy(),
+                "batonJson": herdr_dir.join("baton.json").to_string_lossy()
+            }
+        }
+    });
+    std::fs::write(&local_cfg_path, serde_json::to_string_pretty(&local_cfg).unwrap()).unwrap();
+
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = HubDb::connect(data_dir.join("console.db").to_str().unwrap())
+        .await
+        .unwrap();
+    // D3=2 default: OMODE_HUB_TOKEN set, require_read_auth = false
+    let app = build_router(
+        AppState::new(
+            db,
+            data_dir.display().to_string(),
+            Some("console-write-secret".into()),
+            policy_dir.clone(),
+        )
+        .with_roles_dir(Some(roles_dir.clone()))
+        .with_repo_root(Some(repo_root.clone()))
+        .with_local_config_path(Some(local_cfg_path.clone())),
+    );
+
+    // 1. GET / redirects to /console and GET /console serves embedded HTML without token
+    let root_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(root_resp.headers().get("location").unwrap(), "/console");
+
+    let console_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(console_resp.status(), StatusCode::OK);
+    assert_eq!(
+        console_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let html_bytes = axum::body::to_bytes(console_resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+    assert!(html.contains("o-mode 콘솔"));
+    assert!(html.contains("/api/v1/tracking"));
+    assert!(html.contains("/api/v1/events/stream"));
+
+    // 2. D3=2 auth status: reads stay open, writes require Bearer token
+    let (st, auth_anon) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auth_anon["writeAuthRequired"], true);
+    assert_eq!(auth_anon["readAuthRequired"], false);
+    assert_eq!(auth_anon["authenticated"], false);
+    assert_eq!(auth_anon["authMode"], "write-only");
+
+    let (st, auth_ok) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/auth/status",
+        Some("console-write-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auth_ok["authenticated"], true);
+
+    // Unauthenticated GETs succeed in D3=2 write-only mode
+    for path in [
+        "/api/v1/tracking",
+        "/api/v1/cross-view",
+        "/api/v1/policy/roles",
+        "/api/v1/policy/prompts",
+        "/api/v1/policy/ste-orwell",
+        "/api/v1/sync/status?check=true",
+    ] {
+        let (st, _) = send_json(&app, Method::GET, path, None, None).await;
+        assert_eq!(st, StatusCode::OK, "expected D3=2 read open for {path}");
+    }
+
+    // Unauthenticated writes return 401
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/check-public", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        None,
+        Some(json!({ "mode": "dry-run" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Policy validation & save
+    let (st, mut roles_doc) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Reject Grok invariant violation (designer must stay claude-opus-5-5 / medium)
+    let mut bad_roles = roles_doc.clone();
+    for r in bad_roles["roles"].as_array_mut().unwrap() {
+        if r["key"] == "designer" {
+            r["model"] = json!("gemini-4-neon");
+        }
+    }
+    let (st, err) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/roles",
+        Some("console-write-secret"),
+        Some(bad_roles),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"], "policy_violation");
+
+    // Save valid roles update + role prompt
+    for r in roles_doc["roles"].as_array_mut().unwrap() {
+        if r["key"] == "worker-mid" {
+            r["duty"] = json!("Updated worker-mid duty");
+        }
+    }
+    roles_doc
+        .as_object_mut()
+        .unwrap()
+        .insert("rolePrompts".into(), json!({ "worker-mid": "# Updated prompt\n" }));
+    let (st, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/roles",
+        Some("console-write-secret"),
+        Some(roles_doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["promptsSaved"], 1);
+    assert_eq!(
+        std::fs::read_to_string(roles_dir.join("worker-mid.md")).unwrap(),
+        "# Updated prompt\n"
+    );
+
+    // Reject programs policy if cursor alias is tampered
+    let (st, mut progs_doc) =
+        send_json(&app, Method::GET, "/api/v1/policy/programs", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    progs_doc["aliases"]["cursor"] = json!("codex");
+    let (st, prog_err) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/policy/programs",
+        Some("console-write-secret"),
+        Some(progs_doc),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(prog_err["error"], "policy_violation");
+
+    // 4. Sync dry-run -> apply -> check (0 drift) -> backups -> restore
+    let (st, dry) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        Some("console-write-secret"),
+        Some(json!({ "mode": "dry-run" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(dry["changedCount"].as_u64().unwrap() > 0);
+
+    let (st, applied) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        Some("console-write-secret"),
+        Some(json!({ "mode": "apply" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(applied["changedCount"].as_u64().unwrap() > 0);
+    assert!(herdr_roles_dir.join("worker-mid.md").exists());
+
+    // After apply, check reports 0 drift
+    let (st, chk) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        Some("console-write-secret"),
+        Some(json!({ "mode": "check" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chk["changedCount"], 0);
+    assert_eq!(chk["ok"], true);
+
+    // Edit one synced file and apply again so a backup with manifest is created, then restore it
+    std::fs::write(herdr_roles_dir.join("worker-mid.md"), "drifted content\n").unwrap();
+    let (st, applied2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        Some("console-write-secret"),
+        Some(json!({ "mode": "apply" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(applied2["changedCount"], 1);
+
+    let (st, bks) = send_json(&app, Method::GET, "/api/v1/sync/backups", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let first_bk = bks["items"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, restored) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync/restore",
+        Some("console-write-secret"),
+        Some(json!({ "backup": first_bk })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["ok"], true);
+    assert_eq!(restored["restoredCount"], 1);
+    assert_eq!(
+        std::fs::read_to_string(herdr_roles_dir.join("worker-mid.md")).unwrap(),
+        "drifted content\n"
+    );
+
+    // 5. POST /api/v1/check-public passes with 0 findings on temp clean repo
+    let (st, cp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/check-public",
+        Some("console-write-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp["ok"], true);
+    assert_eq!(cp["findings"].as_array().unwrap().len(), 0);
+    assert!(cp["scannedFiles"].as_u64().unwrap() > 0);
 }

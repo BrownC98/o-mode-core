@@ -365,6 +365,21 @@ impl HubDb {
         let _ = self.events_tx.send(ev);
     }
 
+    pub async fn record_event(
+        &self,
+        kind: &str,
+        entity_type: Option<&str>,
+        entity_id: Option<&str>,
+        actor: Option<&str>,
+        payload: Option<Value>,
+    ) -> Result<StreamEvent, HubError> {
+        let mut tx = self.begin_write().await?;
+        let ev = Self::log_event_tx(&mut tx, kind, entity_type, entity_id, actor, payload).await?;
+        tx.commit().await?;
+        self.publish_event(ev.clone());
+        Ok(ev)
+    }
+
     async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>, HubError> {
         self.pool
             .begin_with("BEGIN IMMEDIATE")
@@ -403,6 +418,14 @@ impl HubDb {
             counts: self.get_counts().await?,
             data_dir: data_dir.to_string(),
             auth_required,
+            write_auth_required: auth_required,
+            read_auth_required: false,
+            authenticated: !auth_required,
+            auth_mode: if auth_required {
+                "write-only".into()
+            } else {
+                "none".into()
+            },
             time: now_iso(),
         })
     }

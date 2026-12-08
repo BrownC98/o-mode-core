@@ -345,12 +345,12 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
     let db = HubDb::connect(tmp.path().join("hub.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
-        db: db.clone(),
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_root().join("policy"),
-    });
+    let app = build_router(AppState::new(
+        db.clone(),
+        tmp.path().display().to_string(),
+        None,
+        repo_root().join("policy"),
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_handle = tokio::spawn(async move {
@@ -582,12 +582,15 @@ async fn hub_client_stage3_status_cross_view_agents_and_handoff() {
     let db = HubDb::connect(tmp.path().join("cli-stage3.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
-        db,
-        data_dir: tmp.path().display().to_string(),
-        token: Some("stage3-cli-token".into()),
-        policy_dir: repo_root().join("policy"),
-    });
+    let app = build_router(
+        AppState::new(
+            db,
+            tmp.path().display().to_string(),
+            Some("stage3-cli-token".into()),
+            repo_root().join("policy"),
+        )
+        .with_require_read_auth(true),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_handle = tokio::spawn(async move {
@@ -776,12 +779,12 @@ async fn hub_client_and_cli_tracking_and_todo_progress_end_to_end() {
     let db = HubDb::connect(tmp.path().join("cli-tracking.db").to_str().unwrap())
         .await
         .unwrap();
-    let app = build_router(AppState {
+    let app = build_router(AppState::new(
         db,
-        data_dir: tmp.path().display().to_string(),
-        token: None,
-        policy_dir: repo_root().join("policy"),
-    });
+        tmp.path().display().to_string(),
+        None,
+        repo_root().join("policy"),
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_handle = tokio::spawn(async move {
