@@ -13,8 +13,8 @@ services:
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:size=16m,noexec,nosuid
-    mem_limit: 256m
+      - /tmp:size=128m,noexec,nosuid
+    mem_limit: 512m
     pids_limit: 128
     ports:
       - "127.0.0.1:47721:47721"

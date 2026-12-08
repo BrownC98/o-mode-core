@@ -2474,6 +2474,8 @@ impl HubDb {
 
     // ---------- Docs & Doc Answers ----------
 
+    const DOC_META_COLS: &'static str = "path, doc_id, kind, title, state, version, open_json, author, owner, project, checked_json, created_at, updated_at, last_answer_json, extra_json";
+
     fn row_to_doc(r: &SqliteRow) -> Doc {
         Doc {
             path: r.get("path"),
@@ -2511,25 +2513,44 @@ impl HubDb {
         id_or_path: &str,
     ) -> Result<Option<SqliteRow>, HubError> {
         let key = normalize_doc_path(id_or_path);
-        if let Some(r) = sqlx::query("SELECT * FROM docs WHERE path = ?")
+        let by_path = format!("SELECT {} FROM docs WHERE path = ?", Self::DOC_META_COLS);
+        if let Some(r) = sqlx::query(&by_path)
             .bind(&key)
             .fetch_optional(&mut **tx)
             .await?
         {
             return Ok(Some(r));
         }
-        Ok(sqlx::query(
-            "SELECT * FROM docs WHERE LOWER(doc_id) = LOWER(?) ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(id_or_path.trim())
-        .fetch_optional(&mut **tx)
-        .await?)
+        let by_id = format!(
+            "SELECT {} FROM docs WHERE LOWER(doc_id) = LOWER(?) ORDER BY updated_at DESC LIMIT 1",
+            Self::DOC_META_COLS
+        );
+        Ok(sqlx::query(&by_id)
+            .bind(id_or_path.trim())
+            .fetch_optional(&mut **tx)
+            .await?)
     }
 
     pub async fn get_doc_html(&self, id_or_path: &str) -> Result<Option<(Doc, Option<String>)>, HubError> {
         let mut tx = self.pool.begin().await?;
-        let Some(row) = Self::find_doc_row_tx(&mut tx, id_or_path).await? else {
-            return Ok(None);
+        let key = normalize_doc_path(id_or_path);
+        let row = if let Some(r) = sqlx::query("SELECT * FROM docs WHERE path = ?")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            r
+        } else {
+            let Some(r) = sqlx::query(
+                "SELECT * FROM docs WHERE LOWER(doc_id) = LOWER(?) ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(id_or_path.trim())
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                return Ok(None);
+            };
+            r
         };
         let html: Option<String> = row.get("html_content");
         let doc = Self::row_to_doc(&row);
@@ -2576,7 +2597,8 @@ impl HubDb {
             Self::upsert_doc_row_tx(&mut tx, &p, &merged, Some(&ts)).await?;
             p
         };
-        let row = sqlx::query("SELECT * FROM docs WHERE path = ?")
+        let by_path = format!("SELECT {} FROM docs WHERE path = ?", Self::DOC_META_COLS);
+        let row = sqlx::query(&by_path)
             .bind(&doc_path)
             .fetch_one(&mut *tx)
             .await?;
@@ -2596,7 +2618,8 @@ impl HubDb {
     }
 
     async fn list_docs_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<DocsList, HubError> {
-        let rows = sqlx::query("SELECT * FROM docs ORDER BY created_at ASC, path ASC")
+        let q = format!("SELECT {} FROM docs ORDER BY created_at ASC, path ASC", Self::DOC_META_COLS);
+        let rows = sqlx::query(&q)
             .fetch_all(&mut **tx)
             .await?;
         Ok(DocsList { items: rows.iter().map(Self::row_to_doc).collect() })
@@ -2680,7 +2703,8 @@ impl HubDb {
             return Err(HubError::bad_request("missing_path", "Doc path cannot be empty"));
         }
         let mut tx = self.begin_write().await?;
-        let mut merged = match sqlx::query("SELECT * FROM docs WHERE path = ?")
+        let by_path = format!("SELECT {} FROM docs WHERE path = ?", Self::DOC_META_COLS);
+        let mut merged = match sqlx::query(&by_path)
             .bind(&doc_path)
             .fetch_optional(&mut *tx)
             .await?
@@ -2706,7 +2730,7 @@ impl HubDb {
             Some(json!({ "path": doc_path })),
         )
         .await?;
-        let row = sqlx::query("SELECT * FROM docs WHERE path = ?")
+        let row = sqlx::query(&by_path)
             .bind(&doc_path)
             .fetch_one(&mut *tx)
             .await?;
@@ -3382,7 +3406,11 @@ impl HubDb {
         } else {
             safe_docs_limit
         };
-        let doc_rows = sqlx::query("SELECT * FROM docs ORDER BY updated_at DESC, path ASC LIMIT ?")
+        let doc_q = format!(
+            "SELECT {} FROM docs ORDER BY updated_at DESC, path ASC LIMIT ?",
+            Self::DOC_META_COLS
+        );
+        let doc_rows = sqlx::query(&doc_q)
             .bind(doc_fetch_limit)
             .fetch_all(&self.pool)
             .await?;
