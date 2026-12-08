@@ -204,24 +204,12 @@ fn find_agent<'a>(uri: &str, agents: &'a [&RuntimeAgent]) -> Option<&'a RuntimeA
     })
 }
 
-fn role_kr(role: &str) -> &str {
-    match role.trim() {
-        "lead" | "root" => "루트",
-        "planner" => "플래너",
-        "designer" => "디자이너",
-        "reviewer" => "리뷰어",
-        "inquiry-resolver" => "문의 담당",
-        "worker-easy" | "worker-mid" | "worker-high" => "워커",
-        other => other,
-    }
-}
-
 fn agent_who_label(uri: &str, agents: &[&RuntimeAgent]) -> String {
     let short = short_agent(Some(uri));
     if let Some(ag) = find_agent(uri, agents)
-        && let Some(role) = ag.role.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(role) = super::effective_agent_role(ag)
     {
-        return format!("{short} · {}", role_kr(role));
+        return format!("{short} · {}", super::agent_role_kr(role));
     }
     short
 }

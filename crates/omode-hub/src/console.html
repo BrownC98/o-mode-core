@@ -135,7 +135,7 @@ button { cursor: pointer; }
 .s-col.tone-ok { border-color: var(--ok-bd); }
 .s-col-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; min-width: 0; }
 .s-col-hd:hover { background: rgba(255, 255, 255, 0.025); }
-.s-col-btn { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex: 1 1 160px; min-width: 0; padding: 2px 0; background: none; border: 0; text-align: left; color: var(--fg); }
+.s-col-btn { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex: 1 1 160px; min-width: 0; min-height: 24px; padding: 3px 0; background: none; border: 0; text-align: left; color: var(--fg); }
 .s-col-arr { font-size: 10.5px; color: var(--dim); width: 11px; flex: none; }
 .s-col-sq { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .s-col-ttl { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; min-width: 0; color: var(--fg); }
@@ -341,14 +341,14 @@ span.m6-pl { cursor: default; color: var(--c-mute); }
 .m6-search { width: 100%; }
 .m6-drawer input::placeholder, .m6-search::placeholder, .m6-memo::placeholder { color: var(--c-mute); }
 .m6-memo { width: 100%; min-width: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); font: 12.5px/1.45 inherit; resize: vertical; caret-color: var(--acc); }
-.m6-memo:focus { border-color: var(--acc); outline: none; }
+.m6-memo:focus { border-color: var(--acc); outline: 2px solid var(--acc); outline-offset: 2px; }
 
 .m6-btn { display: inline-flex; align-items: center; justify-content: center; height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--sub); color: var(--fg); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .m6-btn:hover:not(:disabled) { border-color: var(--acc); }
 .m6-btn.pri { background: var(--acc); border-color: var(--acc); color: var(--bg); font-weight: 700; }
 .m6-btn.pri:hover:not(:disabled) { background: var(--acc-h); border-color: var(--acc-h); }
 .m6-btn:disabled { background: var(--sub); border-color: var(--c-line); color: var(--c-mute); cursor: not-allowed; opacity: .65; }
-.m6-lnk { background: none; border: 0; padding: 0 2px; color: var(--acc-h); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.m6-lnk { display: inline-flex; align-items: center; justify-content: center; min-height: 24px; min-width: 24px; background: none; border: 0; padding: 0 4px; color: var(--acc-h); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .m6-lnk:hover { text-decoration: underline; text-underline-offset: 3px; }
 .m6-chip { height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--c-line); background: var(--bg); color: var(--c-mute); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .m6-chip[aria-pressed="true"] { background: var(--fg); border-color: var(--fg); color: var(--bg); font-weight: 700; }
@@ -368,7 +368,7 @@ span.m6-pl { cursor: default; color: var(--c-mute); }
 .m6-ic.att.warn { border-color: color-mix(in srgb, var(--c-warn) 60%, transparent); }
 .m6-ic.past { background: #191c21; border-color: var(--line-s); }
 .m6-nc { border-color: color-mix(in srgb, var(--done) 45%, transparent); background: color-mix(in srgb, var(--done) 8%, var(--card)); }
-.m6-r1 { display: flex; align-items: baseline; gap: 7px; min-width: 0; width: 100%; background: none; border: 0; padding: 0; text-align: left; color: var(--fg); }
+.m6-r1 { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 24px; width: 100%; background: none; border: 0; padding: 2px 0; text-align: left; color: var(--fg); }
 button.m6-r1 { cursor: pointer; }
 button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: var(--c-mute); text-underline-offset: 3px; }
 .m6-r1 .m6-d { align-self: center; }
@@ -432,7 +432,7 @@ button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: v
 .m6-kids { margin-left: 9px; padding-left: 8px; border-left: 1px solid var(--c-line); display: grid; gap: 2px; }
 .m6-ag { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid transparent; background: none; text-align: left; color: var(--fg); cursor: pointer; }
 .m6-ag:hover { background: var(--sub); }
-.m6-lg { flex: none; display: grid; place-items: center; width: 22px; height: 22px; margin-top: 1px; border-radius: 5px; color: #eeeeef; font: 700 12px var(--mono); }
+.m6-lg { flex: none; display: grid; place-items: center; width: 22px; height: 22px; margin-top: 1px; border-radius: 5px; color: #ffffff; font: 700 12px var(--mono); }
 .m6-ab { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .m6-a1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .m6-ad { font: 700 13px var(--mono); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -443,7 +443,10 @@ button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: v
 .m6-st.mute { color: var(--c-mute); background: var(--sub); }
 .m6-ag.att { background: color-mix(in srgb, var(--blocked) 9%, transparent); border-color: color-mix(in srgb, var(--blocked) 48%, transparent); }
 .m6-ag.att.warn { background: color-mix(in srgb, var(--c-warn) 8%, transparent); border-color: color-mix(in srgb, var(--c-warn) 52%, transparent); }
-.m6-ag.fin { opacity: .65; }
+.m6-ag.fin { background: #181b20; border-color: var(--line-s); }
+.m6-ag.fin .m6-ad { color: #c8cacd; }
+.m6-ag.fin .m6-a2 { color: var(--c-mute); }
+.m6-ag.fin .m6-st.mute { color: #b4b6ba; background: var(--sub); }
 
 /* Docs (문서) */
 .m6-dl { display: grid; gap: 1px; min-width: 0; }
@@ -481,7 +484,7 @@ button.m6-dr:hover { background: var(--card); border-color: var(--c-line); }
 .s-btn.v-agent_row.tone-warn:not([aria-pressed="true"]) { border-color: var(--line); background: var(--card); color: var(--fg); }
 .s-btn.v-agent_row.tone-ok:not([aria-pressed="true"]) { border-color: var(--line); background: var(--card); color: var(--fg); }
 .s-btn.v-agent_row.tone-muted:not([aria-pressed="true"]) { border-color: var(--line-s); background: #1a1d22; color: var(--fg); }
-.s-btn.v-agent_row.sz-muted { opacity: 0.62; }
+.s-btn.v-agent_row.sz-muted { background: #181b20; border-color: var(--line-s); }
 .onode-av { width: 24px; height: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; font: 700 11px var(--mono); color: #fff; flex: none; letter-spacing: -0.02em; }
 .onode-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .onode-l1 { font-size: 12.5px; font-weight: 700; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
@@ -493,10 +496,6 @@ button.m6-dr:hover { background: var(--card); border-color: var(--c-line); }
 .onode-l2 .s-dot.tone-muted { background: var(--dim); }
 .onode-go { font-size: 11px; color: var(--dim); flex: none; margin-left: 4px; }
 .s-btn.v-agent_row:hover .onode-go { color: var(--fg); }
-
-/* MOCK-001 Tight Doc Card */
-.s-card[data-node-key^="doc:"] { padding: 8px 10px; gap: 4px; }
-.s-card[data-node-key^="doc:"]:hover { border-color: #464c56; }
 
 .s-txt { font-size: 12.5px; overflow-wrap: anywhere; }
 .s-txt.v-title { font-size: 16px; font-weight: 700; }
@@ -673,6 +672,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     refreshTimer: null,
     searchTimer: null,
     offlineTimer: null,
+    pendingFocusTabCard: null,
   };
 
   const hms = (iso) => {
@@ -902,14 +902,14 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     return n;
   }
 
-  function progAvatar(label) {
-    const low = String(label || '').toLowerCase();
-    if (low.includes('claude')) return { ch: 'C', bg: '#a85030' };
-    if (low.includes('codex') || low.includes('gpt')) return { ch: 'X', bg: '#5664d2' };
-    if (low.includes('grok')) return { ch: 'G', bg: '#9b6c20' };
-    if (low.includes('gemini')) return { ch: 'M', bg: '#3276b1' };
-    const ch = (String(label || 'A').trim()[0] || 'A').toUpperCase();
-    return { ch, bg: '#464d59' };
+  function progLogoInfo(codeOrLabel) {
+    const low = String(codeOrLabel || '').toLowerCase();
+    if (low === 'grok' || low.includes('grok')) return { ch: 'G', bg: '#805514', title: 'Grok' };
+    if (low === 'claude' || low.includes('claude')) return { ch: 'C', bg: '#944022', title: 'Claude' };
+    if (low === 'codex' || low.includes('codex') || low.includes('gpt')) return { ch: 'X', bg: '#4551b8', title: 'Codex' };
+    if (low === 'gemini' || low.includes('gemini')) return { ch: 'M', bg: '#256299', title: 'Gemini' };
+    const ch = (String(codeOrLabel || 'O').trim()[0] || 'O').toUpperCase();
+    return { ch, bg: '#464d59', title: 'Agent' };
   }
 
   function makeParBadge(label) {
@@ -949,7 +949,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     }
   }
 
-  // 1:1 MOCK-005 v3 DOM mapper for keyed issues-tab SDUI nodes
+  // 1:1 MOCK-005 v3 DOM mapper for active issues-tab timeline & wide Kanban SDUI nodes
   function renderMock005Node(node) {
     const k = typeof node.key === 'string' ? node.key : '';
     if (!k) return null;
@@ -959,92 +959,6 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       const d = el('div', `ox${viewportMode() === 'wide' ? ' w-wide' : ''}`);
       d.dataset.nodeKey = k;
       for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
-      return d;
-    }
-
-    if (k === 'issues_fleet' && t === 'grid') {
-      const wrap = el('div', 'ix-fleetw');
-      const bar = el('div', 'ix-fleet');
-      bar.dataset.nodeKey = k;
-      bar.setAttribute('role', 'group');
-      bar.setAttribute('aria-label', '이슈 요약 · 거르기');
-      for (const ch of (node.children || [])) bar.appendChild(renderNode(ch));
-      wrap.appendChild(bar);
-      return wrap;
-    }
-
-    if (k.startsWith('fleet:') && t === 'button') {
-      const fk = k.slice(6);
-      const n = Number(node.badge || 0);
-      let cls = '';
-      if (fk === 'att') cls = n > 0 ? 'att has' : 'att zero';
-      const b = el('button', cls);
-      b.type = 'button';
-      b.dataset.nodeKey = k;
-      b.setAttribute('aria-pressed', node.pressed ? 'true' : 'false');
-      b.appendChild(document.createTextNode(`${node.label || ''} `));
-      b.appendChild(el('b', '', node.badge ?? '0'));
-      b.addEventListener('click', () => dispatchAction(node.action));
-      return b;
-    }
-
-    if (k === 'issues_toolbar' && t === 'stack') {
-      const d = el('div', 'ox-tb');
-      d.dataset.nodeKey = k;
-      let segWrap = null;
-      const flushSeg = () => { if (segWrap) { d.appendChild(segWrap); segWrap = null; } };
-      for (const ch of (node.children || [])) {
-        const ck = ch && typeof ch.key === 'string' ? ch.key : '';
-        if (ck.startsWith('seg_')) {
-          if (!segWrap) segWrap = el('span', 'ix-segw');
-          segWrap.appendChild(renderNode(ch));
-          continue;
-        }
-        flushSeg();
-        if (ch.type === 'input') {
-          const inp = el('input', '');
-          inp.type = ch.input_type || 'search';
-          inp.dataset.inputKey = ch.key;
-          inp.setAttribute('aria-label', '이슈 검색');
-          inp.autocomplete = 'off';
-          inp.value = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
-          if (ch.placeholder) inp.placeholder = ch.placeholder;
-          inp.addEventListener('input', () => {
-            S.localInputs.set(ch.key, inp.value);
-            if (ch.on_change) {
-              clearTimeout(S.searchTimer);
-              S.searchTimer = setTimeout(() => dispatchAction(ch.on_change, inp.value), 160);
-            }
-          });
-          d.appendChild(inp);
-        } else if (ch.type === 'select') {
-          const sel = el('select', '');
-          sel.dataset.inputKey = ch.key;
-          sel.setAttribute('aria-label', '정렬');
-          const cur = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
-          for (const opt of (ch.options || [])) {
-            const o = el('option', '', opt.label);
-            o.value = opt.value;
-            if (opt.value === cur) o.selected = true;
-            sel.appendChild(o);
-          }
-          sel.addEventListener('change', () => {
-            S.localInputs.set(ch.key, sel.value);
-            if (ch.on_change) dispatchAction(ch.on_change, sel.value);
-          });
-          d.appendChild(sel);
-        } else if (ck === 'btn_closed_toggle') {
-          const b = el('button', 'ox-btn', ch.label || '');
-          b.type = 'button';
-          b.dataset.nodeKey = ck;
-          b.setAttribute('aria-pressed', ch.pressed ? 'true' : 'false');
-          b.addEventListener('click', () => dispatchAction(ch.action));
-          d.appendChild(b);
-        } else {
-          d.appendChild(renderNode(ch));
-        }
-      }
-      flushSeg();
       return d;
     }
 
@@ -1061,50 +975,6 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
         d.appendChild(b);
       }
       return d;
-    }
-
-    if (k === 'ix_list' && t === 'stack') {
-      const d = el('div', 'ix-list');
-      d.dataset.nodeKey = k;
-      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
-      return d;
-    }
-
-    if (k === 'ix_cards' && t === 'grid') {
-      const d = el('div', 'ix-cards');
-      d.dataset.nodeKey = k;
-      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
-      return d;
-    }
-
-    if (k.startsWith('sec:') && t === 'collapsible') {
-      const grp = el('div', 'ix-grp');
-      grp.dataset.nodeKey = k;
-      const cls = k.startsWith('sec:p:') ? 'pj' : (k.slice(6) || '');
-      const btn = el('button', `ix-sec${cls ? ` ${cls}` : ''}`);
-      btn.type = 'button';
-      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
-      const arr = el('span', '', node.open ? '▾' : '▸');
-      arr.setAttribute('aria-hidden', 'true');
-      btn.appendChild(arr);
-      if (node.color) {
-        const sq = el('i', 'sq');
-        sq.style.background = node.color;
-        sq.setAttribute('aria-hidden', 'true');
-        btn.appendChild(sq);
-      }
-      btn.appendChild(document.createTextNode(node.title || ''));
-      if (node.subtitle) btn.appendChild(el('span', 'hint', node.subtitle));
-      for (const ch of (node.header_extra || [])) btn.appendChild(renderNode(ch));
-      if (node.badge) btn.appendChild(el('span', 'ix-gn', node.badge));
-      btn.appendChild(el('span', 'ln'));
-      if (!node.open) btn.appendChild(el('span', 'hint', '펼치기'));
-      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
-      grp.appendChild(btn);
-      if (node.open && node.children && node.children.length) {
-        for (const ch of node.children) grp.appendChild(renderNode(ch));
-      }
-      return grp;
     }
 
     if (k === 'ix_swim' && t === 'grid') {
@@ -1221,40 +1091,6 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     }
 
     if (k === 'ix_par' && t === 'badge') return makeParBadge(node.label);
-
-    if (k.startsWith('ix_l3:') && t === 'stack') {
-      const lk = k.slice(6);
-      const cls = (lk === 'err' || lk === 'idl' || lk === 'stl' || lk === 'ask') ? ` ${lk}` : '';
-      const d = el('div', `ix-l3${cls}`);
-      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
-      return d;
-    }
-
-    if (k === 'ix_lanes' && t === 'stack') {
-      const ul = el('ul', 'ix-lanes');
-      for (const ch of (node.children || [])) ul.appendChild(renderNode(ch));
-      return ul;
-    }
-
-    if (k.startsWith('ix_lane:') && t === 'stack') {
-      const lk = k.slice(8);
-      const att = lk !== 'act';
-      const li = el('li', att ? `att ${lk}` : '');
-      for (const ch of (node.children || [])) li.appendChild(renderNode(ch));
-      return li;
-    }
-
-    if (k.startsWith('ix_lane_ag:') && t === 'badge') {
-      const dot = k.slice(11) || 'working';
-      const sp = el('span', 'ag');
-      const dt = el('span', `dt ${dot}`);
-      dt.setAttribute('aria-hidden', 'true');
-      sp.appendChild(dt);
-      sp.appendChild(document.createTextNode(node.label || ''));
-      return sp;
-    }
-
-    if (k === 'ix_lane_more' && t === 'text') return el('li', 'more', node.text || '');
 
     if (k === 'sg' && t === 'stack') {
       const d = el('div', 'sg');
@@ -1569,24 +1405,12 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       b.addEventListener('click', () => dispatchAction(node.action));
       return b;
     }
-    if (k === 'ix_b' && t === 'text') return el('b', '', node.text || '');
-    if (k === 'ix_ok' && t === 'text') return el('span', 'ok', node.text || '');
-    if (k === 'ix_s' && t === 'text') return el('span', '', node.text || '');
     if (k === 'ox_code' && t === 'text') return el('code', '', node.text || '');
     if (k === 'ox_note' && t === 'text') return el('span', 'ox-note', node.text || '');
-    if (k === 'ox_hint' && t === 'text') return el('p', 'ox-hint', node.text || '');
     if (k === 'ix_gc' && t === 'badge') return el('span', 'ix-gc', node.label || '');
     if (k === 'ix_gn' && t === 'text') return el('span', 'ix-gn', node.text || '');
 
     return null;
-  }
-
-  function progLogoInfo(code) {
-    if (code === 'grok') return { ch: 'G', bg: '#9b6c20', title: 'Grok' };
-    if (code === 'claude') return { ch: 'C', bg: '#a85030', title: 'Claude' };
-    if (code === 'codex') return { ch: 'X', bg: '#5664d2', title: 'Codex' };
-    if (code === 'gemini') return { ch: 'M', bg: '#3276b1', title: 'Gemini' };
-    return { ch: 'O', bg: '#464d59', title: 'Agent' };
   }
 
   function bindWriteGate(btn, node) {
@@ -1863,8 +1687,14 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
           ta.spellcheck = false;
           ta.addEventListener('input', () => S.localInputs.set(ch.key, ta.value));
           ta.addEventListener('keydown', (ev) => {
+            if (ev.isComposing || ev.keyCode === 229) return;
             if (ev.key === 'Enter' && !ev.shiftKey) {
               ev.preventDefault();
+              if (!ta.value.trim()) {
+                ta.focus();
+                showToast('답변 내용을 입력하세요.', true);
+                return;
+              }
               const pri = sec.querySelector('.m6-qa .m6-btn.pri');
               if (pri && !pri.disabled) pri.click();
             }
@@ -1978,7 +1808,18 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       b.type = 'button';
       b.dataset.nodeKey = k;
       bindWriteGate(b, node);
-      b.addEventListener('click', () => dispatchAction(node.action));
+      b.addEventListener('click', () => {
+        if (k.startsWith('m6_own_ok:') || k.startsWith('m6_qsend_one:')) {
+          const card = b.closest('.m6-qc');
+          const ta = card ? card.querySelector('textarea.m6-memo') : null;
+          if (ta && !ta.value.trim()) {
+            ta.focus();
+            showToast('답변 내용을 입력하세요.', true);
+            return;
+          }
+        }
+        dispatchAction(node.action);
+      });
       return b;
     }
 
@@ -2253,7 +2094,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
         b.dataset.serverDisabled = node.disabled ? '1' : '0';
       }
       if (node.variant === 'agent_row') {
-        const avInfo = progAvatar(node.label);
+        const avInfo = progLogoInfo(node.label);
         const av = el('span', 'onode-av', avInfo.ch);
         av.style.background = avInfo.bg;
         b.appendChild(av);
@@ -2484,7 +2325,14 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     body.innerHTML = '';
     body.appendChild(renderNode(tree.body));
 
-    if (focusKey) {
+    if (S.pendingFocusTabCard) {
+      const cardKey = S.pendingFocusTabCard;
+      S.pendingFocusTabCard = null;
+      const activeTabBtn = document.querySelector(
+        `[data-node-key="${CSS.escape(cardKey)}"] .m6-qtab[aria-selected="true"]`
+      );
+      if (activeTabBtn) activeTabBtn.focus({ preventScroll: true });
+    } else if (focusKey) {
       const restored = document.querySelector(`[data-input-key="${CSS.escape(focusKey)}"]`);
       if (restored) {
         restored.focus({ preventScroll: true });
@@ -2581,19 +2429,22 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
 
   document.addEventListener('keydown', (ev) => {
     if (S.tab !== 'questions') return;
-    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const active = document.activeElement;
+    const tag = active ? active.tagName : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    const firstCard = document.querySelector('#body-slot .m6-qc');
-    if (!firstCard) return;
+    const scopedCard = (active && active.closest) ? active.closest('#body-slot .m6-qc') : null;
+    const targetCard = scopedCard || document.querySelector('#body-slot .m6-qc');
+    if (!targetCard) return;
     if (ev.key >= '1' && ev.key <= '9') {
-      const opt = firstCard.querySelector(`.m6-opt[data-opt-n="${ev.key}"]`);
+      const opt = targetCard.querySelector(`.m6-opt[data-opt-n="${ev.key}"]`);
       if (opt && !opt.disabled) {
         ev.preventDefault();
         opt.click();
       }
     } else if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-      const tabs = Array.from(firstCard.querySelectorAll('.m6-qtab'));
+      const tabs = Array.from(targetCard.querySelectorAll('.m6-qtab'));
       if (tabs.length >= 2) {
         const cur = tabs.findIndex((b) => b.getAttribute('aria-selected') === 'true');
         const idx = cur >= 0 ? cur : 0;
@@ -2601,6 +2452,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
           ? (idx + 1) % tabs.length
           : (idx - 1 + tabs.length) % tabs.length;
         ev.preventDefault();
+        S.pendingFocusTabCard = targetCard.dataset.nodeKey || null;
         tabs[next].click();
       }
     }

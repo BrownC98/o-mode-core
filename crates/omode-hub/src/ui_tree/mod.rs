@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
-use omode_common::{RolesDoc, now_iso};
+use omode_common::{RolesDoc, RuntimeAgent, now_iso};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -600,6 +600,48 @@ pub(crate) fn short_agent(raw: Option<&str>) -> String {
         }
     }
     s.to_string()
+}
+
+pub(crate) fn effective_agent_role(a: &RuntimeAgent) -> Option<&str> {
+    a.meta
+        .as_ref()
+        .and_then(|m| m.get("job"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| a.role.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn is_agent_kept(a: &RuntimeAgent) -> bool {
+    a.meta
+        .as_ref()
+        .and_then(|m| m.get("keep"))
+        .is_some_and(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64() == Some(1),
+            Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+            _ => false,
+        })
+}
+
+pub(crate) fn is_permanent_agent(a: &RuntimeAgent) -> bool {
+    let eff = effective_agent_role(a)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(eff.as_str(), "root" | "lead") || is_agent_kept(a)
+}
+
+pub(crate) fn agent_role_kr(role: &str) -> &str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "root" => "루트",
+        "lead" => "총괄",
+        "planner" => "플래너",
+        "designer" => "디자이너",
+        "reviewer" => "리뷰어",
+        "inquiry-resolver" => "문의 담당",
+        "worker-easy" | "worker-mid" | "worker-high" | "worker" => "워커",
+        _ => role.trim(),
+    }
 }
 
 pub(crate) fn short_doc_label(raw: &str) -> String {

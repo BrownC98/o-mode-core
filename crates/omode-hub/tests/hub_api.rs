@@ -4733,6 +4733,286 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert!(doc_s.contains("이전 문서 2건 더 보기"));
 }
 
+#[tokio::test]
+async fn hub_api_mock006_v3_review_fixes_regression() {
+    let tok = "mock006-fix-tok";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    // 1. P1 #1: Agents meta.job / meta.keep & Issues tab effective role
+    for body in [
+        json!({
+            "uri": "herdr://t101",
+            "role": "root",
+            "program": "grok",
+            "status": "done",
+            "project": "/path/to/o-mode-core",
+            "meta": { "job": null }
+        }),
+        json!({
+            "uri": "herdr://wsl/t12j",
+            "parent_uri": "herdr://t101",
+            "role": "worker",
+            "program": "grok",
+            "model": "gemini-4-neon",
+            "status": "idle",
+            "project": "/path/to/sample-app",
+            "meta": { "job": "lead", "tabName": "#55 sample-app 총괄" }
+        }),
+        json!({
+            "uri": "herdr://wsl/t15k",
+            "parent_uri": "herdr://t101",
+            "role": "worker",
+            "program": "codex",
+            "status": "idle",
+            "project": "/path/to/o-mode-core",
+            "meta": { "job": "worker-mid", "keep": true }
+        }),
+        json!({
+            "uri": "herdr://wsl/t15g",
+            "parent_uri": "herdr://t101",
+            "role": "worker",
+            "program": "codex",
+            "status": "working",
+            "project": "/path/to/o-mode-core",
+            "meta": { "job": "reviewer" }
+        }),
+        json!({
+            "uri": "herdr://wsl/t15d",
+            "parent_uri": "herdr://t101",
+            "role": "worker",
+            "program": "claude",
+            "status": "idle",
+            "project": "/path/to/o-mode-core",
+            "meta": { "job": "designer" }
+        }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({
+            "id": 401,
+            "title": "Review role check",
+            "by": "herdr://t101",
+            "todos": [{ "n": 1, "text": "Audit PR", "state": "doing", "agent": "herdr://wsl/t15g" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(iss["id"], 401);
+
+    let (st, ag_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=agents&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ag_s = serde_json::to_string(&ag_tree["body"]).unwrap();
+    assert!(
+        ag_s.contains("\"key\":\"m6_ag:idle:grok:herdr://wsl/t12j\""),
+        "lead with role=worker & meta.job=lead must be idle (permanent), not fin: {ag_s}"
+    );
+    assert!(
+        !ag_s.contains("\"key\":\"m6_ag:fin:grok:herdr://wsl/t12j\""),
+        "lead must never be marked fin: {ag_s}"
+    );
+    assert!(ag_s.contains("#55 sample-app 총괄"), "lead label should show 총괄: {ag_s}");
+    assert!(
+        ag_s.contains("\"key\":\"m6_ag:idle:codex:herdr://wsl/t15k\""),
+        "meta.keep=true agent must be idle (permanent), not fin: {ag_s}"
+    );
+    assert!(
+        ag_s.contains("\"key\":\"m6_ag:run:codex:herdr://wsl/t15g\"") && ag_s.contains("리뷰어"),
+        "meta.job=reviewer must render 리뷰어: {ag_s}"
+    );
+    assert!(
+        ag_s.contains("\"key\":\"m6_ag:fin:claude:herdr://wsl/t15d\"") && ag_s.contains("디자이너"),
+        "idle non-permanent meta.job=designer must render 디자이너: {ag_s}"
+    );
+
+    let iss_state = serde_json::to_string(&json!({ "open:401": true })).unwrap();
+    let (st, iss_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=issues&viewport=compact&state={}",
+            urlencoding_simple(&iss_state)
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iss_s = serde_json::to_string(&iss_tree["body"]).unwrap();
+    assert!(
+        iss_s.contains("wsl/t15g · 리뷰어"),
+        "issues_tab agent_who_label must resolve meta.job=reviewer: {iss_s}"
+    );
+
+    // 2. P1 #2: Finalized docs lastAnswer structured reply -> clean 1-line summary (no 기타 — / header)
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/DEC-004-hub.html",
+            "id": "DEC-004",
+            "kind": "decision",
+            "title": "단일 허브 아키텍처",
+            "state": "final",
+            "lastAnswer": {
+                "at": "2026-12-08T01:29:49.355Z",
+                "to": "herdr://t101",
+                "text": "[o-mode DEC-004] 답변\nD1: 1 (로컬 단일 HTTP/JSON 허브 데몬 + 단일 소유자 SQLite WAL)\nD2: 1 (Windows 네이티브 호스트)\n추가 지시: 컨테이너 검토"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/MOCK-006-final.html",
+            "id": "MOCK-006",
+            "kind": "mockup",
+            "title": "사이드 4탭 최종",
+            "state": "final",
+            "lastAnswer": {
+                "at": "2026-12-08T13:54:40.144Z",
+                "to": "herdr://t11t",
+                "text": "[o-mode MOCK-006] 답변\nD5: 기타 — 1안 에서 관계 표시에 로고 추가"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, doc_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let doc_s = serde_json::to_string(&doc_tree["body"]).unwrap();
+    assert!(
+        doc_s.contains("확정: 로컬 단일 HTTP/JSON 허브 데몬 + 단일 소유자 SQLite WAL · Windows 네이티브 호스트"),
+        "DEC-004 must render clean 1-line summary: {doc_s}"
+    );
+    assert!(
+        doc_s.contains("확정: 1안 에서 관계 표시에 로고 추가"),
+        "MOCK-006 must strip 기타 — prefix: {doc_s}"
+    );
+    assert!(!doc_s.contains("기타 — "), "docs conclusion must not contain 기타 — : {doc_s}");
+    assert!(!doc_s.contains("[o-mode DEC-004] 답변"), "docs conclusion must strip header: {doc_s}");
+    assert!(!doc_s.contains("[o-mode MOCK-006] 답변"), "docs conclusion must strip header: {doc_s}");
+
+    // 3. P2 #5: Empty qown does not advance tab, close textarea, or mark part answered
+    let (st, q_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "멀티파트 빈 입력 테스트",
+            "from": "herdr://wsl/t15g",
+            "parts": [
+                { "id": "D1", "text": "첫 번째", "opts": ["안 1", "안 2"], "rec": 1 },
+                { "id": "D2", "text": "두 번째", "opts": ["안 A", "안 B"], "rec": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_res["id"].as_i64().unwrap();
+
+    let bad_q_state = serde_json::to_string(&json!({
+        format!("qpick:{qid}:D1"): "own",
+        format!("qown:{qid}:D1"): "   ",
+        format!("qown_open:{qid}:D1"): false,
+        format!("qtab:{qid}"): "D2"
+    }))
+    .unwrap();
+    let (st, q_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=questions&viewport=compact&state={}",
+            urlencoding_simple(&bad_q_state)
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let q_s = serde_json::to_string(&q_tree["body"]).unwrap();
+    assert!(
+        q_s.contains(&format!("\"key\":\"m6_qtab:{qid}:D1:todo\"")),
+        "empty qown must keep D1 as todo: {q_s}"
+    );
+    assert!(
+        !q_s.contains(&format!("\"key\":\"m6_qtab:{qid}:D1:done\"")),
+        "empty qown must NOT mark D1 as done: {q_s}"
+    );
+    assert!(
+        q_s.contains(&format!("\"key\":\"q_ptxt_{qid}_D1\"")),
+        "empty qown must keep custom textarea open on D1 (not jump to D2): {q_s}"
+    );
+
+    // 4. P2 #7: Docs filter 0 results still renders m6_empty even when review_docs is non-empty
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/MOCK-009-review.html",
+            "id": "MOCK-009",
+            "kind": "mockup",
+            "title": "검토 대기 목업",
+            "state": "review",
+            "open": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let rpt_filter_state = serde_json::to_string(&json!({ "doc_filter": "rpt" })).unwrap();
+    let (st, doc_rpt_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=docs&viewport=compact&state={}",
+            urlencoding_simple(&rpt_filter_state)
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let doc_rpt_s = serde_json::to_string(&doc_rpt_tree["body"]).unwrap();
+    assert!(doc_rpt_s.contains("\"key\":\"m6_doc_review\""), "review queue must stay pinned: {doc_rpt_s}");
+    assert!(
+        doc_rpt_s.contains("\"key\":\"m6_empty\"") && doc_rpt_s.contains("조건에 맞는 문서가 없습니다."),
+        "0 filtered docs must render empty state even when review queue is non-empty: {doc_rpt_s}"
+    );
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

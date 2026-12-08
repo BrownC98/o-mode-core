@@ -11,9 +11,9 @@ use crate::db::HubError;
 use crate::server::AppState;
 
 use super::{
-    Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, badge_node,
-    empty_card, hms_time, hstack, pct_encode_query, rel_time, short_agent, short_doc_label,
-    text_node, vstack,
+    Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, agent_role_kr,
+    badge_node, effective_agent_role, empty_card, hms_time, hstack, is_permanent_agent,
+    pct_encode_query, rel_time, short_agent, short_doc_label, text_node, vstack,
 };
 
 fn filter_chip(label: &str, pressed: bool, action: super::UiAction) -> UiNode {
@@ -140,6 +140,85 @@ fn is_bare_choice_label(s: &str) -> bool {
         return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
     }
     false
+}
+
+fn strip_part_key_prefix(line: &str) -> &str {
+    if let Some((head, rest)) = line.split_once(':') {
+        let h = head.trim();
+        if h.len() >= 2
+            && matches!(h.as_bytes()[0], b'D' | b'd' | b'P' | b'p')
+            && h[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return rest.trim();
+        }
+    }
+    line.trim()
+}
+
+fn strip_etc_prefix(s: &str) -> &str {
+    let t = s.trim();
+    for p in ["기타 — ", "기타 —", "기타 - ", "기타 -", "기타: ", "기타:"] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return rest.trim();
+        }
+    }
+    t
+}
+
+fn unwrap_numbered_choice(s: &str) -> &str {
+    let t = s.trim();
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let after = t[digits..].trim_start();
+        if let Some(inner) = after.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            let inner = inner.trim();
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    t
+}
+
+fn summarize_doc_last_answer(la: &Value) -> String {
+    let raw = la
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| la.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(txt) = raw {
+        let mut items: Vec<String> = Vec::new();
+        let mut extra_notes: Vec<String> = Vec::new();
+        for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if line.starts_with("[o-mode ") && line.contains("] 답변") {
+                continue;
+            }
+            if let Some(note) = line
+                .strip_prefix("추가 지시:")
+                .or_else(|| line.strip_prefix("추가 지시 :"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_notes.push(note.to_string());
+                continue;
+            }
+            let cleaned = unwrap_numbered_choice(strip_etc_prefix(strip_part_key_prefix(line)));
+            if !cleaned.is_empty() && !items.iter().any(|existing| existing == cleaned) {
+                items.push(cleaned.to_string());
+            }
+        }
+        if !items.is_empty() {
+            return items.join(" · ");
+        }
+        if !extra_notes.is_empty() {
+            return extra_notes.join(" · ");
+        }
+    }
+
+    let fallback = resolve_choice_label(la, &[]);
+    strip_etc_prefix(&fallback).to_string()
 }
 
 fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
@@ -517,6 +596,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
             rec: Option<i64>,
             picked_int: Option<i64>,
             own_text: Option<String>,
+            empty_own_attempt: bool,
             is_done: bool,
         }
 
@@ -552,6 +632,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
             } else {
                 None
             };
+            let empty_own_attempt = picked_own && own_text.is_none();
             let is_done = picked_int.is_some() || own_text.is_some();
             specs.push(PartSpec {
                 pid,
@@ -560,6 +641,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
                 rec: p_rec,
                 picked_int,
                 own_text,
+                empty_own_attempt,
                 is_done,
             });
         }
@@ -567,15 +649,34 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
         let done_cnt = specs.iter().filter(|s| s.is_done).count();
         let all_done = done_cnt == specs.len();
         let tab_key = format!("qtab:{qid}");
-        let active_tab = ctx
-            .ui_state
-            .get(&tab_key)
-            .and_then(Value::as_str)
-            .filter(|t| *t == "__submit" || specs.iter().any(|s| s.pid == *t))
-            .map(str::to_string)
-            .unwrap_or_else(|| specs[0].pid.clone());
+        let empty_own_pid = specs
+            .iter()
+            .find(|s| s.empty_own_attempt)
+            .map(|s| s.pid.clone());
+        let active_tab = if let Some(ref pid) = empty_own_pid {
+            pid.clone()
+        } else {
+            ctx.ui_state
+                .get(&tab_key)
+                .and_then(Value::as_str)
+                .filter(|t| *t == "__submit" || specs.iter().any(|s| s.pid == *t))
+                .map(str::to_string)
+                .unwrap_or_else(|| specs[0].pid.clone())
+        };
 
         // Tab bar: ☐ D1 · ☐ D2 · ➤ 제출 [+ doc link]
+        let empty_pick_key = empty_own_pid
+            .as_deref()
+            .map(|pid| format!("qpick:{qid}:{pid}"));
+        let tab_switch_action = |target: &str| {
+            if let Some(ref epk) = empty_pick_key
+                && empty_own_pid.as_deref() != Some(target)
+            {
+                act_set_many(&[(&tab_key, json!(target)), (epk, Value::Null)], None)
+            } else {
+                act_set(&tab_key, json!(target))
+            }
+        };
         let mut qtabs_children: Vec<UiNode> = specs
             .iter()
             .map(|sp| UiNode::Button {
@@ -592,7 +693,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
                 write_gated: false,
                 badge: None,
                 tone: sp.is_done.then_some(Tone::Ok),
-                action: act_set(&tab_key, json!(sp.pid)),
+                action: tab_switch_action(&sp.pid),
             })
             .collect();
         qtabs_children.push(UiNode::Button {
@@ -608,7 +709,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
             write_gated: false,
             badge: None,
             tone: all_done.then_some(Tone::Ok),
-            action: act_set(&tab_key, json!("__submit")),
+            action: tab_switch_action("__submit"),
         });
         if let Some(d) = doc_opt {
             qtabs_children.push(doc_link_btn(&format!("m6_qdoc:{qid}"), d));
@@ -724,7 +825,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
             let pick_key = format!("qpick:{qid}:{}", sp.pid);
             let own_val_key = format!("qown:{qid}:{}", sp.pid);
             let own_open_key = format!("qown_open:{qid}:{}", sp.pid);
-            let own_open = ctx.bool_val(&own_open_key, false);
+            let own_open = sp.empty_own_attempt || ctx.bool_val(&own_open_key, false);
 
             let mut opt_btns: Vec<UiNode> = sp
                 .opts
@@ -759,6 +860,11 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
                 Some(ot) => format!("직접 입력: {}", truncate(ot, 36)),
                 None => "직접 입력…".to_string(),
             };
+            let own_toggle_action = if own_open && sp.empty_own_attempt {
+                act_set_many(&[(&own_open_key, json!(false)), (&pick_key, Value::Null)], None)
+            } else {
+                act_set(&own_open_key, json!(!own_open))
+            };
             opt_btns.push(UiNode::Button {
                 key: Some(format!("m6_opt_own:{own_num}")),
                 label: own_label,
@@ -769,7 +875,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
                 write_gated: false,
                 badge: None,
                 tone: None,
-                action: act_set(&own_open_key, json!(!own_open)),
+                action: own_toggle_action,
             });
 
             children.push(UiNode::Stack {
@@ -1254,18 +1360,6 @@ fn format_relative_loc_title(loc: &AgentLoc, parent_loc: Option<&LocKey>) -> Str
     }
 }
 
-fn role_kr_agent(role: Option<&str>) -> &'static str {
-    match role.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "lead" | "root" => "루트",
-        "planner" => "플래너",
-        "designer" => "디자이너",
-        "reviewer" => "리뷰어",
-        "inquiry-resolver" => "문의 담당",
-        "worker-easy" | "worker-mid" | "worker-high" | "worker" => "워커",
-        _ => "",
-    }
-}
-
 fn prog_code_for(a: &RuntimeAgent) -> &'static str {
     let p = a
         .program
@@ -1602,12 +1696,19 @@ pub(crate) fn build_agents_tab(
     for &a in &all_agents {
         let u = a.uri.as_str();
         let prog_code = prog_code_for(a);
-        let role_label = role_kr_agent(a.role.as_deref());
-        let is_root = matches!(
-            a.role.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str(),
-            "root" | "lead"
-        ) || (parent_of.get(u).copied().flatten().is_none()
-            && has_children.contains(u));
+        let eff_role = effective_agent_role(a);
+        let eff_role_low = eff_role.unwrap_or("").to_ascii_lowercase();
+        let role_label = eff_role.map(agent_role_kr).unwrap_or("");
+        let is_root = eff_role_low == "root"
+            || (parent_of.get(u).copied().flatten().is_none() && has_children.contains(u));
+        let is_permanent = is_permanent_agent(a) || is_root;
+        let tab_name = a
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("tabName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let raw_st = a
             .status
@@ -1722,23 +1823,19 @@ pub(crate) fn build_agents_tab(
         } else if is_working {
             let task = if let Some((iss_id, t)) = best_todo {
                 format!("#{iss_id} {}", truncate(t.text.trim(), 34))
-            } else if is_root {
+            } else if eff_role_low == "root" || is_root {
                 let prog = prog_display_name(prog_code, a.program.as_deref());
                 if prog.is_empty() {
                     "루트 · 일을 나눠 맡김".to_string()
                 } else {
                     format!("루트 · 일을 나눠 맡김 · {prog}")
                 }
+            } else if let Some(tn) = tab_name {
+                truncate(tn, 38)
             } else {
-                a.meta
-                    .as_ref()
-                    .and_then(|m| m.get("job").or_else(|| m.get("tabName")))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| truncate(s.trim(), 38))
-                    .unwrap_or_else(|| "작업 중".to_string())
+                "작업 중".to_string()
             };
-            let l2 = if is_root && best_todo.is_none() {
+            let l2 = if (eff_role_low == "root" || is_root) && best_todo.is_none() {
                 task
             } else {
                 let suf = suffix_bits(true);
@@ -1754,8 +1851,8 @@ pub(crate) fn build_agents_tab(
                 format!("작업 중 {dur_s}")
             };
             (M6AgentKind::Run, pill, l2)
-        } else if !is_root {
-            // Non-root with 0 open TODOs and idle/done -> auto-reaped after 90s
+        } else if !is_permanent {
+            // Non-permanent worker with 0 open TODOs and idle/done -> auto-reaped after 90s
             let task = if let Some((iss_id, t, _)) = last_done_todo.get(u) {
                 let sm = t
                     .summary
@@ -1774,10 +1871,34 @@ pub(crate) fn build_agents_tab(
             (M6AgentKind::Fin, "끝남 · 곧 닫힘".to_string(), l2)
         } else {
             let prog = prog_display_name(prog_code, a.program.as_deref());
-            let l2 = if prog.is_empty() {
-                "루트 · 일을 나눠 맡김".to_string()
+            let l2 = if eff_role_low == "root" || (is_root && eff_role_low != "lead") {
+                if prog.is_empty() {
+                    "루트 · 일을 나눠 맡김".to_string()
+                } else {
+                    format!("루트 · 일을 나눠 맡김 · {prog}")
+                }
+            } else if eff_role_low == "lead" {
+                let base = match tab_name {
+                    Some(tn) if tn.contains("총괄") => truncate(tn, 38),
+                    Some(tn) => format!("{} · 총괄", truncate(tn, 30)),
+                    None => "총괄".to_string(),
+                };
+                if prog.is_empty() {
+                    base
+                } else {
+                    format!("{base} · {prog}")
+                }
             } else {
-                format!("루트 · 일을 나눠 맡김 · {prog}")
+                let base = if role_label.is_empty() {
+                    "상주".to_string()
+                } else {
+                    format!("{role_label} · 상주")
+                };
+                if prog.is_empty() {
+                    base
+                } else {
+                    format!("{base} · {prog}")
+                }
             };
             (M6AgentKind::Idle, "대기".to_string(), l2)
         };
@@ -2066,7 +2187,7 @@ fn doc_conclusion_line(
             return (format!("해결: {}", truncate(sm, 84)), false);
         }
         if let Some(la) = d.last_answer.as_ref() {
-            let txt = resolve_choice_label(la, &[]);
+            let txt = summarize_doc_last_answer(la);
             if !txt.is_empty() {
                 return (format!("해결: {}", truncate(&txt, 84)), false);
             }
@@ -2132,7 +2253,7 @@ fn doc_conclusion_line(
         return (format!("{prefix}: {}", truncate(&picks.join(" · "), 84)), true);
     }
     if let Some(la) = d.last_answer.as_ref() {
-        let txt = resolve_choice_label(la, &[]);
+        let txt = summarize_doc_last_answer(la);
         if !txt.is_empty() {
             return (format!("{prefix}: {}", truncate(&txt, 84)), true);
         }
@@ -2463,13 +2584,20 @@ pub(crate) fn build_docs_tab(
     }
 
     // 3. Document list + recent-7 fold when not searching
-    if normal_docs.is_empty() && review_docs.is_empty() {
+    if normal_docs.is_empty() {
+        let empty_msg = if !q_low.is_empty() || (!doc_filter.is_empty() && doc_filter != "all") {
+            "조건에 맞는 문서가 없습니다."
+        } else if review_docs.is_empty() {
+            "표시할 문서가 없습니다."
+        } else {
+            "확정된 문서가 아직 없습니다."
+        };
         panel_children.push(keyed_text(
             "m6_empty",
-            "표시할 문서가 없습니다.",
+            empty_msg,
             Some(Tone::Muted),
         ));
-    } else if !normal_docs.is_empty() {
+    } else {
         let should_fold = q_low.is_empty() && normal_docs.len() > 7;
         let visible_slice = if should_fold {
             &normal_docs[..7]
