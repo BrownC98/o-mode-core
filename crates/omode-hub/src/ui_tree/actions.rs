@@ -64,8 +64,8 @@ pub async fn post_ui_action(
                 .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| HubError::bad_request("missing_issue_id", "Missing issue id"))?;
-            let iss = state.db.ack_issue(&id_str, Some("console")).await?;
-            format!("#{} 이슈를 확인했습니다. 지난 이슈로 옮겼습니다.", iss.id)
+            state.db.ack_issue(&id_str, Some("console")).await?;
+            String::new()
         }
         "answer_question" => {
             let qid = req

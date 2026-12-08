@@ -4631,6 +4631,11 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ack_res["message"].as_str(),
+        Some(""),
+        "ack_issue must return empty message to avoid toast"
+    );
     let after_tabs = ack_res["tree"]["tabs"].as_array().unwrap();
     assert!(after_tabs[0].get("dot").is_none(), "green dot must disappear after ack");
     let after_iss_s = serde_json::to_string(&ack_res["tree"]["body"]).unwrap();
