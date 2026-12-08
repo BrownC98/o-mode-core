@@ -1,0 +1,12 @@
+.git
+target
+node_modules
+.state
+*.db
+*.db-wal
+*.db-shm
+local.json
+*.local.json
+.env
+.env.*
+backups

@@ -1,21 +1,57 @@
-FROM node:24-alpine
+# syntax=docker/dockerfile:1.7
 
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+
+ENV CARGO_BUILD_JOBS=4
+
+# Cache dependency compilation
+COPY Cargo.toml Cargo.lock ./
+COPY crates/omode-common/Cargo.toml crates/omode-common/Cargo.toml
+COPY crates/omode-hub/Cargo.toml crates/omode-hub/Cargo.toml
+COPY crates/omode-cli/Cargo.toml crates/omode-cli/Cargo.toml
+
+RUN mkdir -p crates/omode-common/src crates/omode-hub/src crates/omode-hub/migrations crates/omode-cli/src && \
+    echo "pub fn _stub() {}" > crates/omode-common/src/lib.rs && \
+    echo "pub fn _stub() {}" > crates/omode-hub/src/lib.rs && \
+    echo "fn main() {}" > crates/omode-hub/src/main.rs && \
+    echo "pub fn _stub() {}" > crates/omode-cli/src/lib.rs && \
+    echo "fn main() {}" > crates/omode-cli/src/main.rs && \
+    cargo build --release --bin omode-hub && \
+    rm -rf crates/omode-common/src crates/omode-hub/src crates/omode-cli/src
+
+# Build real omode-hub binary
+COPY crates/omode-common/src crates/omode-common/src
+COPY crates/omode-hub/migrations crates/omode-hub/migrations
+COPY crates/omode-hub/src crates/omode-hub/src
+COPY crates/omode-cli/src crates/omode-cli/src
+
+RUN touch crates/omode-common/src/lib.rs crates/omode-hub/src/lib.rs crates/omode-hub/src/main.rs && \
+    cargo build --release --bin omode-hub
+
+FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
-COPY policy ./policy
-COPY hub/server.mjs ./hub/server.mjs
+RUN groupadd --gid 10001 --system omode && \
+    useradd --uid 10001 --gid omode --system --no-create-home --shell /usr/sbin/nologin omode && \
+    mkdir -p /data /app/policy && \
+    chown -R omode:omode /data /app
 
-RUN mkdir -p /data && chown -R node:node /app /data
+COPY --from=builder /build/target/release/omode-hub /usr/local/bin/omode-hub
+COPY --chown=omode:omode policy /app/policy
 
-USER node
+ENV OMODE_HUB_HOST=0.0.0.0 \
+    OMODE_HUB_PORT=47721 \
+    OMODE_DATA_DIR=/data \
+    OMODE_DB_PATH=/data/omode-hub.db \
+    OMODE_POLICY_DIR=/app/policy \
+    RUST_LOG=info
 
-ENV OMODE_HUB_HOST=0.0.0.0
-ENV OMODE_HUB_PORT=47721
-ENV OMODE_DATA_DIR=/data
-
+USER omode
 EXPOSE 47721
+VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.OMODE_HUB_PORT || 47721) + '/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+    CMD ["/usr/local/bin/omode-hub", "--healthcheck"]
 
-CMD ["node", "hub/server.mjs"]
+ENTRYPOINT ["/usr/local/bin/omode-hub"]

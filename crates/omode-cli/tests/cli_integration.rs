@@ -1,0 +1,441 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use omode_cli::migrate::{MigrateMode, run_migrate};
+use omode_cli::public_check::{load_extra_denylist, scan_directory};
+use omode_cli::sync::{SyncMode, run_sync};
+use omode_hub::{AppState, HubDb, build_router};
+use serde_json::{Value, json};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+#[tokio::test]
+async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+
+    // Herdr fixture
+    let herdr_roles = dir.join("herdr").join("roles");
+    fs::create_dir_all(&herdr_roles).unwrap();
+    fs::write(
+        herdr_roles.join("planner.md"),
+        "---\nname: 기획자\nprogram: cursor\nmodel: claude-opus-5-5\n---\nold\n",
+    )
+    .unwrap();
+    let herdr_programs = dir.join("herdr").join("programs.json");
+    fs::write(
+        &herdr_programs,
+        json!({
+            "programs": {
+                "grok": { "name": "Grok Build", "run": ["grok", "--always-approve"] },
+                "cursor": { "name": "Cursor", "run": ["cursor-agent", "--force"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Paseo fixture
+    let paseo_plugin = dir.join("paseo").join("plugin");
+    fs::create_dir_all(paseo_plugin.join("docs").join("roles")).unwrap();
+    fs::create_dir_all(paseo_plugin.join("agent").join("roles")).unwrap();
+    fs::write(
+        paseo_plugin.join("docs").join("roles").join("profiles.json"),
+        json!([{
+            "name": "기획자",
+            "provider": "cursor",
+            "model": "claude-opus-5-5",
+            "ids": { "WIN": "win-p", "WSL": "wsl-p" }
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        paseo_plugin
+            .join("docs")
+            .join("roles")
+            .join("baton-switch.json"),
+        json!({ "cursorProfile": "Cursor", "switchTemplate": "custom-template", "skip": [] })
+            .to_string(),
+    )
+    .unwrap();
+    let paseo_cfg = dir.join("paseo").join("home").join("config.json");
+    fs::create_dir_all(paseo_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &paseo_cfg,
+        json!({ "daemon": { "agentProfiles": [] }, "agents": { "providers": {} } }).to_string(),
+    )
+    .unwrap();
+
+    // Loom SQLite fixture
+    let loom_db = dir.join("loom").join("loom.db");
+    fs::create_dir_all(loom_db.parent().unwrap()).unwrap();
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&loom_db)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE settings (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO settings (id, value) VALUES (1, ?)")
+            .bind(json!({ "theme": "system", "alwaysOn": { "oMode": true } }).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    // Orca fixture
+    let orca_dir = dir.join("orca");
+    fs::create_dir_all(orca_dir.join("src")).unwrap();
+    fs::create_dir_all(orca_dir.join("roles")).unwrap();
+    fs::write(orca_dir.join("src").join("jobs.ts"), "export const jobs = {};\n").unwrap();
+
+    let cfg_path = dir.join("local.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "backupDir": dir.join("backups").display().to_string(),
+            "roleOverrides": {
+                "worker-easy": { "program": "omp", "model": "fast-model", "effort": "high" }
+            },
+            "targets": {
+                "herdr": {
+                    "enabled": true,
+                    "rolesDir": herdr_roles.display().to_string(),
+                    "programsJson": herdr_programs.display().to_string()
+                },
+                "paseo": {
+                    "enabled": true,
+                    "pluginDir": paseo_plugin.display().to_string(),
+                    "configs": [{
+                        "host": "WSL",
+                        "configPath": paseo_cfg.display().to_string(),
+                        "grokCommand": ["grok", "agent", "stdio"]
+                    }]
+                },
+                "loom": {
+                    "enabled": true,
+                    "dbPath": loom_db.display().to_string(),
+                    "includeDesigner": true
+                },
+                "orca": {
+                    "enabled": true,
+                    "pluginDir": orca_dir.display().to_string()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    // 1. Dry-run detects drift without writing
+    let dry = run_sync(&repo_root(), Some(cfg_str), SyncMode::DryRun, None)
+        .await
+        .unwrap();
+    assert!(dry.changed_count > 0);
+    assert!(dry.backup_root.is_none());
+    assert!(
+        fs::read_to_string(herdr_roles.join("planner.md"))
+            .unwrap()
+            .contains("program: cursor")
+    );
+
+    // 2. Check fails before apply
+    let check_before = run_sync(&repo_root(), Some(cfg_str), SyncMode::Check, None)
+        .await
+        .unwrap();
+    assert!(!check_before.ok);
+
+    // 3. Apply writes all targets and backs up existing files
+    let applied = run_sync(&repo_root(), Some(cfg_str), SyncMode::Apply, None)
+        .await
+        .unwrap();
+    assert!(applied.ok);
+    assert!(PathBuf::from(applied.backup_root.as_ref().unwrap()).exists());
+
+    // Verify Herdr
+    let hp = fs::read_to_string(herdr_roles.join("planner.md")).unwrap();
+    assert!(hp.contains("program: grok") && hp.contains("model: gemini-4-neon"));
+    let hd = fs::read_to_string(herdr_roles.join("designer.md")).unwrap();
+    assert!(hd.contains("model: claude-opus-5-5") && hd.contains("effort: medium"));
+    let progs: Value = serde_json::from_str(&fs::read_to_string(&herdr_programs).unwrap()).unwrap();
+    assert_eq!(progs["programs"]["cursor"]["run"], json!(["grok", "--always-approve"]));
+
+    // Verify Paseo
+    let profiles: Value = serde_json::from_str(
+        &fs::read_to_string(paseo_plugin.join("docs/roles/profiles.json")).unwrap(),
+    )
+    .unwrap();
+    let planner = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "기획자")
+        .unwrap();
+    assert_eq!(planner["provider"], "grok");
+    assert_eq!(planner["ids"], json!({ "WIN": "win-p", "WSL": "wsl-p" }));
+
+    let baton: Value = serde_json::from_str(
+        &fs::read_to_string(paseo_plugin.join("docs/roles/baton-switch.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(baton["targetProvider"], "grok");
+    assert_eq!(baton["switchTemplate"], "custom-template");
+
+    let pcfg: Value = serde_json::from_str(&fs::read_to_string(&paseo_cfg).unwrap()).unwrap();
+    assert!(pcfg["agents"]["providers"]["grok"].is_object());
+    assert!(
+        pcfg["daemon"]["agentProfiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Grok Build" && p["provider"] == "grok")
+    );
+
+    // Verify Loom SQLite
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&loom_db).read_only(true))
+        .await
+        .unwrap();
+    let (raw,): (String,) = sqlx::query_as("SELECT value FROM settings WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let loom_settings: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(loom_settings["theme"], "system");
+    assert_eq!(loom_settings["alwaysOn"]["oMode"], true);
+    let roles = loom_settings["roles"].as_array().unwrap();
+    assert!(roles.iter().find(|r| r["name"] == "총괄").unwrap()["agent"].is_null());
+    assert_eq!(roles.iter().find(|r| r["name"] == "코디").unwrap()["model"], "gemini-4-neon");
+    assert_eq!(roles.iter().find(|r| r["name"] == "디자이너").unwrap()["model"], "claude-opus-5-5");
+
+    // Verify Orca
+    let orca_jobs = fs::read_to_string(orca_dir.join("src/jobs.ts")).unwrap();
+    assert!(orca_jobs.contains("planner: { program: 'grok', model: 'gemini-4-neon', effort: 'high' }"));
+    assert!(orca_jobs.contains("designer: { program: 'grok', model: 'claude-opus-5-5', effort: 'medium' }"));
+
+    // 4. Check passes with 0 drift
+    let check_after = run_sync(&repo_root(), Some(cfg_str), SyncMode::Check, None)
+        .await
+        .unwrap();
+    assert!(check_after.ok);
+    assert_eq!(check_after.changed_count, 0);
+}
+
+#[tokio::test]
+async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    fs::write(
+        state_dir.join("issues.json"),
+        json!({
+            "next": 4,
+            "items": [{
+                "id": 3,
+                "title": "Rust migration test",
+                "status": "open",
+                "by": "t1",
+                "created": "2026-12-08T00:00:00.000Z",
+                "updated": "2026-12-08T00:10:00.000Z",
+                "todos": [
+                    { "n": 1, "text": "Read state", "agent": "wsl/t2", "state": "done", "updated": "2026-12-08T00:05:00.000Z" },
+                    { "n": 2, "text": "Verify export", "agent": "wsl/t2", "state": "doing", "updated": "2026-12-08T00:10:00.000Z" }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("questions.json"),
+        json!({
+            "next": 2,
+            "items": [{
+                "id": 1,
+                "status": "open",
+                "created": "2026-12-08T00:02:00.000Z",
+                "from": "wsl/t2",
+                "text": "Proceed?",
+                "opts": ["Yes", "No"],
+                "rec": 1,
+                "issue": 3,
+                "todo": 2,
+                "doc": null,
+                "docs": []
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("docs.json"),
+        json!({
+            "items": [{
+                "path": "docs/MOCK-001.html",
+                "id": "MOCK-001",
+                "kind": "mockup",
+                "title": "Sample Mockup",
+                "state": "open",
+                "version": 1,
+                "open": ["D1"],
+                "checked": true,
+                "owner": "t1",
+                "created": "2026-12-08T00:01:00.000Z",
+                "updated": "2026-12-08T00:02:00.000Z",
+                "lastAnswer": { "at": "2026-12-08T00:03:00.000Z", "to": "t1", "text": "D1: 1" }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("baton.json"),
+        json!({
+            "on": true,
+            "models": { "program": "grok" },
+            "rules": { "claude": { "to": "grok" } },
+            "log": [{ "at": "2026-12-08T00:04:00.000Z", "from": "t1", "to": "t2", "kind": "claude", "model": "gemini-4-neon", "reason": "limit" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("inquiry-intake.json"),
+        json!({
+            "enabled": true,
+            "mode": "webhook",
+            "seen": { "42": { "status": "dispatched", "at": "2026-12-08T00:05:00.000Z", "oIssue": 3 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Start ephemeral Hub HTTP server
+    let db = HubDb::connect(tmp.path().join("hub.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db: db.clone(),
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_root().join("policy"),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let hub_url = format!("http://{addr}");
+    let sd_str = state_dir.to_str().unwrap();
+
+    // 1. Dry-run
+    let dry = run_migrate(MigrateMode::DryRun, Some(sd_str), None, &hub_url, None)
+        .await
+        .unwrap();
+    assert!(dry.ok);
+    assert_eq!(dry.source_counts.issues, 1);
+    assert_eq!(dry.source_counts.todos, 2);
+    assert_eq!(db.get_counts().await.unwrap().issues, 0);
+
+    // 2. Apply #1
+    let app1 = run_migrate(MigrateMode::Apply, Some(sd_str), None, &hub_url, None)
+        .await
+        .unwrap();
+    assert!(app1.ok);
+    let c1 = app1.hub_counts.unwrap();
+    assert_eq!(c1.issues, 1);
+    assert_eq!(c1.todos, 2);
+    assert_eq!(c1.doc_answers, 1);
+    assert_eq!(c1.baton_log, 1);
+    assert_eq!(c1.inquiries_seen, 1);
+
+    // 3. Verify
+    let ver1 = run_migrate(MigrateMode::Verify, Some(sd_str), None, &hub_url, None)
+        .await
+        .unwrap();
+    assert!(ver1.ok, "diffs: {:?}", ver1.diffs);
+    assert_eq!(ver1.diff_count, Some(0));
+
+    // 4. Apply #2 (idempotent — zero duplicates)
+    let app2 = run_migrate(MigrateMode::Apply, Some(sd_str), None, &hub_url, None)
+        .await
+        .unwrap();
+    assert!(app2.ok);
+    let c2 = app2.hub_counts.unwrap();
+    assert_eq!(c2.issues, 1);
+    assert_eq!(c2.todos, 2);
+    assert_eq!(c2.questions, 1);
+    assert_eq!(c2.docs, 1);
+    assert_eq!(c2.doc_answers, 1);
+    assert_eq!(c2.baton_log, 1);
+    assert_eq!(c2.inquiries_seen, 1);
+
+    server_handle.abort();
+}
+
+#[test]
+fn public_check_detects_all_secret_and_pii_categories() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+
+    let fake_token = format!("gho_{}", "A".repeat(28));
+    let fake_ip = ["192", "168", "1", "42"].join(".");
+    let fake_unix = format!("/{}/alice/secret", "home");
+    let fake_win = format!("C:\\{}\\bob\\docs", "Users");
+    let fake_email = format!("{}@company.internal", "alice");
+    let fake_internal = format!("corp-{}", "secret-hub");
+
+    fs::write(
+        dir.join("leak.txt"),
+        format!("{fake_token}\n{fake_ip}\n{fake_unix}\n{fake_win}\n{fake_email}\n{fake_internal}\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("local.json"), "{}\n").unwrap();
+    fs::write(dir.join("sample.db"), "sqlite-placeholder\n").unwrap();
+
+    let deny_file = dir.join("deny.txt");
+    fs::write(&deny_file, format!("# comment\n{fake_internal}\n")).unwrap();
+    let extra = load_extra_denylist(Some(&deny_file));
+
+    let report = scan_directory(dir, &extra);
+    let rules: HashSet<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    assert!(rules.contains("api-token"));
+    assert!(rules.contains("non-loopback-ipv4"));
+    assert!(rules.contains("unix-home-path"));
+    assert!(rules.contains("windows-home-path"));
+    assert!(rules.contains("email-address"));
+    assert!(rules.contains("forbidden-filename"));
+    assert!(rules.contains("local-denylist"));
+}
+
+#[test]
+fn repo_passes_public_safety_scan_with_zero_findings() {
+    let extra = load_extra_denylist(None);
+    let report = scan_directory(&repo_root(), &extra);
+    assert!(
+        report.findings.is_empty(),
+        "public-safe findings: {:?}",
+        report.findings
+    );
+}

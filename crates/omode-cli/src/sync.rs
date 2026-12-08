@@ -1,0 +1,908 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use omode_common::{
+    BatonPolicy, HerdrTarget, LoadedPolicy, LoomTarget, OrcaTarget, PaseoTarget, RoleOverride,
+    atomic_write_file, backup_file, expand_home, load_local_config, load_policy,
+    normalize_newlines, normalize_program, read_json_file, render_role_frontmatter, timestamp_id,
+};
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+const ORCA_JOB_KEYS: &[&str] = &[
+    "planner",
+    "lead",
+    "designer",
+    "worker-easy",
+    "worker-mid",
+    "worker-high",
+    "reviewer",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncMode {
+    DryRun,
+    Apply,
+    Check,
+}
+
+enum OpAction {
+    File {
+        path: PathBuf,
+        exists: bool,
+        after: String,
+    },
+    LoomSqlite {
+        db_path: PathBuf,
+        before_settings: Value,
+        after_settings: Value,
+    },
+}
+
+pub struct PlannedOp {
+    pub adapter: &'static str,
+    pub kind: &'static str,
+    pub target: String,
+    pub label: String,
+    pub changed: bool,
+    action: OpAction,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncItemResult {
+    pub adapter: &'static str,
+    pub kind: &'static str,
+    pub label: String,
+    pub target: String,
+    pub changed: bool,
+    pub applied: bool,
+    pub backed_up: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub mode: SyncMode,
+    pub config_path: String,
+    pub backup_root: Option<String>,
+    pub total: usize,
+    pub changed_count: usize,
+    pub ok: bool,
+    pub results: Vec<SyncItemResult>,
+}
+
+fn plan_file_write(
+    adapter: &'static str,
+    target_path: PathBuf,
+    next_content: String,
+    label: String,
+) -> Result<PlannedOp> {
+    let exists = target_path.exists();
+    let before = if exists {
+        Some(fs::read_to_string(&target_path).with_context(|| {
+            format!("failed reading existing target {}", target_path.display())
+        })?)
+    } else {
+        None
+    };
+    let normalized_next = normalize_newlines(&next_content);
+    let changed = match &before {
+        Some(b) => normalize_newlines(b) != normalized_next,
+        None => true,
+    };
+    Ok(PlannedOp {
+        adapter,
+        kind: "file",
+        target: target_path.display().to_string(),
+        label,
+        changed,
+        action: OpAction::File {
+            path: target_path,
+            exists,
+            after: normalized_next,
+        },
+    })
+}
+
+fn pretty_json_nl(val: &Value) -> Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(val)?))
+}
+
+fn plan_herdr(policy: &LoadedPolicy, target: &HerdrTarget) -> Result<Vec<PlannedOp>> {
+    if target.enabled == Some(false) {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+
+    if let Some(ref roles_dir_str) = target.roles_dir {
+        let roles_dir = expand_home(roles_dir_str);
+        for base_role in &policy.roles {
+            let mut role = base_role.clone();
+            if let Some(ov) = target.role_overrides.get(&base_role.key) {
+                apply_role_override(&mut role, ov);
+            }
+            role.program = normalize_program(&role.program);
+            let file_path = roles_dir.join(format!("{}.md", role.key));
+            ops.push(plan_file_write(
+                "herdr",
+                file_path,
+                render_role_frontmatter(&role),
+                format!("herdr role {}", role.key),
+            )?);
+        }
+    }
+
+    if let Some(ref prog_str) = target.programs_json {
+        let prog_path = expand_home(prog_str);
+        if prog_path.exists() {
+            let mut next: Value = read_json_file(&prog_path)?;
+            if let Some(programs) = next.get_mut("programs").and_then(|v| v.as_object_mut()) {
+                let grok_info = programs.get("grok").and_then(|g| {
+                    let run = g.get("run").and_then(|r| r.as_array()).cloned()?;
+                    let icon = g.get("icon").cloned();
+                    Some((run, icon))
+                });
+                if let (Some((grok_run, grok_icon)), Some(cursor_obj)) = (
+                    grok_info,
+                    programs.get_mut("cursor").and_then(|v| v.as_object_mut()),
+                ) {
+                    if !cursor_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        cursor_obj.insert("name".into(), json!("Grok Build (cursor)"));
+                    }
+                    if let Some(icon) = grok_icon
+                        && !icon.is_null()
+                    {
+                        cursor_obj.insert("icon".into(), icon);
+                    }
+                    cursor_obj.insert("run".into(), Value::Array(grok_run));
+                }
+            }
+            ops.push(plan_file_write(
+                "herdr",
+                prog_path,
+                pretty_json_nl(&next)?,
+                "herdr programs.json (cursor→grok)".into(),
+            )?);
+        }
+    }
+
+    Ok(ops)
+}
+
+fn apply_role_override(role: &mut omode_common::Role, ov: &RoleOverride) {
+    if let Some(v) = &ov.name {
+        role.name = v.clone();
+    }
+    if let Some(v) = &ov.program {
+        role.program = v.clone();
+    }
+    if let Some(v) = &ov.model {
+        role.model = v.clone();
+    }
+    if let Some(v) = &ov.effort {
+        role.effort = v.clone();
+    }
+    if let Some(v) = &ov.fallback {
+        role.fallback = v.clone();
+    }
+    if let Some(v) = &ov.duty {
+        role.duty = v.clone();
+    }
+}
+
+fn build_paseo_profiles(
+    policy: &LoadedPolicy,
+    existing_profiles: &[Value],
+    role_overrides: &HashMap<String, RoleOverride>,
+) -> Vec<Value> {
+    let by_name: HashMap<&str, &Value> = existing_profiles
+        .iter()
+        .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(|n| (n, p)))
+        .collect();
+
+    policy
+        .roles
+        .iter()
+        .map(|role| {
+            let existing = by_name.get(role.name.as_str()).copied();
+            let ov = role_overrides.get(&role.key);
+            let raw_provider = ov
+                .and_then(|o| o.provider.as_deref())
+                .unwrap_or(&role.program);
+            let provider = normalize_program(raw_provider);
+            let model = ov
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(&role.model)
+                .to_string();
+            let mode_id = ov
+                .and_then(|o| o.mode_id.clone())
+                .or_else(|| role.paseo.mode_id.clone())
+                .unwrap_or_else(|| match provider.as_str() {
+                    "grok" => "agent".into(),
+                    "codex" => "full-access".into(),
+                    _ => "bypassPermissions".into(),
+                });
+            let thinking_option_id = ov
+                .and_then(|o| o.thinking_option_id.clone())
+                .or_else(|| (!role.effort.is_empty()).then(|| role.effort.clone()));
+            let options = ov.and_then(|o| o.options.clone()).or_else(|| {
+                role.paseo
+                    .options
+                    .as_ref()
+                    .filter(|m| !m.is_empty())
+                    .cloned()
+            });
+            let ids = existing
+                .and_then(|e| e.get("ids"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "WIN": format!("role-{}", role.key),
+                        "WSL": format!("role-{}", role.key),
+                    })
+                });
+            let model_wsl = ov
+                .and_then(|o| o.model_wsl.clone())
+                .or_else(|| {
+                    existing
+                        .and_then(|e| e.get("modelWSL"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+
+            let mut entry = Map::new();
+            entry.insert("name".into(), json!(role.name));
+            entry.insert("provider".into(), json!(provider));
+            if !model.is_empty() {
+                entry.insert("model".into(), json!(model));
+            }
+            if !mode_id.is_empty() {
+                entry.insert("modeId".into(), json!(mode_id));
+            }
+            if let Some(t) = thinking_option_id
+                && !t.is_empty()
+            {
+                entry.insert("thinkingOptionId".into(), json!(t));
+            }
+            if let Some(opts) = options {
+                entry.insert("options".into(), Value::Object(opts));
+            }
+            entry.insert("ids".into(), ids);
+            if let Some(mw) = model_wsl
+                && !mw.is_empty()
+            {
+                entry.insert("modelWSL".into(), json!(mw));
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+fn build_host_profiles(
+    profiles: &[Value],
+    host: &str,
+    existing_daemon_profiles: &[Value],
+    baton: &BatonPolicy,
+) -> Vec<Value> {
+    let existing_by_name: HashMap<&str, &Value> = existing_daemon_profiles
+        .iter()
+        .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(|n| (n, p)))
+        .collect();
+
+    let mut result: Vec<Value> = profiles
+        .iter()
+        .map(|p| {
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let existing = existing_by_name.get(name).copied();
+            let id = existing
+                .and_then(|e| e.get("id").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    p.get("ids")
+                        .and_then(|ids| ids.get(host))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("role-{name}"));
+            let model = if host == "WSL" {
+                p.get("modelWSL")
+                    .or_else(|| p.get("model"))
+                    .and_then(|v| v.as_str())
+            } else {
+                p.get("model").and_then(|v| v.as_str())
+            };
+
+            let mut out = Map::new();
+            out.insert("id".into(), json!(id));
+            if !name.is_empty() {
+                out.insert("name".into(), json!(name));
+            }
+            if let Some(prov) = p.get("provider").and_then(|v| v.as_str())
+                && !prov.is_empty()
+            {
+                out.insert("provider".into(), json!(prov));
+            }
+            if let Some(m) = model
+                && !m.is_empty()
+            {
+                out.insert("model".into(), json!(m));
+            }
+            if let Some(mode_id) = p.get("modeId").and_then(|v| v.as_str())
+                && !mode_id.is_empty()
+            {
+                out.insert("modeId".into(), json!(mode_id));
+            }
+            if let Some(t) = p.get("thinkingOptionId").and_then(|v| v.as_str())
+                && !t.is_empty()
+            {
+                out.insert("thinkingOptionId".into(), json!(t));
+            }
+            if let Some(opts) = p.get("options")
+                && !opts.is_null()
+            {
+                out.insert("options".into(), opts.clone());
+            }
+            let notes = existing
+                .and_then(|e| e.get("notes"))
+                .cloned()
+                .unwrap_or_else(|| json!(""));
+            out.insert("notes".into(), notes);
+            Value::Object(out)
+        })
+        .collect();
+
+    let target_name = if baton.target_profile.is_empty() {
+        "Grok Build"
+    } else {
+        baton.target_profile.as_str()
+    };
+    let has_target = result.iter().any(|p| {
+        p.get("name").and_then(|v| v.as_str()) == Some(target_name)
+            && p.get("provider").and_then(|v| v.as_str()) == Some(baton.target_provider.as_str())
+    });
+    if !has_target {
+        let existing_target = existing_by_name.get(target_name).copied();
+        let id = existing_target
+            .and_then(|e| e.get("id").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("profile-grok-build");
+        let notes = existing_target
+            .and_then(|e| e.get("notes"))
+            .cloned()
+            .unwrap_or_else(|| json!(""));
+        let mut target_obj = Map::new();
+        target_obj.insert("id".into(), json!(id));
+        target_obj.insert("name".into(), json!(target_name));
+        target_obj.insert("provider".into(), json!(baton.target_provider));
+        target_obj.insert("model".into(), json!(baton.default_model));
+        target_obj.insert("modeId".into(), json!("agent"));
+        target_obj.insert("thinkingOptionId".into(), json!(baton.default_effort));
+        target_obj.insert("options".into(), json!({ "auto_accept": true }));
+        target_obj.insert("notes".into(), notes);
+        result.push(Value::Object(target_obj));
+    }
+
+    result
+}
+
+fn plan_paseo(policy: &LoadedPolicy, target: &PaseoTarget) -> Result<Vec<PlannedOp>> {
+    if target.enabled == Some(false) {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+    let plugin_dir = target.plugin_dir.as_deref().map(expand_home);
+
+    let mut existing_profiles: Vec<Value> = Vec::new();
+    let mut existing_baton = Map::new();
+    if let Some(ref pdir) = plugin_dir {
+        let profiles_path = pdir.join("docs").join("roles").join("profiles.json");
+        if profiles_path.exists() {
+            existing_profiles = read_json_file(&profiles_path)?;
+        }
+        let baton_path = pdir.join("docs").join("roles").join("baton-switch.json");
+        if baton_path.exists() {
+            existing_baton = read_json_file(&baton_path)?;
+        }
+    }
+
+    let profiles = build_paseo_profiles(policy, &existing_profiles, &target.role_overrides);
+    let switch_template = existing_baton
+        .get("switchTemplate")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&policy.baton.switch_template)
+        .to_string();
+    let skip = existing_baton
+        .get("skip")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let mut baton_values = Map::new();
+    baton_values.insert("table".into(), Value::Array(policy.baton.table.clone()));
+    baton_values.insert("targetProvider".into(), json!(policy.baton.target_provider));
+    baton_values.insert("targetProfile".into(), json!(policy.baton.target_profile));
+    baton_values.insert(
+        "legacyDrainProviders".into(),
+        json!(policy.baton.legacy_drain_providers),
+    );
+    baton_values.insert("switchTemplate".into(), json!(switch_template));
+    baton_values.insert("skip".into(), skip);
+    baton_values.insert("retryMinutes".into(), json!(policy.baton.retry_minutes));
+    baton_values.insert("fallbackHours".into(), json!(policy.baton.fallback_hours));
+    let baton_val = Value::Object(baton_values);
+
+    if let Some(ref pdir) = plugin_dir {
+        let profiles_path = pdir.join("docs").join("roles").join("profiles.json");
+        ops.push(plan_file_write(
+            "paseo",
+            profiles_path,
+            pretty_json_nl(&Value::Array(profiles.clone()))?,
+            "paseo docs/roles/profiles.json".into(),
+        )?);
+
+        let baton_path = pdir.join("docs").join("roles").join("baton-switch.json");
+        ops.push(plan_file_write(
+            "paseo",
+            baton_path,
+            pretty_json_nl(&baton_val)?,
+            "paseo docs/roles/baton-switch.json".into(),
+        )?);
+
+        let roles_dir = pdir.join("agent").join("roles");
+        for base_role in &policy.roles {
+            let mut role = base_role.clone();
+            if let Some(ov) = target.role_overrides.get(&base_role.key) {
+                let raw_prog = ov
+                    .provider
+                    .as_deref()
+                    .or(ov.program.as_deref())
+                    .unwrap_or(&base_role.program);
+                role.program = normalize_program(raw_prog);
+                if let Some(m) = &ov.model {
+                    role.model = m.clone();
+                }
+                if let Some(e) = ov.thinking_option_id.as_ref().or(ov.effort.as_ref()) {
+                    role.effort = e.clone();
+                }
+            } else {
+                role.program = normalize_program(&role.program);
+            }
+            ops.push(plan_file_write(
+                "paseo",
+                roles_dir.join(format!("{}.md", role.key)),
+                render_role_frontmatter(&role),
+                format!("paseo agent/roles/{}.md", role.key),
+            )?);
+        }
+    }
+
+    for cfg in &target.configs {
+        let cfg_path = expand_home(&cfg.config_path);
+        if !cfg_path.exists() {
+            continue;
+        }
+        let host = if cfg.host == "WIN" { "WIN" } else { "WSL" };
+        let mut next: Value = read_json_file(&cfg_path)?;
+        let root = next
+            .as_object_mut()
+            .context("paseo config.json must be a JSON object")?;
+
+        if let Some(ref grok_cmd) = cfg.grok_command {
+            if !root.contains_key("agents") {
+                root.insert("agents".into(), json!({}));
+            }
+            let agents = root
+                .get_mut("agents")
+                .and_then(|v| v.as_object_mut())
+                .context("agents must be object")?;
+            if !agents.contains_key("providers") {
+                agents.insert("providers".into(), json!({}));
+            }
+            let providers = agents
+                .get_mut("providers")
+                .and_then(|v| v.as_object_mut())
+                .context("agents.providers must be object")?;
+            let existing_env = providers
+                .get("grok")
+                .and_then(|g| g.get("env"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut grok_obj = Map::new();
+            grok_obj.insert("extends".into(), json!("acp"));
+            grok_obj.insert("label".into(), json!("Grok Build"));
+            grok_obj.insert(
+                "description".into(),
+                json!("Grok Build CLI (ACP: grok agent stdio)"),
+            );
+            grok_obj.insert("command".into(), json!(grok_cmd));
+            grok_obj.insert("env".into(), existing_env);
+            providers.insert("grok".into(), Value::Object(grok_obj));
+        }
+
+        if !root.contains_key("daemon") {
+            root.insert("daemon".into(), json!({}));
+        }
+        let daemon = root
+            .get_mut("daemon")
+            .and_then(|v| v.as_object_mut())
+            .context("daemon must be object")?;
+        let existing_daemon_profiles = daemon
+            .get("agentProfiles")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let next_profiles =
+            build_host_profiles(&profiles, host, &existing_daemon_profiles, &policy.baton);
+        daemon.insert("agentProfiles".into(), Value::Array(next_profiles));
+
+        ops.push(plan_file_write(
+            "paseo",
+            cfg_path.clone(),
+            pretty_json_nl(&next)?,
+            format!("paseo {host} config.json"),
+        )?);
+
+        if let Some(parent) = cfg_path.parent() {
+            let switch_path = parent
+                .join("plugin-settings")
+                .join("baton")
+                .join("switch.json");
+            let mut switch_doc = Map::new();
+            switch_doc.insert("version".into(), json!(1));
+            switch_doc.insert("values".into(), baton_val.clone());
+            ops.push(plan_file_write(
+                "paseo",
+                switch_path,
+                pretty_json_nl(&Value::Object(switch_doc))?,
+                format!("paseo {host} plugin-settings/baton/switch.json"),
+            )?);
+        }
+    }
+
+    Ok(ops)
+}
+
+fn build_loom_roles(policy: &LoadedPolicy, include_designer: bool) -> Value {
+    let to_loom = |name: &str, key: &str, default_duty: &str, allow_agent: bool| -> Value {
+        let role = policy.role_by_key(key);
+        let duty = role
+            .map(|r| r.duty.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_duty);
+        let agent = role
+            .filter(|_| allow_agent)
+            .map(|r| r.program.as_str())
+            .filter(|s| !s.is_empty());
+        let model = role
+            .filter(|_| allow_agent)
+            .map(|r| r.model.as_str())
+            .filter(|s| !s.is_empty());
+        let effort = role
+            .filter(|_| allow_agent)
+            .map(|r| r.effort.as_str())
+            .filter(|s| !s.is_empty());
+        json!({
+            "name": name,
+            "duty": duty,
+            "agent": agent,
+            "model": model,
+            "effort": effort,
+        })
+    };
+
+    let mut list = vec![
+        to_loom("총괄", "lead", "범위, 배정, 사용자 승인, 노드 회수", false),
+        to_loom(
+            "코디",
+            "planner",
+            "작업 하나의 조사, 설계, 목업, 워커 명세와 결과 검수",
+            true,
+        ),
+    ];
+    if include_designer {
+        list.push(to_loom(
+            "디자이너",
+            "designer",
+            "화면·사용 흐름 설계, 목업 및 디자인 결정 문서 작성",
+            true,
+        ));
+    }
+    list.push(to_loom(
+        "워커",
+        "worker-mid",
+        "정해진 편집 범위의 구현과 검증. 다시 위임하지 않는다",
+        true,
+    ));
+    list.push(to_loom(
+        "고위험 워커",
+        "worker-high",
+        "저장 형식, 인증, 동시성, 데이터 손실 경로, 여러 모듈의 계약을 바꾸는 편집 범위의 구현과 검증. 다시 위임하지 않는다",
+        true,
+    ));
+    list.push(to_loom(
+        "검토자",
+        "reviewer",
+        "병합 전 브랜치 diff에서 결함을 찾고 랩터-3이 잘 적용되었는지 점검한다. 읽기 전용, 보고만 한다",
+        true,
+    ));
+    Value::Array(list)
+}
+
+async fn plan_loom(policy: &LoadedPolicy, target: &LoomTarget) -> Result<Vec<PlannedOp>> {
+    if target.enabled == Some(false) {
+        return Ok(Vec::new());
+    }
+    let Some(ref db_str) = target.db_path else {
+        return Ok(Vec::new());
+    };
+    let db_path = expand_home(db_str);
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let desired_roles = build_loom_roles(policy, target.include_designer != Some(false));
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE id = 1")
+        .fetch_optional(&pool)
+        .await?;
+    pool.close().await;
+
+    let Some((raw_value,)) = row else {
+        return Ok(Vec::new());
+    };
+    let current_settings: Value = serde_json::from_str(&raw_value)?;
+    let changed = current_settings.get("roles") != Some(&desired_roles);
+    let mut next_settings = current_settings.clone();
+    if let Some(obj) = next_settings.as_object_mut() {
+        obj.insert("roles".into(), desired_roles);
+    }
+
+    Ok(vec![PlannedOp {
+        adapter: "loom",
+        kind: "sqlite",
+        target: format!("{}#settings[id=1].roles", db_path.display()),
+        label: "loom.db settings.roles".into(),
+        changed,
+        action: OpAction::LoomSqlite {
+            db_path,
+            before_settings: current_settings,
+            after_settings: next_settings,
+        },
+    }])
+}
+
+fn render_orca_jobs_ts(
+    policy: &LoadedPolicy,
+    role_overrides: &HashMap<String, RoleOverride>,
+) -> String {
+    let mut lines = vec![
+        "// Generated by o-mode-core (omode-sync). Edit policy/roles.json or ~/.o-mode/local.json instead.".to_string(),
+        "import { readFileSync } from 'node:fs';".to_string(),
+        "import type { AgentJob } from './protocol.ts';".to_string(),
+        String::new(),
+        "export const jobs: Record<AgentJob, { program: string; model: string; effort: string }> = {".to_string(),
+    ];
+    for &key in ORCA_JOB_KEYS {
+        let Some(base) = policy.role_by_key(key) else {
+            continue;
+        };
+        let ov = role_overrides.get(key);
+        let program = normalize_program(
+            ov.and_then(|o| o.program.as_deref())
+                .unwrap_or(&base.program),
+        );
+        let model = ov
+            .and_then(|o| o.model.as_deref())
+            .unwrap_or(&base.model);
+        let effort = ov
+            .and_then(|o| o.effort.as_deref())
+            .unwrap_or(&base.effort);
+        let formatted_key = if key.contains('-') {
+            format!("'{key}'")
+        } else {
+            key.to_string()
+        };
+        lines.push(format!(
+            "  {formatted_key}: {{ program: '{program}', model: '{model}', effort: '{effort}' }},"
+        ));
+    }
+    lines.push("};".into());
+    lines.push(String::new());
+    lines.push("export function roleInstructions(job: AgentJob): string {".into());
+    lines.push(
+        "  return readFileSync(new URL(`../roles/${job}.md`, import.meta.url), 'utf8').trim();"
+            .into(),
+    );
+    lines.push("}".into());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn plan_orca(policy: &LoadedPolicy, target: &OrcaTarget) -> Result<Vec<PlannedOp>> {
+    if target.enabled == Some(false) {
+        return Ok(Vec::new());
+    }
+    let Some(ref pdir_str) = target.plugin_dir else {
+        return Ok(Vec::new());
+    };
+    let plugin_dir = expand_home(pdir_str);
+    let mut ops = Vec::new();
+    let dot_re = Regex::new(r"\s*·\s*").expect("valid regex");
+    let h1_re = Regex::new(r"^#\s+[^\n]+\n+").expect("valid regex");
+
+    ops.push(plan_file_write(
+        "orca",
+        plugin_dir.join("src").join("jobs.ts"),
+        render_orca_jobs_ts(policy, &target.role_overrides),
+        "orca src/jobs.ts".into(),
+    )?);
+
+    for &key in ORCA_JOB_KEYS {
+        let Some(role) = policy.role_by_key(key) else {
+            continue;
+        };
+        let title = dot_re.replace_all(&role.name, " · ");
+        let raw_body = normalize_newlines(&role.body);
+        let trimmed = raw_body.trim();
+        let stripped = h1_re.replace(trimmed, "");
+        let body = format!("# {title}\n\n{stripped}\n");
+        ops.push(plan_file_write(
+            "orca",
+            plugin_dir.join("roles").join(format!("{key}.md")),
+            body,
+            format!("orca roles/{key}.md"),
+        )?);
+    }
+
+    Ok(ops)
+}
+
+pub fn resolve_repo_root(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(env_root) = std::env::var("OMODE_CORE_ROOT")
+        && !env_root.trim().is_empty()
+    {
+        return PathBuf::from(env_root);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            if dir.join("policy").join("roles.json").exists() {
+                return dir.to_path_buf();
+            }
+            cur = dir.parent();
+        }
+    }
+    PathBuf::from(".")
+}
+
+pub async fn run_sync(
+    repo_root: &Path,
+    config_path: Option<&str>,
+    mode: SyncMode,
+    only: Option<&HashSet<String>>,
+) -> Result<SyncReport> {
+    let (resolved_cfg, local_cfg) = load_local_config(config_path)?;
+    let policy = load_policy(repo_root, &local_cfg)?;
+    let allow = |name: &str| only.is_none_or(|set| set.contains(name));
+
+    let mut ops = Vec::new();
+    if allow("herdr")
+        && let Some(ref t) = local_cfg.targets.herdr
+    {
+        ops.extend(plan_herdr(&policy, t)?);
+    }
+    if allow("paseo")
+        && let Some(ref t) = local_cfg.targets.paseo
+    {
+        ops.extend(plan_paseo(&policy, t)?);
+    }
+    if allow("loom")
+        && let Some(ref t) = local_cfg.targets.loom
+    {
+        ops.extend(plan_loom(&policy, t).await?);
+    }
+    if allow("orca")
+        && let Some(ref t) = local_cfg.targets.orca
+    {
+        ops.extend(plan_orca(&policy, t)?);
+    }
+
+    let changed_count = ops.iter().filter(|op| op.changed).count();
+    let backup_base = expand_home(
+        local_cfg
+            .backup_dir
+            .as_deref()
+            .unwrap_or("~/.o-mode/backups"),
+    );
+    let backup_root = (mode == SyncMode::Apply && changed_count > 0)
+        .then(|| backup_base.join(timestamp_id(Utc::now())));
+
+    let mut results = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut backed_up = None;
+        let applied = mode == SyncMode::Apply && op.changed;
+        if applied {
+            match &op.action {
+                OpAction::File { path, exists, after } => {
+                    if *exists
+                        && let Some(ref b_root) = backup_root
+                    {
+                        backed_up = Some(backup_file(path, b_root)?.display().to_string());
+                    }
+                    atomic_write_file(path, after)?;
+                }
+                OpAction::LoomSqlite {
+                    db_path,
+                    before_settings,
+                    after_settings,
+                } => {
+                    if let Some(ref b_root) = backup_root {
+                        backed_up = Some(backup_file(db_path, b_root)?.display().to_string());
+                        let snap_path = b_root.join("loom-settings-before.json");
+                        atomic_write_file(&snap_path, &pretty_json_nl(before_settings)?)?;
+                    }
+                    let opts = SqliteConnectOptions::new()
+                        .filename(db_path)
+                        .busy_timeout(Duration::from_secs(5));
+                    let pool = SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(opts)
+                        .await?;
+                    let mut tx = pool.begin().await?;
+                    sqlx::query("UPDATE settings SET value = ? WHERE id = 1")
+                        .bind(serde_json::to_string(after_settings)?)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    pool.close().await;
+                }
+            }
+        }
+        results.push(SyncItemResult {
+            adapter: op.adapter,
+            kind: op.kind,
+            label: op.label,
+            target: op.target,
+            changed: op.changed,
+            applied,
+            backed_up,
+        });
+    }
+
+    Ok(SyncReport {
+        mode,
+        config_path: resolved_cfg.display().to_string(),
+        backup_root: backup_root.map(|p| p.display().to_string()),
+        total: results.len(),
+        changed_count,
+        ok: if mode == SyncMode::Check {
+            changed_count == 0
+        } else {
+            true
+        },
+        results,
+    })
+}

@@ -11,11 +11,14 @@ services:
       OMODE_HUB_HOST: "0.0.0.0"
       OMODE_HUB_PORT: "47721"
       OMODE_DATA_DIR: "/data"
+      OMODE_DB_PATH: "/data/omode-hub.db"
+      OMODE_POLICY_DIR: "/app/policy"
       OMODE_HUB_TOKEN: "${OMODE_HUB_TOKEN:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - omode_hub_data:/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:47721/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "/usr/local/bin/omode-hub", "--healthcheck"]
       interval: 30s
       timeout: 3s
       retries: 3
