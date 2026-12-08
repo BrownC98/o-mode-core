@@ -2034,7 +2034,9 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
     assert!(wide_str.contains("오류"));
     assert!(wide_str.contains("칸반"));
     assert!(wide_str.contains("목록"));
-    assert!(wide_str.contains("에이전트별"));
+    assert!(!wide_str.contains("에이전트별"));
+    assert!(wide_str.contains("지난 이슈"));
+    assert!(!wide_str.contains("/api/v1/tracking"));
     assert!(wide_str.contains("간략"));
     assert!(wide_str.contains("자세히"));
 
@@ -2913,7 +2915,7 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
         );
     }
 
-    // 2. Compact viewport + paseo runtime hides kanban board and uses list layout
+    // 2. Compact viewport + paseo runtime emits ONLY 4 core tabs, empty header Stack, and omits Kanban/에이전트별
     let (st, compact_tree) = send_json(
         &app,
         Method::GET,
@@ -2925,8 +2927,83 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(compact_tree["viewport"], "compact");
     assert_eq!(compact_tree["runtime"], "paseo");
+    let compact_tabs = compact_tree["tabs"].as_array().unwrap();
+    let compact_tab_ids: Vec<&str> = compact_tabs.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(compact_tab_ids, vec!["issues", "questions", "agents", "docs"]);
+    assert_eq!(compact_tabs[2]["label"], "관계");
+    assert_eq!(compact_tree["header"]["type"], "stack");
+    assert_eq!(compact_tree["header"]["children"].as_array().unwrap().len(), 0);
     let compact_json = serde_json::to_string(&compact_tree["body"]).unwrap();
     assert!(!compact_json.contains("\"label\":\"칸반\""), "compact viewport must omit Kanban toggle");
+    assert!(!compact_json.contains("에이전트별"), "must drop 에이전트별 clutter");
+    assert!(!compact_json.contains("/api/v1/tracking"), "must strip outer API subtitle");
+
+    // 2b. Wide header omits SQLite WAL, 0/0 empty runtimes, and '동기화: 호스트 전용'
+    let (st, wide_issues_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=wide",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let wide_hdr_str = serde_json::to_string(&wide_issues_tree["header"]).unwrap();
+    assert!(!wide_hdr_str.contains("SQLite WAL"), "wide header must remove SQLite WAL");
+    assert!(!wide_hdr_str.contains("0/0"), "wide header must omit empty 0/0 runtimes");
+    assert!(!wide_hdr_str.contains("호스트 전용"), "wide header must remove 동기화: 호스트 전용");
+    assert!(wide_hdr_str.contains("Herdr 1/1"), "wide header keeps active runtime badge");
+    let wide_tabs = wide_issues_tree["tabs"].as_array().unwrap();
+    assert_eq!(wide_tabs.len(), 10);
+    assert_eq!(wide_tabs[0]["group"], "core");
+    assert_eq!(wide_tabs[3]["group"], "core");
+    assert_eq!(wide_tabs[4]["group"], "settings");
+    assert_eq!(wide_tabs[4]["id"], "events");
+
+    // 2c. tab=rel alias maps to agents (관계) with MOCK-002 v7 location boxes & zero '조회 전용' boilerplate
+    let (st, rel_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=rel&viewport=compact",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel_tree["tab"], "agents");
+    let rel_str = serde_json::to_string(&rel_tree["body"]).unwrap();
+    assert!(!rel_str.contains("조회 전용"), "관계 tab must remove 조회 전용 boilerplate");
+    assert!(rel_str.contains("포커스"), "관계 tab must keep 1-click 포커스");
+    assert!(rel_str.contains("\"type\":\"collapsible\""), "관계 tab must render collapsible location boxes");
+
+    // 2d. Docs tab uses Korean kind labels + date grouping + strips API subtitle
+    let (st, docs_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let docs_str = serde_json::to_string(&docs_tree["body"]).unwrap();
+    assert!(!docs_str.contains("/api/v1/docs"), "문서 tab must strip API subtitle");
+    assert!(docs_str.contains("목업"), "문서 tab must show Korean kind badge 목업");
+    assert!(docs_str.contains("오늘") || docs_str.contains("어제") || docs_str.contains("월 "), "문서 tab must group by date");
+
+    // 2e. Questions tab strips API subtitle
+    let (st, qs_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=questions&viewport=compact",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let qs_str = serde_json::to_string(&qs_tree["body"]).unwrap();
+    assert!(!qs_str.contains("/api/v1/questions"), "질문 tab must strip API subtitle");
+    assert!(qs_str.contains("답 기다림"), "질문 tab must show 답 기다림 chip");
 
     // 3. POST /api/v1/ui/action enforces D3 write auth (401 without token)
     let (st, _) = send_json(
@@ -3265,12 +3342,12 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     assert_eq!(st, StatusCode::OK);
     let applied_hdr = serde_json::to_string(&apply_res["tree"]["header"]).unwrap();
     assert!(
-        applied_hdr.contains("4도구 동기화 일치"),
-        "expected apply_res.tree header to reflect 0 drift immediately: {applied_hdr}"
-    );
-    assert!(
         !applied_hdr.contains("드리프트"),
         "apply_res.tree must not retain stale pre-apply drift: {applied_hdr}"
+    );
+    assert!(
+        !applied_hdr.contains("SQLite WAL") && !applied_hdr.contains("호스트 전용"),
+        "wide header must omit status boilerplate: {applied_hdr}"
     );
 
     // Mutate role prompt (synced to herdr rolesDir) -> must invalidate last_sync_report
@@ -3333,5 +3410,7 @@ async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
     assert!(html.contains("id=\"offline-banner\" role=\"alert\""));
     assert!(html.contains("id=\"toast-banner\" role=\"status\" aria-live=\"polite\""));
     assert!(html.contains("tr.tabIndex = 0;"));
+    assert!(html.contains("nav-admin"));
+    assert!(html.contains("관리 · 설정"));
 }
 

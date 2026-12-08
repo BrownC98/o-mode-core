@@ -341,18 +341,6 @@ fn live_tone(k: &str) -> Tone {
     }
 }
 
-fn liveness_label(l: TodoLiveness) -> (&'static str, Tone) {
-    match l {
-        TodoLiveness::Active => ("실행 중", Tone::Ok),
-        TodoLiveness::Errored => ("오류", Tone::Bad),
-        TodoLiveness::Stalled => ("지연", Tone::Warn),
-        TodoLiveness::UnreportedIdle => ("미보고 유휴", Tone::Bad),
-        TodoLiveness::WaitingHuman => ("확인 필요", Tone::Bad),
-        TodoLiveness::Queued => ("대기", Tone::Default),
-        TodoLiveness::Completed => ("완료", Tone::Ok),
-    }
-}
-
 fn issue_attention<'a>(
     iss: &'a IssueTracking,
     alerts: Option<&HashMap<i64, &'a TrackingAlert>>,
@@ -668,7 +656,6 @@ fn render_todo_card(
     iss_id: i64,
     alerts: Option<&HashMap<i64, &TrackingAlert>>,
     is_parallel: bool,
-    title_prefix: Option<&str>,
 ) -> UiNode {
     let live = todo_live_info(t, alerts);
     let al = alerts.and_then(|m| m.get(&t.n)).copied();
@@ -707,20 +694,13 @@ fn render_todo_card(
     } else {
         header_row.push(text_node("담당 없음", Some("muted"), Some(Tone::Muted)));
     }
-    if bucket == "working" && let Some(liv) = t.liveness {
-        let (ll, lt) = liveness_label(liv);
-        header_row.push(badge_node(ll, Some(lt), false));
-    }
     header_row.push(text_node(
         rel_time(t.last_heartbeat.as_deref().or(Some(t.updated.as_str()))),
         Some("muted"),
         Some(Tone::Muted),
     ));
 
-    let full_text = match title_prefix {
-        Some(p) => format!("{p} {}", t.text),
-        None => t.text.clone(),
-    };
+    let full_text = t.text.clone();
     let text_key = format!("full:{iss_id}:{}", t.n);
     let is_long = full_text.chars().count() > 92;
     let is_full = ctx.bool_val(&text_key, false);
@@ -967,8 +947,9 @@ fn render_timeline(
         vstack("xs", r_nodes)
     };
 
+    let done_fold_limit = if ctx.is_wide() { 3 } else { 2 };
     if !dones.is_empty() {
-        if dones.len() > 3 {
+        if dones.len() > done_fold_limit {
             let older = &dones[..dones.len() - 1];
             let done_key = format!("done:{}", iss.id);
             let op = ctx.bool_val(&done_key, false);
@@ -1018,7 +999,7 @@ fn render_timeline(
             }
             let cards: Vec<UiNode> = actives
                 .iter()
-                .map(|t| render_todo_card(ctx, t, "working", iss.id, alerts, true, None))
+                .map(|t| render_todo_card(ctx, t, "working", iss.id, alerts, true))
                 .collect();
             let par_container = if ctx.is_wide() {
                 UiNode::Grid {
@@ -1049,7 +1030,6 @@ fn render_timeline(
                 iss.id,
                 alerts,
                 false,
-                None,
             ));
         }
     }
@@ -1310,7 +1290,7 @@ pub(crate) async fn build_issues_tab(
     let density = ctx.str_val("issue_density", "compact");
     let default_lay = if ctx.is_wide() { "board" } else { "list" };
     let mut layout = ctx.str_val("issue_layout", default_lay);
-    if layout == "board" && !ctx.is_wide() {
+    if (layout != "board" && layout != "list") || (layout == "board" && !ctx.is_wide()) {
         layout = "list".to_string();
     }
     let query = ctx.str_val("issue_q", "");
@@ -1428,7 +1408,7 @@ pub(crate) async fn build_issues_tab(
         .filter(|e| fleet == "all" || e.bk == fleet)
         .collect();
 
-    // Controls: status, density, layout
+    // Controls: compact 2-row toolbar (MOCK-005 v3)
     let seg_btn = |label: &str, pressed: bool, action: super::UiAction| UiNode::Button {
         key: None,
         label: label.to_string(),
@@ -1441,26 +1421,6 @@ pub(crate) async fn build_issues_tab(
         tone: None,
         action,
     };
-
-    let mut header_extra = vec![
-        seg_btn("열린 이슈", status == "open", act_set("issue_status", json!("open"))),
-        seg_btn("전체", status == "all", act_set("issue_status", json!("all"))),
-        seg_btn(
-            "간략",
-            density == "compact",
-            act_set_many(&[("issue_density", json!("compact"))], Some("open:")),
-        ),
-        seg_btn(
-            "자세히",
-            density == "full",
-            act_set_many(&[("issue_density", json!("full"))], Some("open:")),
-        ),
-    ];
-    if ctx.is_wide() {
-        header_extra.push(seg_btn("칸반", layout == "board", act_set("issue_layout", json!("board"))));
-    }
-    header_extra.push(seg_btn("목록", layout == "list", act_set("issue_layout", json!("list"))));
-    header_extra.push(seg_btn("에이전트별", layout == "agent", act_set("issue_layout", json!("agent"))));
 
     let fleet_btn = |k: &str, label: String, n: usize, tone: Option<Tone>| {
         let next = if fleet == k && k != "all" { "all" } else { k };
@@ -1477,52 +1437,91 @@ pub(crate) async fn build_issues_tab(
             action: act_set("issue_fleet", json!(next)),
         }
     };
-    let fleet_bar = hstack(
-        "xs",
-        true,
-        vec![
-            fleet_btn("all", "전체".to_string(), vis.len(), None),
-            fleet_btn(
-                "att",
-                if cnt_att > 0 { "확인 필요" } else { "✓ 확인 필요" }.to_string(),
-                cnt_att,
-                Some(if cnt_att > 0 { Tone::Bad } else { Tone::Ok }),
-            ),
-            fleet_btn("run", "진행 중".to_string(), cnt_run, None),
-            fleet_btn("done", "완료".to_string(), cnt_done, None),
-        ],
-    );
 
-    let toolbar = hstack(
-        "sm",
-        true,
-        vec![
-            UiNode::Input {
-                key: "issue_q".to_string(),
-                label: None,
-                value: query,
-                placeholder: Some("이슈 · TODO · 단계 · 에이전트 · 프로젝트 찾기".to_string()),
-                input_type: Some("search".to_string()),
-                mono: false,
+    let mut row1_left = vec![fleet_btn("all", "전체".to_string(), vis.len(), None)];
+    if cnt_att > 0 || fleet == "att" {
+        row1_left.push(fleet_btn(
+            "att",
+            "확인 필요".to_string(),
+            cnt_att,
+            Some(Tone::Bad),
+        ));
+    }
+    if cnt_run > 0 || fleet == "run" {
+        row1_left.push(fleet_btn("run", "진행 중".to_string(), cnt_run, None));
+    }
+    if cnt_done > 0 || fleet == "done" {
+        row1_left.push(fleet_btn("done", "완료".to_string(), cnt_done, Some(Tone::Ok)));
+    }
+    let show_closed = status == "all";
+    let row1 = UiNode::Stack {
+        key: Some("issues_row1".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: true,
+        align: Some("center".to_string()),
+        justify: Some("between".to_string()),
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![
+            hstack("xs", true, row1_left),
+            UiNode::Button {
+                key: Some("btn_closed_toggle".to_string()),
+                label: "지난 이슈".to_string(),
+                variant: Some("chip".to_string()),
+                size: Some("sm".to_string()),
+                pressed: show_closed,
                 disabled: false,
-                on_change: Some(act_set("issue_q", json!("$value"))),
-                on_submit: None,
-            },
-            UiNode::Select {
-                key: "issue_sort".to_string(),
-                label: None,
-                value: sort.clone(),
-                options: vec![
-                    SelectOption { value: "proj".to_string(), label: "프로젝트별".to_string() },
-                    SelectOption { value: "attn".to_string(), label: "확인 필요 우선".to_string() },
-                    SelectOption { value: "act".to_string(), label: "최근 활동순".to_string() },
-                    SelectOption { value: "no".to_string(), label: "번호순".to_string() },
-                ],
-                disabled: false,
-                on_change: Some(act_set("issue_sort", json!("$value"))),
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("issue_status", json!(if show_closed { "open" } else { "all" })),
             },
         ],
-    );
+    };
+
+    let mut row2_items = vec![
+        UiNode::Input {
+            key: "issue_q".to_string(),
+            label: None,
+            value: query,
+            placeholder: Some("이슈 · TODO · 에이전트 · 프로젝트 찾기".to_string()),
+            input_type: Some("search".to_string()),
+            mono: false,
+            disabled: false,
+            on_change: Some(act_set("issue_q", json!("$value"))),
+            on_submit: None,
+        },
+        UiNode::Select {
+            key: "issue_sort".to_string(),
+            label: None,
+            value: sort.clone(),
+            options: vec![
+                SelectOption { value: "proj".to_string(), label: "프로젝트별".to_string() },
+                SelectOption { value: "attn".to_string(), label: "확인 필요 우선".to_string() },
+                SelectOption { value: "act".to_string(), label: "최근 활동순".to_string() },
+                SelectOption { value: "no".to_string(), label: "번호순".to_string() },
+            ],
+            disabled: false,
+            on_change: Some(act_set("issue_sort", json!("$value"))),
+        },
+        seg_btn(
+            "간략",
+            density == "compact",
+            act_set_many(&[("issue_density", json!("compact"))], Some("open:")),
+        ),
+        seg_btn(
+            "자세히",
+            density == "full",
+            act_set_many(&[("issue_density", json!("full"))], Some("open:")),
+        ),
+    ];
+    if ctx.is_wide() {
+        row2_items.push(seg_btn("칸반", layout == "board", act_set("issue_layout", json!("board"))));
+        row2_items.push(seg_btn("목록", layout == "list", act_set("issue_layout", json!("list"))));
+    }
+    let row2 = hstack("xs", true, row2_items);
 
     let cmp_enriched = |mode: &str, a: &&Enriched<'_>, b: &&Enriched<'_>| -> std::cmp::Ordering {
         match mode {
@@ -1577,48 +1576,6 @@ pub(crate) async fn build_issues_tab(
                 action: act_set("issue_fleet", json!("all")),
             }),
         )
-    } else if layout == "agent" {
-        let mut by_ag: BTreeMap<String, Vec<UiNode>> = BTreeMap::new();
-        for e in &shown {
-            let alerts = alerts_by_issue.get(&e.iss.id);
-            for (bk, list) in [
-                ("working", &e.iss.working),
-                ("remaining", &e.iss.remaining),
-                ("done", &e.iss.done),
-            ] {
-                for t in list {
-                    let ag = short_agent(t.agent.as_deref());
-                    let key = if ag.is_empty() { "미배정".to_string() } else { ag };
-                    let pref = format!("[#{}]", e.iss.id);
-                    by_ag.entry(key).or_default().push(render_todo_card(
-                        ctx,
-                        t,
-                        bk,
-                        e.iss.id,
-                        alerts,
-                        false,
-                        Some(&pref),
-                    ));
-                }
-            }
-        }
-        let groups: Vec<UiNode> = by_ag
-            .into_iter()
-            .map(|(ag, items)| {
-                let cnt = items.len();
-                UiNode::Card {
-                    key: Some(format!("ag_grp:{ag}")),
-                    title: Some(ag),
-                    subtitle: None,
-                    badge: Some(format!("{cnt}건")),
-                    badge_tone: None,
-                    tone: None,
-                    header_extra: vec![],
-                    children: vec![vstack("sm", items)],
-                }
-            })
-            .collect();
-        vstack("md", groups)
     } else {
         fn build_proj_groups<'a, 'b>(
             items: &[&'a Enriched<'b>],
@@ -1857,14 +1814,16 @@ pub(crate) async fn build_issues_tab(
         }
     };
 
-    Ok(UiNode::Card {
+    Ok(UiNode::Stack {
         key: Some("panel_issues".to_string()),
-        title: Some("이슈 · TODO".to_string()),
-        subtitle: Some("/api/v1/tracking".to_string()),
-        badge: Some(format!("{}건", shown.len())),
-        badge_tone: None,
+        dir: "v".to_string(),
+        gap: Some("sm".to_string()),
+        wrap: false,
+        align: None,
+        justify: None,
+        pad: None,
         tone: None,
-        header_extra,
-        children: vec![fleet_bar, toolbar, content_node],
+        indent: None,
+        children: vec![row1, row2, content_node],
     })
 }

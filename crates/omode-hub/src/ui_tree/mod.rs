@@ -23,14 +23,14 @@ pub use actions::post_ui_action;
 pub const SDUI_VERSION: u32 = 1;
 
 pub const CORE_TABS: &[(&str, &str)] = &[
-    ("issues", "이슈 · TODO"),
+    ("issues", "이슈"),
     ("questions", "질문"),
-    ("agents", "에이전트"),
+    ("agents", "관계"),
     ("docs", "문서"),
-    ("events", "감사 기록"),
 ];
 
 pub const SETTINGS_TABS: &[(&str, &str)] = &[
+    ("events", "감사 기록"),
     ("roles", "역할 · 모델"),
     ("baton", "바통 전환 규칙"),
     ("programs", "프로그램 실행"),
@@ -401,7 +401,7 @@ pub(crate) fn normalize_tab(raw: Option<&str>) -> String {
     match raw.map(str::trim).unwrap_or("issues").to_ascii_lowercase().as_str() {
         "" | "dash" | "overview" | "issues" => "issues".to_string(),
         "questions" | "qs" => "questions".to_string(),
-        "agents" => "agents".to_string(),
+        "agents" | "rel" | "relations" => "agents".to_string(),
         "docs" => "docs".to_string(),
         "events" => "events".to_string(),
         "roles" => "roles".to_string(),
@@ -594,8 +594,9 @@ pub(crate) fn short_agent(raw: Option<&str>) -> String {
         return String::new();
     };
     for p in ["herdr://", "paseo://", "loom://", "orca://"] {
-        if s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p) {
-            return s[p.len()..].to_string();
+        let pb = p.as_bytes();
+        if s.len() >= pb.len() && s.as_bytes()[..pb.len()].eq_ignore_ascii_case(pb) {
+            return s[pb.len()..].to_string();
         }
     }
     s.to_string()
@@ -680,45 +681,13 @@ pub(crate) async fn build_ui_tree(
     let cross = state.db.get_cross_view(None, None, None, 30, 50).await?;
     let last_event_id = state.db.latest_event_id().await?;
 
-    // Header pills: hub health + 4 runtimes + drift pill
-    let mut header_pills: Vec<UiNode> = vec![UiNode::Badge {
-        key: Some("hdr_health".to_string()),
-        label: format!(
-            "허브 정상 · SQLite {} v{}",
-            health.journal_mode.to_uppercase(),
-            health.schema_version
-        ),
-        tone: Some(Tone::Ok),
-        dot: true,
-        color: None,
-        mono: false,
-    }];
-    for rt in ["herdr", "paseo", "loom", "orca"] {
-        let list = cross.agents_by_runtime.get(rt).map(Vec::as_slice).unwrap_or(&[]);
-        let active = list
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.status.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
-                    "active" | "working" | "running" | "busy"
-                )
-            })
-            .count();
-        let label = format!(
-            "{}{}",
-            rt[..1].to_ascii_uppercase(),
-            &rt[1..]
-        );
-        header_pills.push(badge_node(
-            format!("{label} {active}/{}", list.len()),
-            None,
-            false,
-        ));
-    }
-
     let cached_sync = state.ui_cache.read().await.last_sync_report.clone();
     let run_sync_check = ctx.tab == "sync" && cached_sync.is_none();
-    let sync_status = get_sync_status_value(state, run_sync_check).await.ok();
+    let sync_status = if ctx.is_wide() || ctx.tab == "sync" {
+        get_sync_status_value(state, run_sync_check).await.ok()
+    } else {
+        None
+    };
     let drift_report = cached_sync.as_ref().or_else(|| {
         sync_status.as_ref().and_then(|s| s.get("report")).filter(|v| !v.is_null())
     });
@@ -731,44 +700,63 @@ pub(crate) async fn build_ui_tree(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let (drift_label, drift_tone) = if !sync_avail {
-        ("동기화: 호스트 전용".to_string(), Some(Tone::Default))
-    } else if let Some(n) = drift_count {
-        if n > 0 {
-            (format!("드리프트 {n}건"), Some(Tone::Warn))
-        } else {
-            ("4도구 동기화 일치".to_string(), Some(Tone::Ok))
-        }
+    // Header: empty Stack on compact (single 1-line host bar); minimal non-empty pills on wide.
+    let header = if !ctx.is_wide() {
+        hstack("sm", true, vec![])
     } else {
-        ("4도구 동기화".to_string(), Some(Tone::Default))
+        let mut header_pills: Vec<UiNode> = Vec::new();
+        for rt in ["herdr", "paseo", "loom", "orca"] {
+            let list = cross.agents_by_runtime.get(rt).map(Vec::as_slice).unwrap_or(&[]);
+            if list.is_empty() {
+                continue;
+            }
+            let active = list
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.status.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+                        "active" | "working" | "running" | "busy"
+                    )
+                })
+                .count();
+            let label = format!("{}{}", rt[..1].to_ascii_uppercase(), &rt[1..]);
+            header_pills.push(UiNode::Badge {
+                key: None,
+                label: format!("{label} {active}/{}", list.len()),
+                tone: if active > 0 { Some(Tone::Ok) } else { None },
+                dot: active > 0,
+                color: None,
+                mono: false,
+            });
+        }
+        if sync_avail && let Some(n) = drift_count && n > 0 {
+            header_pills.push(UiNode::Button {
+                key: Some("hdr_drift".to_string()),
+                label: format!("드리프트 {n}건"),
+                variant: Some("pill".to_string()),
+                size: Some("sm".to_string()),
+                pressed: false,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: Some(Tone::Warn),
+                action: act_set("tab", json!("sync")),
+            });
+        }
+        header_pills.push(UiNode::Button {
+            key: Some("hdr_refresh".to_string()),
+            label: "새로고침".to_string(),
+            variant: Some("pill".to_string()),
+            size: Some("sm".to_string()),
+            pressed: false,
+            disabled: false,
+            write_gated: false,
+            badge: None,
+            tone: None,
+            action: act_client("refresh", Value::Null),
+        });
+        hstack("sm", true, header_pills)
     };
-
-    header_pills.push(UiNode::Button {
-        key: Some("hdr_drift".to_string()),
-        label: drift_label,
-        variant: Some("pill".to_string()),
-        size: Some("sm".to_string()),
-        pressed: false,
-        disabled: false,
-        write_gated: false,
-        badge: None,
-        tone: drift_tone,
-        action: act_set("tab", json!("sync")),
-    });
-    header_pills.push(UiNode::Button {
-        key: Some("hdr_refresh".to_string()),
-        label: "새로고침".to_string(),
-        variant: Some("pill".to_string()),
-        size: Some("sm".to_string()),
-        pressed: false,
-        disabled: false,
-        write_gated: false,
-        badge: None,
-        tone: None,
-        action: act_client("refresh", Value::Null),
-    });
-
-    let header = hstack("sm", true, header_pills);
 
     // Banners (saved notice, read-only token unlock banner)
     let mut banners = Vec::new();
@@ -852,49 +840,55 @@ pub(crate) async fn build_ui_tree(
         });
     }
 
-    // Tab counts
+    // Tab counts (compact emits only the 4 dev tabs; wide appends 6 admin/settings tabs)
     let open_issues_cnt = cross.open_issues.len();
     let open_qs_cnt = cross.open_questions.len();
     let total_agents_cnt: usize = cross.agents_by_runtime.values().map(Vec::len).sum();
     let docs_cnt = health.counts.docs;
-    let roles_cnt = read_policy_json(state, "roles")
-        .ok()
-        .and_then(|v| serde_json::from_value::<RolesDoc>(v).ok())
-        .map(|d| d.roles.len());
-    let baton_cnt = read_policy_json(state, "baton")
-        .ok()
-        .and_then(|v| v.get("table").and_then(Value::as_array).map(Vec::len));
-    let progs_cnt = read_policy_json(state, "programs")
-        .ok()
-        .and_then(|v| v.get("programs").and_then(Value::as_object).map(Map::len));
 
     let mut badge_map: HashMap<&str, (String, Option<Tone>)> = HashMap::new();
-    badge_map.insert("issues", (open_issues_cnt.to_string(), None));
+    if open_issues_cnt > 0 {
+        badge_map.insert("issues", (open_issues_cnt.to_string(), None));
+    }
     if open_qs_cnt > 0 {
         badge_map.insert("questions", (open_qs_cnt.to_string(), Some(Tone::Warn)));
-    } else {
-        badge_map.insert("questions", ("0".to_string(), None));
     }
-    badge_map.insert("agents", (total_agents_cnt.to_string(), None));
-    badge_map.insert("docs", (docs_cnt.to_string(), None));
-    if let Some(n) = roles_cnt {
-        badge_map.insert("roles", (n.to_string(), None));
+    if total_agents_cnt > 0 {
+        badge_map.insert("agents", (total_agents_cnt.to_string(), None));
     }
-    if let Some(n) = baton_cnt {
-        badge_map.insert("baton", (n.to_string(), None));
+    if docs_cnt > 0 {
+        badge_map.insert("docs", (docs_cnt.to_string(), None));
     }
-    if let Some(n) = progs_cnt {
-        badge_map.insert("programs", (n.to_string(), None));
-    }
-    if let Some(n) = drift_count {
-        badge_map.insert(
-            "sync",
-            (n.to_string(), if n > 0 { Some(Tone::Warn) } else { None }),
-        );
+
+    let mut tab_groups: Vec<(&str, &[(&str, &str)])> = vec![("core", CORE_TABS)];
+    if ctx.is_wide() {
+        let roles_cnt = read_policy_json(state, "roles")
+            .ok()
+            .and_then(|v| serde_json::from_value::<RolesDoc>(v).ok())
+            .map(|d| d.roles.len());
+        let baton_cnt = read_policy_json(state, "baton")
+            .ok()
+            .and_then(|v| v.get("table").and_then(Value::as_array).map(Vec::len));
+        let progs_cnt = read_policy_json(state, "programs")
+            .ok()
+            .and_then(|v| v.get("programs").and_then(Value::as_object).map(Map::len));
+        if let Some(n) = roles_cnt {
+            badge_map.insert("roles", (n.to_string(), None));
+        }
+        if let Some(n) = baton_cnt {
+            badge_map.insert("baton", (n.to_string(), None));
+        }
+        if let Some(n) = progs_cnt {
+            badge_map.insert("programs", (n.to_string(), None));
+        }
+        if let Some(n) = drift_count && n > 0 {
+            badge_map.insert("sync", (n.to_string(), Some(Tone::Warn)));
+        }
+        tab_groups.push(("settings", SETTINGS_TABS));
     }
 
     let mut tabs = Vec::with_capacity(CORE_TABS.len() + SETTINGS_TABS.len());
-    for (group, list) in [("core", CORE_TABS), ("settings", SETTINGS_TABS)] {
+    for (group, list) in tab_groups {
         for &(id, label) in list {
             let (b_txt, b_tone) = badge_map
                 .get(id)
@@ -961,5 +955,19 @@ pub(crate) fn mask_finding_match(raw: &str) -> String {
     } else {
         let prefix: String = chars[..3].iter().collect();
         format!("{prefix}***[redacted]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_agent_handles_multibyte_utf8_and_runtime_prefixes() {
+        assert_eq!(short_agent(Some("총괄 디자이너")), "총괄 디자이너");
+        assert_eq!(short_agent(Some("herdr://wsl/t155")), "wsl/t155");
+        assert_eq!(short_agent(Some("PASEO://ws/a1")), "ws/a1");
+        assert_eq!(short_agent(Some("   ")), "");
+        assert_eq!(short_agent(None), "");
     }
 }

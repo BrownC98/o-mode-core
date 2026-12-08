@@ -68,49 +68,121 @@ pub async fn post_ui_action(
                 .get_question(&qid.to_string())
                 .await?
                 .ok_or_else(|| HubError::not_found("question_not_found", format!("Q{qid} not found")))?;
-            let opts = q.opts.as_ref().and_then(Value::as_array);
-            let choice = req
-                .payload
-                .get("choice")
-                .and_then(Value::as_i64)
-                .or(q.rec)
-                .or_else(|| opts.filter(|a| !a.is_empty()).map(|_| 1));
             let txt_key = format!("q_txt_{qid}");
             let text = field_str(&req.fields, &txt_key)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let chosen_label = choice.and_then(|c| {
-                let idx = usize::try_from(c - 1).ok()?;
-                let opt = opts?.get(idx)?;
-                opt.as_str()
-                    .map(str::to_string)
-                    .or_else(|| opt.get("label").and_then(Value::as_str).map(str::to_string))
-                    .or_else(|| opt.get("text").and_then(Value::as_str).map(str::to_string))
-            });
-            let label = text
-                .clone()
-                .or(chosen_label)
-                .or_else(|| choice.map(|c| format!("{c}번")))
-                .unwrap_or_default();
-            if label.is_empty() && choice.is_none() {
-                return Err(HubError::bad_request(
-                    "empty_answer",
-                    "답변 옵션을 고르거나 직접 입력하세요.",
-                )
-                .into());
+
+            let parts_arr = q.parts.as_ref().and_then(Value::as_array).filter(|a| !a.is_empty());
+            if let Some(parts) = parts_arr {
+                let mut part_answers = serde_json::Map::new();
+                let mut summary_bits = Vec::new();
+                let payload_parts = req.payload.get("parts").and_then(Value::as_object);
+                for (idx, part) in parts.iter().enumerate() {
+                    let pid = part
+                        .get("id")
+                        .or_else(|| part.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("p{}", idx + 1));
+                    let p_opts = part.get("opts").and_then(Value::as_array);
+                    let p_choice = payload_parts
+                        .and_then(|m| m.get(&pid))
+                        .and_then(Value::as_i64)
+                        .or_else(|| part.get("rec").and_then(Value::as_i64))
+                        .or_else(|| p_opts.filter(|a| !a.is_empty()).map(|_| 1));
+                    let p_txt_key = format!("q_ptxt_{qid}_{pid}");
+                    let p_text = field_str(&req.fields, &p_txt_key)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    clear_keys.push(p_txt_key);
+                    let p_opt_label = p_choice.and_then(|c| {
+                        let i = usize::try_from(c - 1).ok()?;
+                        let o = p_opts?.get(i)?;
+                        o.as_str()
+                            .map(str::to_string)
+                            .or_else(|| o.get("label").and_then(Value::as_str).map(str::to_string))
+                            .or_else(|| o.get("text").and_then(Value::as_str).map(str::to_string))
+                    });
+                    let p_label = p_text
+                        .clone()
+                        .or(p_opt_label)
+                        .or_else(|| p_choice.map(|c| format!("{c}번")))
+                        .unwrap_or_default();
+                    let mut p_obj = json!({ "choice": p_choice, "label": p_label });
+                    if let Some(t) = p_text {
+                        p_obj["text"] = json!(t);
+                    }
+                    if !p_label.is_empty() {
+                        summary_bits.push(format!("{pid}: {p_label}"));
+                    }
+                    part_answers.insert(pid, p_obj);
+                }
+                let combined_label = match (&text, summary_bits.is_empty()) {
+                    (Some(t), false) => format!("{} · {t}", summary_bits.join(" / ")),
+                    (Some(t), true) => t.clone(),
+                    (None, false) => summary_bits.join(" / "),
+                    (None, true) => {
+                        return Err(HubError::bad_request(
+                            "empty_answer",
+                            "답변 옵션을 고르거나 직접 입력하세요.",
+                        )
+                        .into());
+                    }
+                };
+                let mut body = json!({
+                    "parts": Value::Object(part_answers),
+                    "label": combined_label,
+                    "by": "console"
+                });
+                if let Some(t) = text {
+                    body["text"] = json!(t);
+                }
+                state.db.answer_question(&qid.to_string(), body).await?;
+                clear_keys.push(txt_key);
+                format!("Q{qid} 답변을 보냈습니다.")
+            } else {
+                let opts = q.opts.as_ref().and_then(Value::as_array);
+                let choice = req
+                    .payload
+                    .get("choice")
+                    .and_then(Value::as_i64)
+                    .or(q.rec)
+                    .or_else(|| opts.filter(|a| !a.is_empty()).map(|_| 1));
+                let chosen_label = choice.and_then(|c| {
+                    let idx = usize::try_from(c - 1).ok()?;
+                    let opt = opts?.get(idx)?;
+                    opt.as_str()
+                        .map(str::to_string)
+                        .or_else(|| opt.get("label").and_then(Value::as_str).map(str::to_string))
+                        .or_else(|| opt.get("text").and_then(Value::as_str).map(str::to_string))
+                });
+                let label = text
+                    .clone()
+                    .or(chosen_label)
+                    .or_else(|| choice.map(|c| format!("{c}번")))
+                    .unwrap_or_default();
+                if label.is_empty() && choice.is_none() {
+                    return Err(HubError::bad_request(
+                        "empty_answer",
+                        "답변 옵션을 고르거나 직접 입력하세요.",
+                    )
+                    .into());
+                }
+                let mut body = json!({
+                    "choice": choice,
+                    "label": label,
+                    "by": "console"
+                });
+                if let Some(t) = text {
+                    body["text"] = json!(t);
+                }
+                state.db.answer_question(&qid.to_string(), body).await?;
+                clear_keys.push(txt_key);
+                format!("Q{qid} 답변을 보냈습니다.")
             }
-            let mut body = json!({
-                "choice": choice,
-                "label": label,
-                "by": "console"
-            });
-            if let Some(t) = text {
-                body["text"] = json!(t);
-            }
-            state.db.answer_question(&qid.to_string(), body).await?;
-            clear_keys.push(txt_key);
-            format!("Q{qid} 답변을 보냈습니다.")
         }
         "save_role" => {
             let key = req
