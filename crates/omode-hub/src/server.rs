@@ -109,6 +109,7 @@ struct StatusQuery {
 struct AgentQuery {
     runtime: Option<String>,
     status: Option<String>,
+    project: Option<String>,
     uri: Option<String>,
 }
 
@@ -121,6 +122,8 @@ struct EventsQuery {
 #[derive(Deserialize)]
 struct CrossViewQuery {
     runtime: Option<String>,
+    status: Option<String>,
+    project: Option<String>,
     docs_limit: Option<i64>,
     events_limit: Option<i64>,
 }
@@ -363,7 +366,11 @@ async fn list_agents(
 ) -> Result<Json<Value>, AppError> {
     let items = state
         .db
-        .list_agents(q.runtime.as_deref(), q.status.as_deref())
+        .list_agents(
+            q.runtime.as_deref(),
+            q.status.as_deref(),
+            q.project.as_deref(),
+        )
         .await?;
     Ok(Json(json!({ "items": items })))
 }
@@ -424,6 +431,8 @@ async fn cross_view(
         .db
         .get_cross_view(
             q.runtime.as_deref(),
+            q.status.as_deref(),
+            q.project.as_deref(),
             q.docs_limit.unwrap_or(20),
             q.events_limit.unwrap_or(20),
         )

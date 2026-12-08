@@ -205,6 +205,17 @@ impl HubDb {
             .map_err(HubError::from)
     }
 
+    fn normalize_runtime_filter(runtime: Option<&str>) -> Result<Option<String>, HubError> {
+        match runtime.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => Ok(Some(
+                normalize_runtime(r).map_err(|_| {
+                    HubError::bad_request("invalid_runtime", format!("Unsupported runtime: {r}"))
+                })?,
+            )),
+            None => Ok(None),
+        }
+    }
+
     pub async fn get_health(&self, data_dir: &str, auth_required: bool) -> Result<HealthResponse, HubError> {
         let (ok_val,): (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
         let (journal,): (String,) = sqlx::query_as("PRAGMA journal_mode").fetch_one(&self.pool).await?;
@@ -1555,17 +1566,31 @@ impl HubDb {
         }
     }
 
-    pub async fn list_agents(&self, runtime: Option<&str>, status: Option<&str>) -> Result<Vec<RuntimeAgent>, HubError> {
-        let rows = match (runtime, status) {
-            (Some(rt), Some(st)) => sqlx::query("SELECT * FROM runtime_agents WHERE runtime = ? AND status = ? ORDER BY uri ASC")
-                .bind(rt).bind(st).fetch_all(&self.pool).await?,
-            (Some(rt), None) => sqlx::query("SELECT * FROM runtime_agents WHERE runtime = ? ORDER BY uri ASC")
-                .bind(rt).fetch_all(&self.pool).await?,
-            (None, Some(st)) => sqlx::query("SELECT * FROM runtime_agents WHERE status = ? ORDER BY uri ASC")
-                .bind(st).fetch_all(&self.pool).await?,
-            (None, None) => sqlx::query("SELECT * FROM runtime_agents ORDER BY uri ASC")
-                .fetch_all(&self.pool).await?,
-        };
+    pub async fn list_agents(
+        &self,
+        runtime: Option<&str>,
+        status: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<RuntimeAgent>, HubError> {
+        let rt_filter = Self::normalize_runtime_filter(runtime)?;
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
+
+        let rows = sqlx::query(
+            "SELECT * FROM runtime_agents
+             WHERE (?1 IS NULL OR runtime = ?1)
+               AND (?2 IS NULL OR LOWER(status) = ?2)
+               AND (?3 IS NULL OR project = ?3)
+             ORDER BY uri ASC",
+        )
+        .bind(rt_filter)
+        .bind(status_filter)
+        .bind(project_filter)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.iter().map(Self::row_to_agent).collect())
     }
 
@@ -1860,20 +1885,21 @@ impl HubDb {
     pub async fn get_cross_view(
         &self,
         runtime: Option<&str>,
+        status: Option<&str>,
+        project: Option<&str>,
         docs_limit: i64,
         events_limit: i64,
     ) -> Result<CrossViewResponse, HubError> {
-        let rt_filter = match runtime.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(r) => Some(
-                normalize_runtime(r)
-                    .map_err(|_| HubError::bad_request("invalid_runtime", format!("Unsupported runtime: {r}")))?,
-            ),
-            None => None,
-        };
+        let rt_filter = Self::normalize_runtime_filter(runtime)?;
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
         let safe_docs_limit = docs_limit.clamp(1, 200);
         let safe_events_limit = events_limit.clamp(1, 200);
 
-        let all_agents = self.list_agents(None, None).await?;
+        let all_agents = self.list_agents(None, None, None).await?;
         let mut addr_to_uri: HashMap<String, String> = HashMap::new();
         for a in &all_agents {
             if let Some(ref addr) = a.address {
@@ -1902,6 +1928,19 @@ impl HubDb {
         for agent in all_agents {
             if let Some(ref rt) = rt_filter
                 && &agent.runtime != rt
+            {
+                continue;
+            }
+            if let Some(ref st) = status_filter
+                && !agent
+                    .status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(st))
+            {
+                continue;
+            }
+            if let Some(proj) = project_filter
+                && agent.project.as_deref() != Some(proj)
             {
                 continue;
             }
@@ -2033,7 +2072,7 @@ impl HubDb {
         let cross_runtime = from.runtime != to.runtime;
         let ts = now_iso();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if let Some(iid) = input.issue_id
             && sqlx::query_as::<_, (i64,)>("SELECT id FROM issues WHERE id = ?")
                 .bind(iid)

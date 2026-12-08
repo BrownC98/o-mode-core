@@ -111,6 +111,12 @@ enum HubCmd {
         /// Filter to a single runtime (herdr|paseo|loom|orca)
         #[arg(long)]
         runtime: Option<String>,
+        /// Filter agents by status (e.g. active, idle)
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter agents by project
+        #[arg(long)]
+        project: Option<String>,
         /// Output JSON instead of summary text
         #[arg(long)]
         json: bool,
@@ -243,6 +249,8 @@ enum AgentsCmd {
         runtime: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
     },
     Register {
         uri: String,
@@ -403,8 +411,15 @@ async fn run() -> Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                HubCmd::CrossView { runtime, json } => {
-                    let view = client.cross_view(runtime.as_deref()).await?;
+                HubCmd::CrossView {
+                    runtime,
+                    status,
+                    project,
+                    json,
+                } => {
+                    let view = client
+                        .cross_view(runtime.as_deref(), status.as_deref(), project.as_deref())
+                        .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&view)?);
                     } else {
@@ -503,9 +518,17 @@ async fn run() -> Result<ExitCode> {
                             DocsCmd::Get { id } => client.get_doc(&id).await?,
                         },
                         HubCmd::Agents { action } => match action {
-                            AgentsCmd::List { runtime, status } => {
+                            AgentsCmd::List {
+                                runtime,
+                                status,
+                                project,
+                            } => {
                                 client
-                                    .list_agents(runtime.as_deref(), status.as_deref())
+                                    .list_agents(
+                                        runtime.as_deref(),
+                                        status.as_deref(),
+                                        project.as_deref(),
+                                    )
                                     .await?
                             }
                             AgentsCmd::Register {
@@ -691,15 +714,45 @@ mod tests {
         ));
 
         let cli = Cli::try_parse_from([
-            "omode-core", "hub", "cross-view", "--runtime", "paseo", "--json",
+            "omode-core", "hub", "cross-view",
+            "--runtime", "paseo",
+            "--status", "active",
+            "--project", "o-mode-core",
+            "--json",
         ])
         .unwrap();
         assert!(matches!(
             cli.command,
             Commands::Hub(HubArgs {
-                cmd: HubCmd::CrossView { runtime: Some(ref rt), json: true },
+                cmd: HubCmd::CrossView {
+                    runtime: Some(ref rt),
+                    status: Some(ref st),
+                    project: Some(ref proj),
+                    json: true,
+                },
                 ..
-            }) if rt == "paseo"
+            }) if rt == "paseo" && st == "active" && proj == "o-mode-core"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "omode-core", "hub", "agents", "list",
+            "--runtime", "PASEO",
+            "--status", "active",
+            "--project", "o-mode-core",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub(HubArgs {
+                cmd: HubCmd::Agents {
+                    action: AgentsCmd::List {
+                        runtime: Some(ref rt),
+                        status: Some(ref st),
+                        project: Some(ref proj),
+                    }
+                },
+                ..
+            }) if rt == "PASEO" && st == "active" && proj == "o-mode-core"
         ));
 
         let cli = Cli::try_parse_from([

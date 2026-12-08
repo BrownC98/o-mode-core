@@ -673,16 +673,60 @@ async fn hub_client_stage3_status_cross_view_agents_and_handoff() {
     assert_eq!(status.runtimes["loom"].active, 0);
     assert_eq!(status.runtimes["orca"].active, 1);
 
-    // 2. hub cross-view (unfiltered and filtered)
-    let all_view = client.cross_view(None).await.unwrap();
+    // 2. hub cross-view (unfiltered and filtered by runtime/status/project)
+    let all_view = client.cross_view(None, None, None).await.unwrap();
     assert_eq!(all_view.open_issues.len(), 1);
     assert!(all_view.open_issues[0].agent_uris.contains(&"paseo://wsl/a1".to_string()));
     assert_eq!(all_view.agents_by_runtime.len(), 4);
 
-    let orca_view = client.cross_view(Some("orca")).await.unwrap();
+    let empty_filter_view = client
+        .cross_view(Some(""), Some(""), Some(""))
+        .await
+        .unwrap();
+    assert_eq!(empty_filter_view.agents_by_runtime.len(), 4);
+
+    let orca_view = client.cross_view(Some("orca"), None, None).await.unwrap();
     assert_eq!(orca_view.runtime.as_deref(), Some("orca"));
     assert_eq!(orca_view.agents_by_runtime["orca"].len(), 1);
     assert!(orca_view.open_issues.is_empty());
+
+    let filtered_view = client
+        .cross_view(Some("PASEO"), Some("ACTIVE"), Some("o-mode-core"))
+        .await
+        .unwrap();
+    assert_eq!(filtered_view.runtime.as_deref(), Some("paseo"));
+    assert_eq!(filtered_view.agents_by_runtime["paseo"].len(), 1);
+    assert_eq!(filtered_view.agents_by_runtime["paseo"][0].uri, "paseo://wsl/a1");
+
+    let idle_view = client.cross_view(None, Some("idle"), None).await.unwrap();
+    assert_eq!(idle_view.agents_by_runtime["herdr"].len(), 0);
+    assert_eq!(idle_view.agents_by_runtime["paseo"].len(), 0);
+    assert_eq!(idle_view.agents_by_runtime["loom"].len(), 1);
+    assert_eq!(idle_view.agents_by_runtime["loom"][0].uri, "loom://n1");
+    assert_eq!(idle_view.agents_by_runtime["orca"].len(), 0);
+
+    let project_view = client
+        .cross_view(None, None, Some("o-mode-core"))
+        .await
+        .unwrap();
+    assert_eq!(project_view.agents_by_runtime["herdr"].len(), 1);
+    assert_eq!(project_view.agents_by_runtime["paseo"].len(), 1);
+    assert_eq!(project_view.agents_by_runtime["loom"].len(), 0);
+    assert_eq!(project_view.agents_by_runtime["orca"].len(), 0);
+
+    // 2b. hub agents list (case-insensitive runtime + status + project)
+    let upper_paseo = client
+        .list_agents(Some("PASEO"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(upper_paseo["items"].as_array().unwrap().len(), 1);
+    assert_eq!(upper_paseo["items"][0]["uri"], "paseo://wsl/a1");
+
+    let proj_agents = client
+        .list_agents(None, Some("active"), Some("o-mode-core"))
+        .await
+        .unwrap();
+    assert_eq!(proj_agents["items"].as_array().unwrap().len(), 2);
 
     // 3. hub agents get (resolve)
     let resolved_before = client.resolve_agent("paseo://wsl/a1").await.unwrap();
@@ -708,12 +752,12 @@ async fn hub_client_stage3_status_cross_view_agents_and_handoff() {
     assert!(ho.todo_reassigned);
     assert_eq!(ho.todo.as_ref().unwrap().todo.agent.as_deref(), Some("orca://ws/wt-1"));
 
-    // Verify via resolve_agent and cross_view(Some("orca"))
+    // Verify via resolve_agent and cross_view(Some("orca"), None, None)
     let resolved_paseo = client.resolve_agent("paseo://wsl/a1").await.unwrap();
     assert!(resolved_paseo.assigned_todos.is_empty());
     let resolved_orca = client.resolve_agent("orca://ws/wt-1").await.unwrap();
     assert_eq!(resolved_orca.assigned_todos.len(), 1);
-    let orca_view_after = client.cross_view(Some("orca")).await.unwrap();
+    let orca_view_after = client.cross_view(Some("orca"), None, None).await.unwrap();
     assert_eq!(orca_view_after.open_issues.len(), 1);
 
     // Cleanup agent delete

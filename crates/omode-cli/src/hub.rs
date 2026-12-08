@@ -11,6 +11,22 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_HUB_URL: &str = "http://127.0.0.1:47721";
 
+fn build_query_path(base: &str, pairs: &[(&str, Option<&str>)]) -> String {
+    let params: Vec<String> = pairs
+        .iter()
+        .filter_map(|(k, v)| {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{k}={}", pct_encode(s)))
+        })
+        .collect();
+    if params.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", params.join("&"))
+    }
+}
+
 #[derive(Clone)]
 pub struct HubClient {
     base_url: String,
@@ -75,11 +91,16 @@ impl HubClient {
         self.request(Method::GET, "/api/v1/status", None).await
     }
 
-    pub async fn cross_view(&self, runtime: Option<&str>) -> Result<CrossViewResponse> {
-        let path = match runtime.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(r) => format!("/api/v1/cross-view?runtime={}", pct_encode(r)),
-            None => "/api/v1/cross-view".into(),
-        };
+    pub async fn cross_view(
+        &self,
+        runtime: Option<&str>,
+        status: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<CrossViewResponse> {
+        let path = build_query_path(
+            "/api/v1/cross-view",
+            &[("runtime", runtime), ("status", status), ("project", project)],
+        );
         self.request(Method::GET, &path, None).await
     }
 
@@ -213,19 +234,16 @@ impl HubClient {
         .await
     }
 
-    pub async fn list_agents(&self, runtime: Option<&str>, status: Option<&str>) -> Result<Value> {
-        let mut params = Vec::new();
-        if let Some(r) = runtime {
-            params.push(format!("runtime={}", pct_encode(r)));
-        }
-        if let Some(s) = status {
-            params.push(format!("status={}", pct_encode(s)));
-        }
-        let path = if params.is_empty() {
-            "/api/v1/agents".into()
-        } else {
-            format!("/api/v1/agents?{}", params.join("&"))
-        };
+    pub async fn list_agents(
+        &self,
+        runtime: Option<&str>,
+        status: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Value> {
+        let path = build_query_path(
+            "/api/v1/agents",
+            &[("runtime", runtime), ("status", status), ("project", project)],
+        );
         self.request(Method::GET, &path, None).await
     }
 

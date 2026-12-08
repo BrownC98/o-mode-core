@@ -762,3 +762,178 @@ async fn hub_api_concurrent_wal_writes_and_cors_hardening() {
     assert!(cleared.get("agent").is_none());
     assert_eq!(cleared["customMeta"], "keep");
 }
+
+#[tokio::test]
+async fn hub_api_cross_view_and_agents_filters_and_concurrent_wal_writes() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect(tmp.path().join("filters.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_policy_dir(),
+    });
+
+    for payload in [
+        json!({
+            "uri": "herdr://wsl/t1",
+            "role": "lead",
+            "status": "active",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "paseo://wsl/a1",
+            "role": "worker-mid",
+            "status": "active",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "paseo://wsl/a2",
+            "role": "worker-easy",
+            "status": "idle",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "paseo://win/a3",
+            "role": "worker-mid",
+            "status": "active",
+            "project": "other-proj"
+        }),
+        json!({
+            "uri": "orca://ws/wt-1",
+            "role": "reviewer",
+            "status": "idle",
+            "project": "other-proj"
+        }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", None, Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Empty query params (?runtime=&status=&project=) act as unset
+    let (st, cv_empty) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/cross-view?runtime=&status=&project=",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cv_empty.get("runtime").is_none());
+    assert_eq!(cv_empty["agents_by_runtime"]["herdr"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_empty["agents_by_runtime"]["paseo"].as_array().unwrap().len(), 3);
+    assert_eq!(cv_empty["agents_by_runtime"]["orca"].as_array().unwrap().len(), 1);
+
+    // Combined runtime + status + project filtering (case-insensitive runtime & status)
+    let (st, cv_combo) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/cross-view?runtime=PASEO&status=ACTIVE&project=o-mode-core",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cv_combo["runtime"], "paseo");
+    assert_eq!(cv_combo["agents_by_runtime"].as_object().unwrap().len(), 1);
+    let paseo_items = cv_combo["agents_by_runtime"]["paseo"].as_array().unwrap();
+    assert_eq!(paseo_items.len(), 1);
+    assert_eq!(paseo_items[0]["uri"], "paseo://wsl/a1");
+
+    // Status-only filtering across all runtimes
+    let (st, cv_idle) =
+        send_json(&app, Method::GET, "/api/v1/cross-view?status=idle", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cv_idle["agents_by_runtime"]["herdr"].as_array().unwrap().len(), 0);
+    assert_eq!(cv_idle["agents_by_runtime"]["paseo"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_idle["agents_by_runtime"]["paseo"][0]["uri"], "paseo://wsl/a2");
+    assert_eq!(cv_idle["agents_by_runtime"]["orca"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_idle["agents_by_runtime"]["orca"][0]["uri"], "orca://ws/wt-1");
+
+    // Project-only filtering across all runtimes
+    let (st, cv_proj) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/cross-view?project=other-proj",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cv_proj["agents_by_runtime"]["herdr"].as_array().unwrap().len(), 0);
+    assert_eq!(cv_proj["agents_by_runtime"]["paseo"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_proj["agents_by_runtime"]["paseo"][0]["uri"], "paseo://win/a3");
+    assert_eq!(cv_proj["agents_by_runtime"]["orca"].as_array().unwrap().len(), 1);
+
+    // Case-insensitive runtime + status + project filtering on GET /api/v1/agents
+    let (st, ag_upper) =
+        send_json(&app, Method::GET, "/api/v1/agents?runtime=PASEO", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ag_upper["items"].as_array().unwrap().len(), 3);
+
+    let (st, ag_mixed) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents?runtime=Herdr&status=ACTIVE&project=o-mode-core",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mixed_items = ag_mixed["items"].as_array().unwrap();
+    assert_eq!(mixed_items.len(), 1);
+    assert_eq!(mixed_items[0]["uri"], "herdr://wsl/t1");
+
+    let (st, ag_proj) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents?project=other-proj",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ag_proj["items"].as_array().unwrap().len(), 2);
+
+    let (st, ag_empty) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents?runtime=&status=&project=",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ag_empty["items"].as_array().unwrap().len(), 5);
+
+    let (st, ag_bad) =
+        send_json(&app, Method::GET, "/api/v1/agents?runtime=unknown", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(ag_bad["error"], "invalid_runtime");
+
+    // Concurrent WAL write transactions respect busy_timeout via BEGIN IMMEDIATE
+    let mut handles = Vec::new();
+    for idx in 0..16 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            send_json(
+                &app_clone,
+                Method::POST,
+                "/api/v1/issues",
+                None,
+                Some(json!({ "title": format!("Concurrent issue {idx}"), "by": "herdr://wsl/t1" })),
+            )
+            .await
+        }));
+    }
+    for handle in handles {
+        let (st, body) = handle.await.unwrap();
+        assert_eq!(st, StatusCode::CREATED, "concurrent write failed: {body}");
+    }
+    let (st, issues) = send_json(&app, Method::GET, "/api/v1/issues", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(issues["items"].as_array().unwrap().len(), 16);
+}
