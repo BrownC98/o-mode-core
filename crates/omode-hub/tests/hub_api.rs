@@ -3964,5 +3964,311 @@ async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     }
 }
 
+#[tokio::test]
+async fn hub_api_doc_answer_auto_resolves_questions_and_prevents_double_delivery() {
+    let tok = "doc-answer-auto-resolve-tok";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    // 1. Seed two docs with the same doc_id in different repos (cross-repo collision guard)
+    let doc_a_path = "C:/Users/<user>/docs/o-mode/mockups/MOCK-006-sidebar.html";
+    let doc_b_path = "/path/to/other-repo/docs/o-mode/mockups/MOCK-006-other.html";
+    for (path, owner) in [(doc_a_path, "herdr://t11t"), (doc_b_path, "herdr://wsl/t200")] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/docs",
+            Some(tok),
+            Some(json!({
+                "id": "MOCK-006",
+                "path": path,
+                "kind": "mockup",
+                "title": "Mock 6",
+                "owner": owner,
+                "html_content": "<!doctype html><html><body><div class=\"dn\"><span class=\"dn-send\"></span><span class=\"dn-msg\"></span></div></body></html>"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Verify GET /doc injects resolved_questions feedback script
+    let doc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/doc?p=C%3A%2FUsers%2F%3Cuser%3E%2Fdocs%2Fo-mode%2Fmockups%2FMOCK-006-sidebar.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc_resp.status(), StatusCode::OK);
+    let doc_html = String::from_utf8(
+        axum::body::to_bytes(doc_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(doc_html.contains("resolved_questions"));
+
+    // Create issue + TODO in state='ask' linked to Q_grouped
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({
+            "title": "Doc answer auto-resolve test issue",
+            "todos": [{ "n": 1, "text": "Wait for MOCK-006 approval", "agent": "herdr://t11t", "state": "ask" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let issue_id = iss["id"].as_i64().unwrap();
+
+    // Grouped question for doc_a (using Windows lowercase + backslash path to verify normalization)
+    let (st, q_grouped) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "[MOCK-006] Review D1 and D2",
+            "from": "herdr://t11t",
+            "issue": issue_id,
+            "todo": 1,
+            "doc": r"c:\users\<user>\docs\o-mode\mockups\MOCK-006-sidebar.html",
+            "docs": [r"c:\users\<user>\docs\o-mode\mockups\MOCK-006-sidebar.html"],
+            "parts": [
+                { "key": "D1", "text": "Layout", "opts": ["1안 — 간략", "2안 — 상세"], "rec": 1 },
+                { "key": "D2", "text": "Theme", "opts": ["1안 — 다크", "2안 — 라이트"], "rec": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let q_grouped_id = q_grouped["id"].as_i64().unwrap();
+
+    // Cross-repo question with SAME doc_id (MOCK-006) but different path
+    let (st, q_other) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "[MOCK-006] Other repo D1 and D2",
+            "from": "herdr://wsl/t200",
+            "doc": doc_b_path,
+            "docs": [doc_b_path],
+            "parts": [
+                { "key": "D1", "text": "Other D1", "opts": ["A", "B"], "rec": 1 },
+                { "key": "D2", "text": "Other D2", "opts": ["C", "D"], "rec": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let q_other_id = q_other["id"].as_i64().unwrap();
+
+    // 2. Partial answer (only D1, missing D2) must NOT close grouped question
+    let (st, partial_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some(tok),
+        Some(json!({
+            "path": doc_a_path,
+            "doc_id": "MOCK-006",
+            "text": "[o-mode MOCK-006] 답변\nD1: 1 (1안 — 간략)",
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(partial_res["resolved_questions"], json!([]));
+    let (_, q_check) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_grouped_id}"), None, None).await;
+    assert_eq!(q_check["status"], "open");
+
+    // 3. Open SSE stream before complete answer
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_task = tokio::spawn(read_sse_until(
+        sse_resp.into_body(),
+        |buf| buf.contains("event: doc.answered") && buf.contains("event: question.answered"),
+        2000,
+    ));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let complete_text = "[o-mode MOCK-006] 답변\nD1: 1 (1안 — 간략)\nD2: 기타 — 커스텀 테마\n추가 지시: 폰트 크게";
+    let (st, full_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some(tok),
+        Some(json!({
+            "path": doc_a_path,
+            "doc_id": "MOCK-006",
+            "text": complete_text,
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(full_res["ok"], true);
+    assert_eq!(full_res["deduplicated"], false);
+    assert_eq!(full_res["resolved_questions"], json!([q_grouped_id]));
+    let first_at = full_res["at"].as_str().unwrap().to_string();
+
+    // Verify Q_grouped is answered with internal target, Q_other stays open, TODO moved ask -> doing
+    let (_, q_after) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_grouped_id}"), None, None).await;
+    assert_eq!(q_after["status"], "answered");
+    assert_eq!(q_after["answer"]["to"], "직접 답변 (전달 안 함)");
+    assert_eq!(q_after["answer"]["via"], "doc_answer");
+    assert_eq!(q_after["answer"]["note"], "폰트 크게");
+    assert_eq!(q_after["answer"]["parts"][0]["choice"], 1);
+    assert_eq!(q_after["answer"]["parts"][1]["text"], "커스텀 테마");
+
+    let (_, q_other_after) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_other_id}"), None, None).await;
+    assert_eq!(q_other_after["status"], "open", "cross-repo same doc_id question must not close");
+
+    let (_, iss_after) = send_json(&app, Method::GET, &format!("/api/v1/issues/{issue_id}"), None, None).await;
+    assert_eq!(iss_after["todos"][0]["state"], "doing");
+
+    // Verify SSE payloads prevent double delivery
+    let sse_text = sse_task.await.unwrap();
+    assert!(sse_text.contains("event: doc.answered"), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"to\":\"herdr://t11t\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("event: question.answered"), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"to\":\"직접 답변 (전달 안 함)\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"skip_delivery\":true"), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"via\":\"doc_answer\""), "SSE: {sse_text}");
+
+    // 4. Rapid duplicate (<5s identical text) and explicit-at replay must NOT emit another doc.answered
+    let (_, ev_before) = send_json(&app, Method::GET, "/api/v1/events?kind=doc.answered&limit=50", None, None).await;
+    let doc_ev_count_before = ev_before["items"].as_array().unwrap().len();
+
+    let (st, dup_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some(tok),
+        Some(json!({
+            "path": doc_a_path,
+            "doc_id": "MOCK-006",
+            "text": complete_text,
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(dup_res["deduplicated"], true);
+    assert_eq!(dup_res["resolved_questions"], json!([]));
+
+    // Explicit `at` replay via /api/v1/docs/{encoded_path}/answers
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/C%3A%2FUsers%2F%3Cuser%3E%2Fdocs%2Fo-mode%2Fmockups%2FMOCK-006-sidebar.html/answers",
+        Some(tok),
+        Some(json!({
+            "path": doc_a_path,
+            "to": "herdr://t11t",
+            "text": complete_text,
+            "by": "doc-viewer",
+            "at": first_at
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, ev_after) = send_json(&app, Method::GET, "/api/v1/events?kind=doc.answered&limit=50", None, None).await;
+    assert_eq!(
+        ev_after["items"].as_array().unwrap().len(),
+        doc_ev_count_before,
+        "duplicate and replay submissions must not emit duplicate doc.answered events"
+    );
+
+    // 5. WSL UNC vs Linux path equivalence + sibling Dn safety + general --doc closure
+    let dec_path = "/path/to/repo/docs/o-mode/decisions/DEC-002-mode.html";
+    let dec_unc = "//wsl.localhost/Ubuntu-24.04/path/to/repo/docs/o-mode/decisions/DEC-002-mode.html";
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({ "id": "DEC-002", "path": dec_path, "kind": "decision", "title": "Mode", "owner": "herdr://wsl/t15c" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, q_d1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({ "text": "[DEC-002 D1] Pick first", "from": "herdr://wsl/t15c", "doc": dec_unc, "opts": ["Alpha", "Beta"] })),
+    )
+    .await;
+    let q_d1_id = q_d1["id"].as_i64().unwrap();
+
+    let (_, q_d2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({ "text": "[DEC-002 D2] Pick second", "from": "herdr://wsl/t15c", "doc": dec_unc, "opts": ["Gamma", "Delta"] })),
+    )
+    .await;
+    let q_d2_id = q_d2["id"].as_i64().unwrap();
+
+    let (_, q_gen) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({ "text": "Review DEC-002 overall", "from": "herdr://wsl/t15c", "doc": dec_path })),
+    )
+    .await;
+    let q_gen_id = q_gen["id"].as_i64().unwrap();
+
+    let (st, dec_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some(tok),
+        Some(json!({
+            "path": dec_path,
+            "doc_id": "DEC-002",
+            "text": "[o-mode DEC-002] 답변\nD1: 2 (Beta)",
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(dec_res["resolved_questions"], json!([q_d1_id, q_gen_id]));
+
+    let (_, q_d1_after) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_d1_id}"), None, None).await;
+    let (_, q_d2_after) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_d2_id}"), None, None).await;
+    let (_, q_gen_after) = send_json(&app, Method::GET, &format!("/api/v1/questions/{q_gen_id}"), None, None).await;
+    assert_eq!(q_d1_after["status"], "answered");
+    assert_eq!(q_d1_after["answer"]["choice"], 2);
+    assert_eq!(q_d1_after["answer"]["to"], "직접 답변 (전달 안 함)");
+    assert_eq!(q_gen_after["status"], "answered");
+    assert_eq!(q_gen_after["answer"]["to"], "직접 답변 (전달 안 함)");
+    assert_eq!(q_d2_after["status"], "open", "unanswered sibling Dn question must stay open");
+}
+
 
 

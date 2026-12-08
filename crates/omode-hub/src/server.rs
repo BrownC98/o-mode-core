@@ -463,7 +463,9 @@ const DOC_VIEWER_INJECT_SCRIPT: &str = r#"<script data-omode-hub-doc="1">
         .then(function(res){
           if(res.ok){
             document.dispatchEvent(new CustomEvent('o-mode:answer-sent'));
-            if(msg) msg.textContent='보냈습니다 → '+(res.j.to||window.OMODE_DOC_ID||'에이전트');
+            var rq=Array.isArray(res.j.resolved_questions)?res.j.resolved_questions:[];
+            var suffix=rq.length?(' (질문 '+rq.map(function(id){return 'Q'+id;}).join(', ')+' 완료)'):'';
+            if(msg) msg.textContent='보냈습니다 → '+(res.j.to||window.OMODE_DOC_ID||'에이전트')+suffix;
           } else if(res.status===401){
             if(msg) msg.textContent='인증 필요: 콘솔에서 OMODE_HUB_TOKEN 잠금 해제 후 다시 보내세요';
           } else {
@@ -1583,7 +1585,8 @@ async fn post_doc_answer_body(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| HubError::bad_request("missing_doc", "Doc path or id is required"))?
         .to_string();
-    let ans = state.db.add_doc_answer(&key, input).await?;
+    let res = state.db.add_doc_answer(&key, input).await?;
+    let ans = res.answer;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -1595,6 +1598,8 @@ async fn post_doc_answer_body(
             "text": ans.text,
             "by": ans.by,
             "at": ans.at,
+            "resolved_questions": res.resolved_questions,
+            "deduplicated": res.deduplicated,
         })),
     ))
 }
@@ -1624,8 +1629,8 @@ async fn add_doc_answer(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<Value>,
 ) -> Result<impl IntoResponse, AppError> {
-    let ans = state.db.add_doc_answer(&id, input).await?;
-    Ok((StatusCode::CREATED, Json(ans)))
+    let res = state.db.add_doc_answer(&id, input).await?;
+    Ok((StatusCode::CREATED, Json(res.answer)))
 }
 
 async fn list_baton(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

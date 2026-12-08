@@ -2738,9 +2738,577 @@ impl HubDb {
         self.publish_event(ev);
         Ok(Self::row_to_doc(&row))
     }
+}
 
-    pub async fn add_doc_answer(&self, id_or_path: &str, input: Value) -> Result<DocAnswer, HubError> {
-        let obj = input.as_object().ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
+const DOC_ANSWER_INTERNAL_TARGET: &str = "직접 답변 (전달 안 함)";
+const DOC_ANSWER_DUP_WINDOW_SECS: i64 = 5;
+
+#[derive(Debug, Clone)]
+pub struct DocAnswerResult {
+    pub answer: DocAnswer,
+    pub resolved_questions: Vec<i64>,
+    pub deduplicated: bool,
+}
+
+fn is_windows_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+fn canonical_wsl_path(raw: &str) -> String {
+    let norm = normalize_doc_path(raw).trim().to_string();
+    let lower = norm.to_ascii_lowercase();
+    let rest = if lower.starts_with("//wsl.localhost/") {
+        Some(&norm["//wsl.localhost/".len()..])
+    } else if lower.starts_with("//wsl$/") {
+        Some(&norm["//wsl$/".len()..])
+    } else {
+        None
+    };
+    if let Some(after_host) = rest
+        && let Some(slash_idx) = after_host.find('/')
+    {
+        return after_host[slash_idx..].to_string();
+    }
+    norm
+}
+
+fn same_doc_path(a: &str, b: &str) -> bool {
+    let na = normalize_doc_path(a).trim().to_string();
+    let nb = normalize_doc_path(b).trim().to_string();
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    if is_windows_drive_path(&na) && is_windows_drive_path(&nb) && na.eq_ignore_ascii_case(&nb) {
+        return true;
+    }
+    let ca = canonical_wsl_path(&na);
+    let cb = canonical_wsl_path(&nb);
+    !ca.is_empty() && ca == cb
+}
+
+fn question_doc_refs(q: &Question) -> Vec<String> {
+    let mut refs = Vec::new();
+    if let Some(ref d) = q.doc {
+        let t = d.trim();
+        if !t.is_empty() {
+            refs.push(t.to_string());
+        }
+    }
+    if let Some(arr) = q.docs.as_ref().and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    refs.push(t.to_string());
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn question_links_doc(q: &Question, doc_path: &str, doc_id: Option<&str>) -> bool {
+    let clean_doc_id = doc_id.map(str::trim).filter(|s| !s.is_empty());
+    for r in question_doc_refs(q) {
+        if r.contains('/') || r.contains('\\') {
+            if same_doc_path(&r, doc_path) {
+                return true;
+            }
+        } else if let Some(id) = clean_doc_id
+            && r.eq_ignore_ascii_case(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_doc_id_from_text(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find("[o-mode ")?;
+    let after = &text[start + "[o-mode ".len()..];
+    let end = after.find(']')?;
+    let candidate = after[..end].trim();
+    if !candidate.is_empty()
+        && candidate.contains('-')
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && candidate.bytes().any(|b| b.is_ascii_digit())
+    {
+        Some(candidate.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn is_dn_key(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let mut bytes = t.bytes();
+    let first = bytes.next()?;
+    if first != b'D' && first != b'd' {
+        return None;
+    }
+    let rest = &t[1..];
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("D{rest}"))
+    } else {
+        None
+    }
+}
+
+fn parse_decision_lines(text: &str) -> (Vec<(String, String)>, Option<String>) {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("추가 지시") {
+            let after_ws = rest.trim_start();
+            if let Some(val) = after_ws.strip_prefix(':') {
+                let v = val.trim();
+                if !v.is_empty() {
+                    notes.push(v.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(':')
+            && let Some(key) = is_dn_key(lhs)
+        {
+            let val = rhs.trim();
+            if !val.is_empty() {
+                if let Some(existing) = lines.iter_mut().find(|(k, _)| k == &key) {
+                    existing.1 = val.to_string();
+                } else {
+                    lines.push((key, val.to_string()));
+                }
+            }
+        }
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" / "));
+    (lines, note)
+}
+
+fn extract_opt_strings(opts: Option<&Value>) -> Vec<String> {
+    opts.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("label").and_then(Value::as_str).map(str::to_string))
+                        .or_else(|| v.get("text").and_then(Value::as_str).map(str::to_string))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_choice_value(opts: Option<&Value>, raw_val: &str) -> (Option<i64>, String, String) {
+    let trimmed = raw_val.trim();
+    let opt_labels = extract_opt_strings(opts);
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let after = &trimmed[digit_len..];
+        let boundary_ok = after.is_empty()
+            || after.starts_with(char::is_whitespace)
+            || after.starts_with('(')
+            || after.starts_with('.')
+            || after.starts_with(')')
+            || after.starts_with('번');
+        if boundary_ok
+            && let Ok(n) = trimmed[..digit_len].parse::<i64>()
+            && n >= 1
+            && let Some(opt_lbl) = opt_labels.get((n - 1) as usize)
+        {
+            return (Some(n), opt_lbl.clone(), format!("{n} ({opt_lbl})"));
+        }
+    }
+    let mut clean = trimmed;
+    if let Some(rest) = clean.strip_prefix("기타") {
+        let rest = rest.trim_start();
+        if let Some(after_sep) = rest
+            .strip_prefix('—')
+            .or_else(|| rest.strip_prefix('-'))
+            .or_else(|| rest.strip_prefix(':'))
+        {
+            clean = after_sep.trim();
+        }
+    }
+    (None, clean.to_string(), format!("기타 — {clean}"))
+}
+
+fn extract_question_dn_binding(q: &Question) -> Option<(Option<String>, String)> {
+    if let Some(ref r) = q.ref_id {
+        let parts: Vec<&str> = r.split_whitespace().collect();
+        if parts.len() == 2
+            && let Some(dn) = is_dn_key(parts[1])
+        {
+            return Some((Some(parts[0].to_ascii_uppercase()), dn));
+        }
+        if parts.len() == 1
+            && let Some(dn) = is_dn_key(parts[0])
+        {
+            return Some((None, dn));
+        }
+    }
+    let trimmed = q.text.trim_start();
+    if let Some(after_bracket) = trimmed.strip_prefix('[')
+        && let Some(close_idx) = after_bracket.find(']')
+    {
+        let inner = after_bracket[..close_idx].trim();
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        if parts.len() == 2
+            && let Some(dn) = is_dn_key(parts[1])
+        {
+            return Some((Some(parts[0].to_ascii_uppercase()), dn));
+        }
+        if parts.len() == 1
+            && let Some(dn) = is_dn_key(parts[0])
+        {
+            return Some((None, dn));
+        }
+    }
+    let first_tok = trimmed.split_whitespace().next()?;
+    if let Some(dn) = is_dn_key(first_tok.trim_end_matches(':')) {
+        return Some((None, dn));
+    }
+    None
+}
+
+fn extract_whole_summary(
+    text: &str,
+    decision_lines: &[(String, String)],
+    note: Option<&str>,
+) -> String {
+    if !decision_lines.is_empty() {
+        let mut bits: Vec<String> = decision_lines
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        if let Some(n) = note {
+            bits.push(format!("추가 지시: {n}"));
+        }
+        return bits.join(" / ");
+    }
+    let raw_lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if raw_lines.len() > 1
+        && raw_lines[0]
+            .to_ascii_lowercase()
+            .starts_with("[o-mode ")
+    {
+        return raw_lines[1..].join(" / ");
+    }
+    if !raw_lines.is_empty() {
+        raw_lines.join(" / ")
+    } else {
+        text.trim().to_string()
+    }
+}
+
+struct PlannedQuestionResolution {
+    question: Question,
+    answer: Value,
+    choice: Option<i64>,
+    label: String,
+    text: String,
+}
+
+fn plan_doc_question_resolutions(
+    open_questions: &[Question],
+    doc_path: &str,
+    doc_id: Option<&str>,
+    text: &str,
+    by_label: &str,
+) -> Vec<PlannedQuestionResolution> {
+    let effective_doc_id = doc_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+        .or_else(|| extract_doc_id_from_text(text));
+    let (decision_lines, note) = parse_decision_lines(text);
+    let whole_summary = extract_whole_summary(text, &decision_lines, note.as_deref());
+    let mut planned = Vec::new();
+    let mut handled_ids: HashSet<i64> = HashSet::new();
+
+    // Pass 1: individual Dn ref questions (explicit ref or [DOC-ID Dn] / Dn prefix)
+    if !decision_lines.is_empty() {
+        for q in open_questions {
+            let has_parts = q
+                .parts
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_parts {
+                continue;
+            }
+            let refs = question_doc_refs(q);
+            let linked = question_links_doc(q, doc_path, effective_doc_id.as_deref());
+            if !refs.is_empty() && !linked {
+                continue;
+            }
+            let Some((bound_doc_id, dn_key)) = extract_question_dn_binding(q) else {
+                continue;
+            };
+            if let Some(ref req_id) = bound_doc_id {
+                let Some(ref eff_id) = effective_doc_id else {
+                    continue;
+                };
+                if !req_id.eq_ignore_ascii_case(eff_id) {
+                    continue;
+                }
+            } else if !linked {
+                continue;
+            }
+            let Some((_, raw_val)) = decision_lines.iter().find(|(k, _)| k == &dn_key) else {
+                continue;
+            };
+            let (choice, parsed_text, label) = parse_choice_value(q.opts.as_ref(), raw_val);
+            let answer = json!({
+                "choice": choice,
+                "text": parsed_text,
+                "label": label,
+                "by": by_label,
+                "to": DOC_ANSWER_INTERNAL_TARGET,
+                "via": "doc_answer",
+            });
+            handled_ids.insert(q.id);
+            planned.push(PlannedQuestionResolution {
+                question: q.clone(),
+                answer,
+                choice,
+                label,
+                text: parsed_text,
+            });
+        }
+    }
+
+    // Pass 2: linked grouped (parts) questions and general --doc single questions
+    for q in open_questions {
+        if handled_ids.contains(&q.id) {
+            continue;
+        }
+        if !question_links_doc(q, doc_path, effective_doc_id.as_deref()) {
+            continue;
+        }
+        let parts_arr = q
+            .parts
+            .as_ref()
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty());
+        if let Some(parts) = parts_arr {
+            let mut resolved_parts = Vec::with_capacity(parts.len());
+            let mut label_lines = Vec::with_capacity(parts.len());
+            let mut all_matched = true;
+            for part in parts {
+                let Some(raw_key) = part
+                    .get("key")
+                    .or_else(|| part.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    all_matched = false;
+                    break;
+                };
+                let key_upper = raw_key.to_ascii_uppercase();
+                let Some((_, raw_val)) = decision_lines.iter().find(|(k, _)| k == &key_upper)
+                else {
+                    all_matched = false;
+                    break;
+                };
+                let (choice, parsed_text, p_label) = parse_choice_value(part.get("opts"), raw_val);
+                let mut p_obj = Map::new();
+                p_obj.insert("key".into(), json!(raw_key));
+                if let Some(c) = choice {
+                    p_obj.insert("choice".into(), json!(c));
+                } else {
+                    p_obj.insert("text".into(), json!(parsed_text));
+                }
+                p_obj.insert("label".into(), json!(p_label));
+                label_lines.push(format!("{raw_key}: {p_label}"));
+                resolved_parts.push(Value::Object(p_obj));
+            }
+            if !all_matched {
+                continue;
+            }
+            if let Some(ref n) = note {
+                label_lines.push(format!("추가 지시: {n}"));
+            }
+            let combined_label = label_lines.join("\n");
+            let mut ans_obj = Map::new();
+            ans_obj.insert("parts".into(), Value::Array(resolved_parts));
+            ans_obj.insert("label".into(), json!(combined_label));
+            if let Some(ref n) = note {
+                ans_obj.insert("note".into(), json!(n));
+            }
+            ans_obj.insert("by".into(), json!(by_label));
+            ans_obj.insert("to".into(), json!(DOC_ANSWER_INTERNAL_TARGET));
+            ans_obj.insert("via".into(), json!("doc_answer"));
+            handled_ids.insert(q.id);
+            planned.push(PlannedQuestionResolution {
+                question: q.clone(),
+                answer: Value::Object(ans_obj),
+                choice: None,
+                label: combined_label.clone(),
+                text: combined_label,
+            });
+        } else {
+            // Do not close a Dn-specific question unless its Dn key is present in decision_lines
+            if let Some((_, dn_key)) = extract_question_dn_binding(q)
+                && !decision_lines.iter().any(|(k, _)| k == &dn_key)
+            {
+                continue;
+            }
+            let answer = json!({
+                "choice": Value::Null,
+                "text": whole_summary,
+                "label": whole_summary,
+                "by": by_label,
+                "to": DOC_ANSWER_INTERNAL_TARGET,
+                "via": "doc_answer",
+            });
+            handled_ids.insert(q.id);
+            planned.push(PlannedQuestionResolution {
+                question: q.clone(),
+                answer,
+                choice: None,
+                label: whole_summary.clone(),
+                text: whole_summary.clone(),
+            });
+        }
+    }
+
+    planned
+}
+
+fn is_recent_duplicate_doc_answer(
+    prev_last_answer: Option<&Value>,
+    incoming_text: &str,
+    incoming_to: Option<&str>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let Some(prev) = prev_last_answer.and_then(Value::as_object) else {
+        return false;
+    };
+    let prev_text = prev
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if prev_text != incoming_text.trim() {
+        return false;
+    }
+    let prev_to = prev
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cur_to = incoming_to.map(str::trim).filter(|s| !s.is_empty());
+    if prev_to != cur_to {
+        return false;
+    }
+    let Some(prev_at_str) = prev.get("at").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(prev_at) = DateTime::parse_from_rfc3339(prev_at_str) else {
+        return false;
+    };
+    let delta = now_utc.signed_duration_since(prev_at.with_timezone(&Utc)).num_seconds();
+    (-1..=DOC_ANSWER_DUP_WINDOW_SECS).contains(&delta)
+}
+
+impl HubDb {
+    async fn apply_doc_question_resolutions_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        plans: &[PlannedQuestionResolution],
+        by_label: &str,
+        ts: &str,
+    ) -> Result<(Vec<i64>, Vec<StreamEvent>), HubError> {
+        let mut resolved_ids = Vec::with_capacity(plans.len());
+        let mut events = Vec::new();
+        for plan in plans {
+            let q = &plan.question;
+            sqlx::query(
+                "UPDATE questions SET status = 'answered', answer_json = ?, answered_at = ? WHERE id = ? AND status = 'open'",
+            )
+            .bind(plan.answer.to_string())
+            .bind(ts)
+            .bind(q.id)
+            .execute(&mut **tx)
+            .await?;
+            resolved_ids.push(q.id);
+
+            let q_ev = Self::log_event_tx(
+                tx,
+                "question.answered",
+                Some("question"),
+                Some(&q.id.to_string()),
+                Some(by_label),
+                Some(json!({
+                    "id": q.id,
+                    "choice": plan.choice,
+                    "label": plan.label,
+                    "text": plan.text,
+                    "from": q.from,
+                    "to": DOC_ANSWER_INTERNAL_TARGET,
+                    "by": by_label,
+                    "issue": q.issue,
+                    "todo": q.todo,
+                    "doc": q.doc,
+                    "via": "doc_answer",
+                    "skip_delivery": true,
+                })),
+            )
+            .await?;
+            events.push(q_ev);
+
+            if let (Some(issue_id), Some(todo_n)) = (q.issue, q.todo) {
+                let todo_res = sqlx::query(
+                    "UPDATE todos SET state = 'doing', updated_at = ? WHERE issue_id = ? AND n = ? AND state = 'ask'",
+                )
+                .bind(ts)
+                .bind(issue_id)
+                .bind(todo_n)
+                .execute(&mut **tx)
+                .await?;
+                if todo_res.rows_affected() > 0 {
+                    sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
+                        .bind(ts)
+                        .bind(issue_id)
+                        .execute(&mut **tx)
+                        .await?;
+                    let todo_ev = Self::log_event_tx(
+                        tx,
+                        "todo.update",
+                        Some("todo"),
+                        Some(&format!("{issue_id}/{todo_n}")),
+                        Some(by_label),
+                        Some(json!({ "state": "doing", "via": "doc_answer", "question_id": q.id })),
+                    )
+                    .await?;
+                    events.push(todo_ev);
+                }
+            }
+        }
+        Ok((resolved_ids, events))
+    }
+
+    pub async fn add_doc_answer(&self, id_or_path: &str, input: Value) -> Result<DocAnswerResult, HubError> {
+        let obj = input
+            .as_object()
+            .ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
         let text = val_str(obj, "text").unwrap_or_default();
         if text.trim().is_empty() {
             return Err(HubError::bad_request("missing_text", "Answer text is required"));
@@ -2751,19 +3319,79 @@ impl HubDb {
             .ok_or_else(|| HubError::not_found("doc_not_found", format!("Doc not found: {id_or_path}")))?;
         let doc_path: String = existing.get("path");
         let doc_id: Option<String> = existing.get("doc_id");
-        let to = val_str(obj, "to").or_else(|| existing.get("owner"));
         let by = val_str(obj, "by");
+        let by_label = by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("doc-viewer");
+
+        let open_rows = sqlx::query("SELECT * FROM questions WHERE status = 'open' ORDER BY id ASC")
+            .fetch_all(&mut *tx)
+            .await?;
+        let open_questions: Vec<Question> = open_rows.iter().map(Self::row_to_question).collect();
+        let plans = plan_doc_question_resolutions(
+            &open_questions,
+            &doc_path,
+            doc_id.as_deref(),
+            &text,
+            by_label,
+        );
+
+        let to = val_str(obj, "to")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing
+                    .get::<Option<String>, _>("owner")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| plans.iter().find_map(|p| p.question.from.clone()));
 
         let ts = now_iso();
+        let explicit_at = val_str(obj, "at")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if explicit_at.is_none() {
+            let prev_last_answer = parse_opt_json(existing.get("last_answer_json"));
+            if is_recent_duplicate_doc_answer(
+                prev_last_answer.as_ref(),
+                &text,
+                to.as_deref(),
+                Utc::now(),
+            ) && let Some(prev_row) = sqlx::query(
+                "SELECT * FROM doc_answers WHERE doc_path = ? ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&doc_path)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let prev_ans = Self::row_to_doc_answer(&prev_row);
+                let (resolved_questions, q_events) =
+                    Self::apply_doc_question_resolutions_tx(&mut tx, &plans, by_label, &ts).await?;
+                tx.commit().await?;
+                for ev in q_events {
+                    self.publish_event(ev);
+                }
+                return Ok(DocAnswerResult {
+                    answer: prev_ans,
+                    resolved_questions,
+                    deduplicated: true,
+                });
+            }
+        }
+
         let mut last_answer = Map::new();
-        last_answer.insert("at".into(), Value::String(val_str(obj, "at").unwrap_or_else(|| ts.clone())));
+        last_answer.insert("at".into(), Value::String(explicit_at.unwrap_or_else(|| ts.clone())));
         last_answer.insert("to".into(), to.clone().map(Value::String).unwrap_or(Value::Null));
         last_answer.insert("text".into(), Value::String(text));
         if let Some(ref b) = by {
             last_answer.insert("by".into(), Value::String(b.clone()));
         }
 
-        let (inserted, _) =
+        let (inserted, was_new) =
             Self::insert_doc_answer_tx(&mut tx, &doc_path, doc_id.as_deref(), &last_answer, Some(&ts)).await?;
         sqlx::query("UPDATE docs SET last_answer_json = ?, updated_at = ? WHERE path = ?")
             .bind(Value::Object(last_answer).to_string())
@@ -2771,24 +3399,47 @@ impl HubDb {
             .bind(&doc_path)
             .execute(&mut *tx)
             .await?;
-        let ev = Self::log_event_tx(
-            &mut tx,
-            "doc.answered",
-            Some("doc"),
-            doc_id.as_deref().or(Some(&doc_path)),
-            by.as_deref(),
-            Some(json!({
-                "doc_id": doc_id,
-                "path": doc_path,
-                "to": to,
-                "text": inserted.text,
-                "by": by,
-            })),
-        )
-        .await?;
+
+        let planned_ids: Vec<i64> = plans.iter().map(|p| p.question.id).collect();
+        let doc_ev = if was_new {
+            Some(
+                Self::log_event_tx(
+                    &mut tx,
+                    "doc.answered",
+                    Some("doc"),
+                    doc_id.as_deref().or(Some(&doc_path)),
+                    by.as_deref(),
+                    Some(json!({
+                        "doc_id": doc_id,
+                        "path": doc_path,
+                        "to": to,
+                        "text": inserted.text,
+                        "by": by,
+                        "at": inserted.at,
+                        "resolved_questions": planned_ids,
+                    })),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let (resolved_questions, q_events) =
+            Self::apply_doc_question_resolutions_tx(&mut tx, &plans, by_label, &ts).await?;
+
         tx.commit().await?;
-        self.publish_event(ev);
-        Ok(inserted)
+        if let Some(ev) = doc_ev {
+            self.publish_event(ev);
+        }
+        for ev in q_events {
+            self.publish_event(ev);
+        }
+        Ok(DocAnswerResult {
+            answer: inserted,
+            resolved_questions,
+            deduplicated: !was_new,
+        })
     }
 
     // ---------- Baton Log ----------
@@ -4044,5 +4695,55 @@ impl HubDb {
             baton: Some(Value::Object(baton_cfg)),
             inquiry_intake: Some(Value::Object(inquiry_cfg)),
         })
+    }
+}
+
+#[cfg(test)]
+mod doc_answer_tests {
+    use super::*;
+
+    #[test]
+    fn same_doc_path_normalizes_slashes_windows_case_and_wsl_unc() {
+        assert!(same_doc_path(
+            "C:/Users/<user>/docs/o-mode/mockups/MOCK-006.html",
+            r"c:\users\<user>\docs\o-mode\mockups\MOCK-006.html"
+        ));
+        assert!(same_doc_path(
+            "//wsl.localhost/Ubuntu-24.04/path/to/repo/docs/o-mode/mockups/MOCK-011.html",
+            "/path/to/repo/docs/o-mode/mockups/MOCK-011.html"
+        ));
+        assert!(same_doc_path(
+            r"\\wsl$\Ubuntu-24.04\path\to\repo\docs\DEC-001.html",
+            "/path/to/repo/docs/DEC-001.html"
+        ));
+        assert!(!same_doc_path(
+            "C:/Users/<user>/docs/o-mode/mockups/MOCK-006-a.html",
+            "/path/to/other/docs/o-mode/mockups/MOCK-006-b.html"
+        ));
+    }
+
+    #[test]
+    fn parse_decision_lines_and_choice_values() {
+        let (lines, note) = parse_decision_lines(
+            "[o-mode MOCK-006] 답변\nD1: 1 (1안 — 간략)\nD2: 기타 — 커스텀 안\n추가 지시: 폰트 크게",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], ("D1".to_string(), "1 (1안 — 간략)".to_string()));
+        assert_eq!(lines[1], ("D2".to_string(), "기타 — 커스텀 안".to_string()));
+        assert_eq!(note.as_deref(), Some("폰트 크게"));
+
+        let opts = json!(["1안 — 간략", "2안 — 상세"]);
+        assert_eq!(
+            parse_choice_value(Some(&opts), "1 (1안 — 간략)"),
+            (Some(1), "1안 — 간략".to_string(), "1 (1안 — 간략)".to_string())
+        );
+        assert_eq!(
+            parse_choice_value(Some(&opts), "기타 — 커스텀 안"),
+            (None, "커스텀 안".to_string(), "기타 — 커스텀 안".to_string())
+        );
+        assert_eq!(
+            parse_choice_value(Some(&opts), "2년 보관"),
+            (None, "2년 보관".to_string(), "기타 — 2년 보관".to_string())
+        );
     }
 }
