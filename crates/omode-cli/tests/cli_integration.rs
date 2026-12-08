@@ -6,7 +6,10 @@ use omode_cli::hub::HubClient;
 use omode_cli::migrate::{MigrateMode, run_migrate};
 use omode_cli::public_check::{load_extra_denylist, scan_directory};
 use omode_cli::sync::{SyncMode, run_sync};
-use omode_common::{HandoffRequest, UpsertAgentRequest};
+use omode_common::{
+    HandoffRequest, TodoEvidence, TodoLiveness, TodoProgressRequest, TodoStepPatch,
+    UpsertAgentRequest,
+};
 use omode_hub::{AppState, HubDb, build_router};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -763,6 +766,185 @@ async fn hub_client_stage3_status_cross_view_agents_and_handoff() {
     // Cleanup agent delete
     let del = client.delete_agent("loom://n1").await.unwrap();
     assert_eq!(del["deleted"], true);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn hub_client_and_cli_tracking_and_todo_progress_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect(tmp.path().join("cli-tracking.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_root().join("policy"),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let hub_url = format!("http://{addr}");
+    let client = HubClient::new(&hub_url, None).unwrap();
+
+    // Register active worker + active untracked worker
+    client
+        .register_agent(&UpsertAgentRequest {
+            uri: "herdr://wsl/t10".into(),
+            role: Some("worker-mid".into()),
+            status: Some("active".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client
+        .register_agent(&UpsertAgentRequest {
+            uri: "herdr://wsl/t11".into(),
+            role: Some("worker-easy".into()),
+            status: Some("active".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Create issue + 2 todos
+    let issue = client
+        .create_issue("CLI Tracking E2E", Some("herdr://t101"))
+        .await
+        .unwrap();
+    let iid = issue["id"].as_i64().unwrap();
+    client
+        .add_todo(&iid.to_string(), "Implement API", Some("herdr://wsl/t10"))
+        .await
+        .unwrap();
+    client
+        .add_todo(&iid.to_string(), "Write docs", None)
+        .await
+        .unwrap();
+    client
+        .update_todo_state(&iid.to_string(), "1", "doing")
+        .await
+        .unwrap();
+
+    // Update progress via HubClient::todo_progress
+    let updated = client
+        .todo_progress(
+            &iid.to_string(),
+            "1",
+            &TodoProgressRequest {
+                phase: Some("testing".into()),
+                progress_note: Some("Running cargo test".into()),
+                steps: Some(vec![
+                    TodoStepPatch {
+                        text: Some("Migration".into()),
+                        done: Some(true),
+                        ..Default::default()
+                    },
+                    TodoStepPatch {
+                        text: Some("Integration tests".into()),
+                        done: Some(false),
+                        ..Default::default()
+                    },
+                ]),
+                evidence: Some(TodoEvidence {
+                    branch: Some("main".into()),
+                    commit: Some("abc1234".into()),
+                    tests: Some("18/18 PASS".into()),
+                    files_changed: Some(4),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.todo.phase.as_deref(), Some("testing"));
+    assert_eq!(updated.todo.liveness, Some(TodoLiveness::Active));
+    assert_eq!(updated.todo.steps.as_ref().unwrap().len(), 2);
+
+    // Verify tracking overview
+    let tr = client.tracking(Some("open"), Some(300)).await.unwrap();
+    assert_eq!(tr.summary.working_count, 1);
+    assert_eq!(tr.summary.remaining_count, 1);
+    assert_eq!(tr.summary.done_count, 0);
+    assert_eq!(tr.untracked_agents.len(), 1);
+    assert_eq!(tr.untracked_agents[0].uri, "herdr://wsl/t11");
+
+    // Verify compiled omode-core CLI binary commands against live ephemeral hub
+    let bin = env!("CARGO_BIN_EXE_omode-core");
+    let prog_out = tokio::process::Command::new(bin)
+        .args([
+            "hub",
+            "--hub",
+            &hub_url,
+            "todos",
+            "progress",
+            &iid.to_string(),
+            "1",
+            "--step-done",
+            "s2",
+            "--note",
+            "All tests green",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        prog_out.status.success(),
+        "progress stderr: {}",
+        String::from_utf8_lossy(&prog_out.stderr)
+    );
+    let prog_json: Value = serde_json::from_slice(&prog_out.stdout).unwrap();
+    assert_eq!(prog_json["steps"][1]["done"], true);
+    assert_eq!(prog_json["progress_note"], "All tests green");
+
+    let done_out = tokio::process::Command::new(bin)
+        .args([
+            "hub",
+            "--hub",
+            &hub_url,
+            "todos",
+            "done",
+            &iid.to_string(),
+            "1",
+            "--summary",
+            "Implemented tracking API",
+            "--commit",
+            "def5678",
+            "--tests",
+            "25/25 PASS",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        done_out.status.success(),
+        "done stderr: {}",
+        String::from_utf8_lossy(&done_out.stderr)
+    );
+    let done_json: Value = serde_json::from_slice(&done_out.stdout).unwrap();
+    assert_eq!(done_json["state"], "done");
+    assert_eq!(done_json["liveness"], "completed");
+    assert_eq!(done_json["summary"], "Implemented tracking API");
+    assert_eq!(done_json["evidence"]["commit"], "def5678");
+
+    let track_out = tokio::process::Command::new(bin)
+        .args(["hub", "--hub", &hub_url, "tracking", "--all", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        track_out.status.success(),
+        "tracking stderr: {}",
+        String::from_utf8_lossy(&track_out.stderr)
+    );
+    let track_json: Value = serde_json::from_slice(&track_out.stdout).unwrap();
+    assert_eq!(track_json["summary"]["done_count"], 1);
+    assert_eq!(track_json["summary"]["remaining_count"], 1);
 
     server_handle.abort();
 }

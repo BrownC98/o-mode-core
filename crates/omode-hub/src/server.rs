@@ -1,25 +1,35 @@
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use omode_common::{
-    CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, TodoInput, UpdateIssueRequest,
-    UpsertAgentRequest,
+    CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, StreamEvent, TodoInput,
+    TodoProgressRequest, UpdateIssueRequest, UpsertAgentRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::db::{HubDb, HubError};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 20;
+const DEFAULT_SSE_REPLAY_LIMIT: i64 = 500;
+const MAX_SSE_REPLAY_LIMIT: i64 = 1000;
+
+#[derive(Clone, Copy)]
+struct SseKeepAlive(Duration);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -61,23 +71,25 @@ impl IntoResponse for AppError {
     }
 }
 
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let p = provided.trim().as_bytes();
+    let e = expected.as_bytes();
+    p.len() == e.len() && bool::from(p.ct_eq(e))
+}
+
 fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
-    let expected_bytes = expected.as_bytes();
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(token) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
+        && token_matches(token, expected)
     {
-        let provided = token.trim().as_bytes();
-        if provided.len() == expected_bytes.len() && bool::from(provided.ct_eq(expected_bytes)) {
-            return true;
-        }
+        return true;
     }
-    if let Some(token) = headers.get("x-omode-token").and_then(|v| v.to_str().ok()) {
-        let provided = token.trim().as_bytes();
-        if provided.len() == expected_bytes.len() && bool::from(provided.ct_eq(expected_bytes)) {
-            return true;
-        }
+    if let Some(token) = headers.get("x-omode-token").and_then(|v| v.to_str().ok())
+        && token_matches(token, expected)
+    {
+        return true;
     }
     false
 }
@@ -131,6 +143,40 @@ struct CrossViewQuery {
 #[derive(Deserialize)]
 struct ResolveAgentQuery {
     uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TrackingQuery {
+    status: Option<String>,
+    stale_sec: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct EventsStreamQuery {
+    after_id: Option<String>,
+    token: Option<String>,
+    limit: Option<i64>,
+}
+
+fn stream_event_to_sse(ev: &StreamEvent) -> Event {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    Event::default()
+        .id(ev.id.to_string())
+        .event(ev.kind.clone())
+        .data(data)
+}
+
+fn parse_event_cursor(raw: &str) -> Result<i64, HubError> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v >= 0)
+        .ok_or_else(|| {
+            HubError::bad_request(
+                "invalid_after_id",
+                format!("Invalid event cursor (expected non-negative integer): {raw}"),
+            )
+        })
 }
 
 async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
@@ -233,6 +279,15 @@ async fn update_todo(
     Json(patch): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     let td = state.db.update_todo(&id, &todo_id, patch).await?;
+    Ok(Json(serde_json::to_value(td).map_err(HubError::Json)?))
+}
+
+async fn record_todo_progress(
+    State(state): State<AppState>,
+    Path((id, todo_id)): Path<(String, String)>,
+    Json(req): Json<TodoProgressRequest>,
+) -> Result<Json<Value>, AppError> {
+    let td = state.db.record_todo_progress(&id, &todo_id, req).await?;
     Ok(Json(serde_json::to_value(td).map_err(HubError::Json)?))
 }
 
@@ -460,10 +515,160 @@ async fn handoff(
     Ok((StatusCode::CREATED, Json(res)))
 }
 
+async fn tracking(
+    State(state): State<AppState>,
+    Query(q): Query<TrackingQuery>,
+) -> Result<Json<Value>, AppError> {
+    let overview = state
+        .db
+        .get_tracking(q.status.as_deref(), q.stale_sec)
+        .await?;
+    Ok(Json(serde_json::to_value(overview).map_err(HubError::Json)?))
+}
+
+async fn events_stream(
+    State(state): State<AppState>,
+    Extension(SseKeepAlive(keepalive)): Extension<SseKeepAlive>,
+    headers: HeaderMap,
+    Query(q): Query<EventsStreamQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    if let Some(ref expected) = state.token
+        && !expected.is_empty()
+    {
+        let authorized = is_authorized(&headers, expected)
+            || q.token
+                .as_deref()
+                .is_some_and(|t| token_matches(t, expected));
+        if !authorized {
+            return Err(HubError::Http {
+                status: 401,
+                code: "unauthorized",
+                message: "Valid Bearer token or token query param required".to_string(),
+            }
+            .into());
+        }
+    }
+
+    let header_cursor = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_cursor = q
+        .after_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let after_id = match header_cursor.or(query_cursor) {
+        Some(raw) => Some(parse_event_cursor(raw)?),
+        None => None,
+    };
+
+    let replay_limit = match q.limit {
+        None => DEFAULT_SSE_REPLAY_LIMIT,
+        Some(v) if v >= 1 => v.min(MAX_SSE_REPLAY_LIMIT),
+        Some(v) => {
+            return Err(HubError::bad_request(
+                "invalid_limit",
+                format!("limit must be positive, got {v}"),
+            )
+            .into());
+        }
+    };
+
+    // Subscribe BEFORE querying SQLite so no live event is missed between replay and stream start.
+    let mut broadcast_rx = state.db.subscribe_events();
+
+    let mut initial_events: Vec<Event> = Vec::new();
+    let mut last_sent_id: i64 = after_id.unwrap_or(0);
+    if let Some(cursor) = after_id {
+        let replayed = state
+            .db
+            .list_events_after(cursor, replay_limit + 1)
+            .await?;
+        if replayed.len() > replay_limit as usize {
+            let latest_id = state.db.latest_event_id().await?;
+            last_sent_id = latest_id;
+            initial_events.push(
+                Event::default()
+                    .id(latest_id.to_string())
+                    .event("resync")
+                    .data(
+                        json!({
+                            "reason": "gap_exceeded",
+                            "after_id": cursor,
+                            "latest_id": latest_id,
+                            "limit": replay_limit
+                        })
+                        .to_string(),
+                    ),
+            );
+        } else {
+            for ev in replayed {
+                last_sent_id = last_sent_id.max(ev.id);
+                initial_events.push(stream_event_to_sse(&ev));
+            }
+        }
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(1);
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        for ev in initial_events {
+            if tx.send(Ok(ev)).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                recv = broadcast_rx.recv() => match recv {
+                    Ok(ev) => {
+                        if ev.id <= last_sent_id {
+                            continue;
+                        }
+                        last_sent_id = ev.id;
+                        if tx.send(Ok(stream_event_to_sse(&ev))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let latest_id = db.latest_event_id().await.unwrap_or(last_sent_id);
+                        last_sent_id = last_sent_id.max(latest_id);
+                        let resync = Event::default()
+                            .id(last_sent_id.to_string())
+                            .event("resync")
+                            .data(
+                                json!({
+                                    "reason": "lagged",
+                                    "skipped": skipped,
+                                    "latest_id": last_sent_id
+                                })
+                                .to_string(),
+                            );
+                        if tx.send(Ok(resync)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::new().interval(keepalive).text("keepalive")))
+}
+
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_keepalive(state, Duration::from_secs(DEFAULT_SSE_KEEPALIVE_SECS))
+}
+
+pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> Router {
     let protected = Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/cross-view", get(cross_view))
+        .route("/api/v1/tracking", get(tracking))
         .route("/api/v1/handoff", post(handoff))
         .route("/api/v1/policy/{name}", get(get_policy))
         .route("/api/v1/import/herdr-state", post(import_herdr_state))
@@ -476,6 +681,10 @@ pub fn build_router(state: AppState) -> Router {
             post(upsert_todo_by_id)
                 .patch(update_todo)
                 .delete(delete_todo),
+        )
+        .route(
+            "/api/v1/issues/{id}/todos/{todo_id}/progress",
+            post(record_todo_progress),
         )
         .route("/api/v1/questions", get(list_questions).post(create_question))
         .route("/api/v1/questions/{id}", get(get_question))
@@ -506,14 +715,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/events", get(list_events))
         .route_layer(middleware::from_fn_with_state(state.clone(), bearer_auth));
 
-    Router::new()
+    let rest = Router::new()
         .route("/api/v1/health", get(health))
         .merge(protected)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
-        ))
+        ));
+
+    Router::new()
+        .merge(rest)
+        .route("/api/v1/events/stream", get(events_stream))
+        .layer(Extension(SseKeepAlive(sse_keepalive)))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

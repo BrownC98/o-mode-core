@@ -3,7 +3,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use omode_common::{
     AgentResolveResponse, CrossViewResponse, HandoffRequest, HandoffResponse, HerdrStateSnapshot,
-    HubStatusResponse, ImportResponse, RuntimeAgent, UpsertAgentRequest,
+    HubStatusResponse, ImportResponse, RuntimeAgent, TodoProgressRequest, TodoWithIssue,
+    TrackingOverview, UpsertAgentRequest,
 };
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -108,6 +109,38 @@ impl HubClient {
         let body = serde_json::to_value(req)?;
         self.request(Method::POST, "/api/v1/handoff", Some(&body))
             .await
+    }
+
+    pub async fn tracking(
+        &self,
+        status: Option<&str>,
+        stale_sec: Option<i64>,
+    ) -> Result<TrackingOverview> {
+        let stale_str = stale_sec.map(|v| v.to_string());
+        let path = build_query_path(
+            "/api/v1/tracking",
+            &[("status", status), ("stale_sec", stale_str.as_deref())],
+        );
+        self.request(Method::GET, &path, None).await
+    }
+
+    pub async fn todo_progress(
+        &self,
+        issue_id: &str,
+        todo_id: &str,
+        req: &TodoProgressRequest,
+    ) -> Result<TodoWithIssue> {
+        let body = serde_json::to_value(req)?;
+        self.request(
+            Method::POST,
+            &format!(
+                "/api/v1/issues/{}/todos/{}/progress",
+                pct_encode(issue_id),
+                pct_encode(todo_id)
+            ),
+            Some(&body),
+        )
+        .await
     }
 
     pub async fn import_herdr_state(&self, snap: &HerdrStateSnapshot) -> Result<ImportResponse> {

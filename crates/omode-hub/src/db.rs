@@ -2,26 +2,47 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use omode_common::{
     AgentResolveResponse, AgentTodoSummary, BatonEntry, CreateIssueRequest, CrossViewIssue,
     CrossViewResponse, Doc, DocAnswer, DocDetail, DocsList, EventRecord, HandoffRequest,
     HandoffResponse, HealthResponse, HerdrStateSnapshot, HubStatusResponse, ImportResponse,
-    ImportStats, InquiriesList, InquirySeen, Issue, IssuesList, OpenCounts, Question,
-    QuestionsList, RuntimeAgent, RuntimeAgentStats, SUPPORTED_RUNTIMES, TableCounts, Todo,
-    TodoInput, TodoWithIssue, UpdateIssueRequest, UpsertAgentRequest, normalize_doc_path,
-    normalize_runtime, now_iso, parse_runtime_uri,
+    ImportStats, InquiriesList, InquirySeen, Issue, IssueTracking, IssuesList, OpenCounts,
+    Question, QuestionsList, RuntimeAgent, RuntimeAgentStats, SUPPORTED_RUNTIMES, StreamEvent,
+    TableCounts, Todo, TodoEvidence, TodoInput, TodoLiveness, TodoProgressRequest, TodoStep,
+    TodoStepPatch, TodoWithIssue, TrackingAlert, TrackingOverview, TrackingSummary,
+    UpdateIssueRequest, UpsertAgentRequest, normalize_doc_path, normalize_runtime, now_iso,
+    parse_runtime_uri,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use thiserror::Error;
+use tokio::sync::broadcast;
 
 const ISSUE_KNOWN: &[&str] = &[
     "id", "title", "status", "by", "created", "updated", "closed", "allDone", "todos",
 ];
 const TODO_KNOWN: &[&str] = &[
-    "n", "text", "agent", "state", "updated", "qid", "dropped", "from", "fromState",
+    "n",
+    "text",
+    "agent",
+    "state",
+    "updated",
+    "qid",
+    "dropped",
+    "from",
+    "fromState",
+    "phase",
+    "progress_note",
+    "progressNote",
+    "steps",
+    "summary",
+    "evidence",
+    "last_heartbeat",
+    "lastHeartbeat",
+    "liveness",
 ];
 const QUESTION_KNOWN: &[&str] = &[
     "id", "status", "ref", "from", "text", "opts", "rec", "parts", "issue", "todo", "doc",
@@ -67,9 +88,12 @@ impl HubError {
     }
 }
 
+const DEFAULT_EVENT_BROADCAST_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 pub struct HubDb {
     pool: SqlitePool,
+    events_tx: broadcast::Sender<StreamEvent>,
 }
 
 fn sha256_json(val: &Value) -> String {
@@ -159,6 +183,133 @@ fn validate_todo_state(state: &str) -> Result<(), HubError> {
     }
 }
 
+fn validate_todo_liveness(raw: &str) -> Result<TodoLiveness, HubError> {
+    TodoLiveness::parse(raw)
+        .map_err(|e| HubError::bad_request("invalid_liveness", e.to_string()))
+}
+
+fn opt_trimmed(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn next_step_id(steps: &[TodoStep]) -> String {
+    let mut max_num: usize = steps.len();
+    for s in steps {
+        if let Some(rest) = s.id.strip_prefix('s')
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            max_num = max_num.max(n);
+        }
+    }
+    let mut candidate = max_num + 1;
+    loop {
+        let id = format!("s{candidate}");
+        if !steps.iter().any(|s| s.id == id) {
+            return id;
+        }
+        candidate += 1;
+    }
+}
+
+fn apply_step_patches(
+    existing: Vec<TodoStep>,
+    patches: Vec<TodoStepPatch>,
+    replace: bool,
+    ts: &str,
+) -> Result<Vec<TodoStep>, HubError> {
+    let mut steps = if replace { Vec::new() } else { existing };
+    for patch in patches {
+        let patch_id = patch.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let patch_text = patch.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let patch_at = patch
+            .at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ts);
+
+        if replace {
+            let text = patch_text.ok_or_else(|| {
+                HubError::bad_request("invalid_step", "Step text is required")
+            })?;
+            let id = patch_id
+                .map(str::to_string)
+                .unwrap_or_else(|| next_step_id(&steps));
+            steps.push(TodoStep {
+                id,
+                text: text.to_string(),
+                done: patch.done.unwrap_or(false),
+                at: patch_at.to_string(),
+            });
+            continue;
+        }
+
+        let matched_idx = if let Some(pid) = patch_id {
+            steps.iter().position(|s| s.id == pid)
+        } else if let Some(pt) = patch_text {
+            steps
+                .iter()
+                .position(|s| s.id == pt)
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .position(|s| s.text.trim().eq_ignore_ascii_case(pt))
+                })
+        } else {
+            None
+        };
+
+        if let Some(idx) = matched_idx {
+            if let Some(pt) = patch_text
+                && patch_id.is_some()
+            {
+                steps[idx].text = pt.to_string();
+            }
+            if let Some(done) = patch.done {
+                steps[idx].done = done;
+            }
+            steps[idx].at = patch_at.to_string();
+        } else {
+            let text = patch_text.ok_or_else(|| {
+                HubError::bad_request("invalid_step", "Step text is required for new step")
+            })?;
+            let id = patch_id
+                .map(str::to_string)
+                .unwrap_or_else(|| next_step_id(&steps));
+            steps.push(TodoStep {
+                id,
+                text: text.to_string(),
+                done: patch.done.unwrap_or(false),
+                at: patch_at.to_string(),
+            });
+        }
+    }
+    Ok(steps)
+}
+
+fn is_agent_active_status(status: Option<&str>) -> bool {
+    matches!(
+        status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("active")
+            .to_ascii_lowercase()
+            .as_str(),
+        "active" | "running" | "busy" | "working"
+    )
+}
+
+fn is_agent_blocked_status(status: Option<&str>) -> bool {
+    matches!(
+        status
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "blocked" | "waiting" | "waiting_human"
+    )
+}
+
 fn default_baton_cfg() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("on".into(), Value::Bool(false));
@@ -169,6 +320,13 @@ fn default_baton_cfg() -> Map<String, Value> {
 
 impl HubDb {
     pub async fn connect(db_path: &str) -> Result<Self, HubError> {
+        Self::connect_with_broadcast_capacity(db_path, DEFAULT_EVENT_BROADCAST_CAPACITY).await
+    }
+
+    pub async fn connect_with_broadcast_capacity(
+        db_path: &str,
+        broadcast_capacity: usize,
+    ) -> Result<Self, HubError> {
         let is_memory = db_path == ":memory:";
         let opts = if is_memory {
             SqliteConnectOptions::new()
@@ -195,7 +353,16 @@ impl HubDb {
             .connect_with(opts)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Self { pool })
+        let (events_tx, _) = broadcast::channel(broadcast_capacity.max(1));
+        Ok(Self { pool, events_tx })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<StreamEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn publish_event(&self, ev: StreamEvent) {
+        let _ = self.events_tx.send(ev);
     }
 
     async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>, HubError> {
@@ -296,7 +463,8 @@ impl HubDb {
         entity_id: Option<&str>,
         actor: Option<&str>,
         payload: Option<Value>,
-    ) -> Result<i64, HubError> {
+    ) -> Result<StreamEvent, HubError> {
+        let created_at = now_iso();
         let res = sqlx::query(
             "INSERT INTO events (kind, entity_type, entity_id, actor, payload_json, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -306,10 +474,16 @@ impl HubDb {
         .bind(entity_id)
         .bind(actor)
         .bind(payload.map(|v| v.to_string()))
-        .bind(now_iso())
+        .bind(&created_at)
         .execute(&mut **tx)
         .await?;
-        Ok(res.last_insert_rowid())
+        Ok(StreamEvent {
+            id: res.last_insert_rowid(),
+            kind: kind.to_string(),
+            entity_type: entity_type.map(str::to_string),
+            entity_id: entity_id.map(str::to_string),
+            created_at,
+        })
     }
 
     async fn next_id_tx(tx: &mut Transaction<'_, Sqlite>, table: &str, meta_key: &str) -> Result<i64, HubError> {
@@ -350,6 +524,42 @@ impl HubDb {
                 created_at: r.get("created_at"),
             })
             .collect())
+    }
+
+    pub async fn list_events_after(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StreamEvent>, HubError> {
+        let safe_limit = limit.clamp(1, 1001);
+        let rows = sqlx::query(
+            "SELECT id, kind, entity_type, entity_id, created_at
+             FROM events
+             WHERE id > ?
+             ORDER BY id ASC
+             LIMIT ?",
+        )
+        .bind(after_id)
+        .bind(safe_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| StreamEvent {
+                id: r.get("id"),
+                kind: r.get("kind"),
+                entity_type: r.get("entity_type"),
+                entity_id: r.get("entity_id"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn latest_event_id(&self) -> Result<i64, HubError> {
+        let (max_id,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM events")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(max_id)
     }
 
     // ---------- Shared Transactional Upsert Helpers ----------
@@ -411,13 +621,28 @@ impl HubDb {
         fallback_ts: Option<&str>,
     ) -> Result<(), HubError> {
         let fb = fallback_ts.unwrap_or("");
+        let progress_note = val_str(obj, "progress_note").or_else(|| val_str(obj, "progressNote"));
+        let last_heartbeat =
+            val_str(obj, "last_heartbeat").or_else(|| val_str(obj, "lastHeartbeat"));
+        let liveness = val_str(obj, "liveness").map(|s| {
+            TodoLiveness::parse(&s)
+                .map(|l| l.as_str().to_string())
+                .unwrap_or(s)
+        });
         sqlx::query(
-            "INSERT INTO todos (issue_id, n, text, agent, state, qid, dropped, from_agent, from_state, updated_at, extra_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO todos (
+               issue_id, n, text, agent, state, qid, dropped, from_agent, from_state,
+               phase, progress_note, steps_json, summary, evidence_json, last_heartbeat, liveness,
+               updated_at, extra_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(issue_id, n) DO UPDATE SET
                text = excluded.text, agent = excluded.agent, state = excluded.state,
                qid = excluded.qid, dropped = excluded.dropped, from_agent = excluded.from_agent,
-               from_state = excluded.from_state, updated_at = excluded.updated_at, extra_json = excluded.extra_json",
+               from_state = excluded.from_state, phase = excluded.phase,
+               progress_note = excluded.progress_note, steps_json = excluded.steps_json,
+               summary = excluded.summary, evidence_json = excluded.evidence_json,
+               last_heartbeat = excluded.last_heartbeat, liveness = excluded.liveness,
+               updated_at = excluded.updated_at, extra_json = excluded.extra_json",
         )
         .bind(issue_id)
         .bind(n)
@@ -428,6 +653,13 @@ impl HubDb {
         .bind(val_bool_i64(obj, "dropped"))
         .bind(val_str(obj, "from"))
         .bind(val_str(obj, "fromState"))
+        .bind(val_str(obj, "phase"))
+        .bind(progress_note)
+        .bind(val_json(obj, "steps"))
+        .bind(val_str(obj, "summary"))
+        .bind(val_json(obj, "evidence"))
+        .bind(last_heartbeat)
+        .bind(liveness)
         .bind(val_str(obj, "updated").unwrap_or_else(|| fb.to_string()))
         .bind(pick_extra(obj, TODO_KNOWN))
         .execute(&mut **tx)
@@ -619,6 +851,74 @@ impl HubDb {
     // ---------- Issues & TODOs ----------
 
     fn row_to_todo(r: &SqliteRow) -> Todo {
+        let mut extra = parse_extra_map(r.get("extra_json"));
+
+        let phase: Option<String> = r
+            .get::<Option<String>, _>("phase")
+            .or_else(|| extra.remove("phase").and_then(|v| v.as_str().map(str::to_string)));
+        let progress_note: Option<String> = r
+            .get::<Option<String>, _>("progress_note")
+            .or_else(|| {
+                extra
+                    .remove("progress_note")
+                    .or_else(|| extra.remove("progressNote"))
+                    .and_then(|v| v.as_str().map(str::to_string))
+            });
+        let steps: Option<Vec<TodoStep>> = r
+            .get::<Option<String>, _>("steps_json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| {
+                extra
+                    .remove("steps")
+                    .and_then(|v| serde_json::from_value(v).ok())
+            });
+        let summary: Option<String> = r
+            .get::<Option<String>, _>("summary")
+            .or_else(|| {
+                extra
+                    .remove("summary")
+                    .and_then(|v| v.as_str().map(str::to_string))
+            });
+        let evidence: Option<TodoEvidence> = r
+            .get::<Option<String>, _>("evidence_json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| {
+                extra
+                    .remove("evidence")
+                    .and_then(|v| serde_json::from_value(v).ok())
+            });
+        let last_heartbeat: Option<String> = r
+            .get::<Option<String>, _>("last_heartbeat")
+            .or_else(|| {
+                extra
+                    .remove("last_heartbeat")
+                    .or_else(|| extra.remove("lastHeartbeat"))
+                    .and_then(|v| v.as_str().map(str::to_string))
+            });
+        let liveness: Option<TodoLiveness> = r
+            .get::<Option<String>, _>("liveness")
+            .or_else(|| {
+                extra
+                    .remove("liveness")
+                    .and_then(|v| v.as_str().map(str::to_string))
+            })
+            .and_then(|s| TodoLiveness::parse(&s).ok());
+
+        // Ensure legacy keys are removed from extra even when normalized columns are populated
+        for key in [
+            "phase",
+            "progress_note",
+            "progressNote",
+            "steps",
+            "summary",
+            "evidence",
+            "last_heartbeat",
+            "lastHeartbeat",
+            "liveness",
+        ] {
+            extra.remove(key);
+        }
+
         Todo {
             n: r.get("n"),
             text: r.get("text"),
@@ -629,7 +929,14 @@ impl HubDb {
             dropped: r.get::<Option<i64>, _>("dropped").map(|v| v != 0),
             from: r.get("from_agent"),
             from_state: r.get("from_state"),
-            extra: parse_extra_map(r.get("extra_json")),
+            phase,
+            progress_note,
+            steps,
+            summary,
+            evidence,
+            last_heartbeat,
+            liveness,
+            extra,
         }
     }
 
@@ -754,6 +1061,9 @@ impl HubDb {
             if let Some(ref st) = td.state {
                 validate_todo_state(st)?;
             }
+            if let Some(ref liv) = td.liveness {
+                validate_todo_liveness(liv)?;
+            }
         }
         let mut tx = self.begin_write().await?;
         let id = match input.id {
@@ -783,7 +1093,7 @@ impl HubDb {
         if !input.todos.is_empty() {
             Self::settle_issue_tx(&mut tx, id).await?;
         }
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "issue.upsert",
             Some("issue"),
@@ -793,6 +1103,7 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         self.get_issue(&id.to_string())
             .await?
             .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))
@@ -844,8 +1155,9 @@ impl HubDb {
                 .execute(&mut *tx)
                 .await?;
         }
-        Self::log_event_tx(&mut tx, "issue.update", Some("issue"), Some(&id.to_string()), patch.by.as_deref(), serde_json::to_value(&patch).ok()).await?;
+        let ev = Self::log_event_tx(&mut tx, "issue.update", Some("issue"), Some(&id.to_string()), patch.by.as_deref(), serde_json::to_value(&patch).ok()).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         self.get_issue(&id.to_string())
             .await?
             .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))
@@ -866,6 +1178,9 @@ impl HubDb {
         }
         if let Some(ref st) = input.state {
             validate_todo_state(st)?;
+        }
+        if let Some(ref liv) = input.liveness {
+            validate_todo_liveness(liv)?;
         }
         let mut tx = self.begin_write().await?;
         if sqlx::query_as::<_, (i64,)>("SELECT id FROM issues WHERE id = ?")
@@ -906,7 +1221,7 @@ impl HubDb {
             .fetch_one(&mut *tx)
             .await?;
         let todo = Self::row_to_todo(&row);
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "todo.upsert",
             Some("todo"),
@@ -916,6 +1231,7 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(TodoWithIssue { issue: issue_id, status, todo })
     }
 
@@ -933,51 +1249,146 @@ impl HubDb {
         if let Some(st) = val_str(obj, "state") {
             validate_todo_state(&st)?;
         }
+        let parsed_liveness_patch = match obj.get("liveness") {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => {
+                if s.trim().is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(validate_todo_liveness(s)?))
+                }
+            }
+            Some(_) => {
+                return Err(HubError::bad_request(
+                    "invalid_liveness",
+                    "liveness must be a string or null",
+                ));
+            }
+            None => None,
+        };
+        let parsed_steps_patch: Option<Option<Vec<TodoStep>>> = match obj.get("steps") {
+            Some(Value::Null) => Some(None),
+            Some(val) => {
+                let parsed: Vec<TodoStep> = serde_json::from_value(val.clone()).map_err(|e| {
+                    HubError::bad_request("invalid_steps", format!("Invalid steps array: {e}"))
+                })?;
+                Some(Some(parsed))
+            }
+            None => None,
+        };
+        let parsed_evidence_patch: Option<Option<TodoEvidence>> = match obj.get("evidence") {
+            Some(Value::Null) => Some(None),
+            Some(val) => {
+                if !val.is_object() {
+                    return Err(HubError::bad_request(
+                        "invalid_evidence",
+                        "evidence must be an object or null",
+                    ));
+                }
+                let parsed: TodoEvidence = serde_json::from_value(val.clone()).map_err(|e| {
+                    HubError::bad_request("invalid_evidence", format!("Invalid evidence: {e}"))
+                })?;
+                Some(Some(parsed))
+            }
+            None => None,
+        };
+
         let mut tx = self.begin_write().await?;
-        let existing = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
+        let existing_row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
             .bind(issue_id)
             .bind(todo_n)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| HubError::not_found("todo_not_found", format!("Todo #{issue_id}/{todo_n} not found")))?;
+        let existing = Self::row_to_todo(&existing_row);
 
         let ts = now_iso();
         let next_text: String = if obj.contains_key("text") {
             val_str(obj, "text").unwrap_or_default()
         } else {
-            existing.get("text")
+            existing.text
         };
         let next_agent: Option<String> = if obj.contains_key("agent") {
             val_str(obj, "agent")
         } else {
-            existing.get("agent")
+            existing.agent
         };
         let next_state: String = if obj.contains_key("state") {
-            val_str(obj, "state").unwrap_or_else(|| existing.get("state"))
+            val_str(obj, "state").unwrap_or(existing.state)
         } else {
-            existing.get("state")
+            existing.state
         };
         let next_qid: Option<i64> = if obj.contains_key("qid") {
             val_i64(obj, "qid")
         } else {
-            existing.get("qid")
+            existing.qid
         };
         let next_dropped: Option<i64> = if obj.contains_key("dropped") {
             val_bool_i64(obj, "dropped")
         } else {
-            existing.get("dropped")
+            existing.dropped.map(i64::from)
         };
         let next_from: Option<String> = if obj.contains_key("from") {
             val_str(obj, "from")
         } else {
-            existing.get("from_agent")
+            existing.from
         };
         let next_from_state: Option<String> = if obj.contains_key("fromState") {
             val_str(obj, "fromState")
         } else {
-            existing.get("from_state")
+            existing.from_state
         };
-        let mut extra = parse_extra_map(existing.get("extra_json"));
+        let next_phase: Option<String> = if obj.contains_key("phase") {
+            opt_trimmed(val_str(obj, "phase"))
+        } else {
+            existing.phase
+        };
+        let next_progress_note: Option<String> =
+            if obj.contains_key("progress_note") || obj.contains_key("progressNote") {
+                opt_trimmed(
+                    val_str(obj, "progress_note").or_else(|| val_str(obj, "progressNote")),
+                )
+            } else {
+                existing.progress_note
+            };
+        let next_steps: Option<Vec<TodoStep>> = match parsed_steps_patch {
+            Some(v) => v,
+            None => existing.steps,
+        };
+        let next_summary: Option<String> = if obj.contains_key("summary") {
+            opt_trimmed(val_str(obj, "summary"))
+        } else {
+            existing.summary
+        };
+        let next_evidence: Option<TodoEvidence> = match parsed_evidence_patch {
+            Some(None) => None,
+            Some(Some(patch_ev)) => {
+                let mut merged = existing.evidence.unwrap_or_default();
+                merged.merge(patch_ev);
+                (!merged.is_empty()).then_some(merged)
+            }
+            None => existing.evidence,
+        };
+        let next_heartbeat: Option<String> =
+            if obj.contains_key("last_heartbeat") || obj.contains_key("lastHeartbeat") {
+                opt_trimmed(
+                    val_str(obj, "last_heartbeat").or_else(|| val_str(obj, "lastHeartbeat")),
+                )
+            } else {
+                existing.last_heartbeat
+            };
+        let next_liveness: Option<TodoLiveness> = match parsed_liveness_patch {
+            Some(v) => v,
+            None => {
+                if obj.contains_key("state") && next_state == "done" {
+                    Some(TodoLiveness::Completed)
+                } else {
+                    existing.liveness
+                }
+            }
+        };
+
+        let mut extra = existing.extra;
         for (k, v) in obj {
             if !TODO_KNOWN.contains(&k.as_str()) {
                 if v.is_null() {
@@ -987,8 +1398,20 @@ impl HubDb {
                 }
             }
         }
+        let steps_json = next_steps
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let evidence_json = next_evidence
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
         sqlx::query(
-            "UPDATE todos SET text = ?, agent = ?, state = ?, qid = ?, dropped = ?, from_agent = ?, from_state = ?, updated_at = ?, extra_json = ?
+            "UPDATE todos SET
+               text = ?, agent = ?, state = ?, qid = ?, dropped = ?, from_agent = ?, from_state = ?,
+               phase = ?, progress_note = ?, steps_json = ?, summary = ?, evidence_json = ?,
+               last_heartbeat = ?, liveness = ?, updated_at = ?, extra_json = ?
              WHERE issue_id = ? AND n = ?",
         )
         .bind(&next_text)
@@ -998,6 +1421,13 @@ impl HubDb {
         .bind(next_dropped)
         .bind(&next_from)
         .bind(&next_from_state)
+        .bind(&next_phase)
+        .bind(&next_progress_note)
+        .bind(&steps_json)
+        .bind(&next_summary)
+        .bind(&evidence_json)
+        .bind(&next_heartbeat)
+        .bind(next_liveness.map(|l| l.as_str().to_string()))
         .bind(&ts)
         .bind(map_to_extra_json(&extra))
         .bind(issue_id)
@@ -1010,7 +1440,7 @@ impl HubDb {
             .execute(&mut *tx)
             .await?;
         Self::settle_issue_tx(&mut tx, issue_id).await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "todo.update",
             Some("todo"),
@@ -1029,7 +1459,188 @@ impl HubDb {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(TodoWithIssue { issue: issue_id, status, todo: Self::row_to_todo(&row) })
+    }
+
+    pub async fn record_todo_progress(
+        &self,
+        raw_issue: &str,
+        raw_todo: &str,
+        req: TodoProgressRequest,
+    ) -> Result<TodoWithIssue, HubError> {
+        let issue_id = parse_i64_id(raw_issue, '#', "invalid_issue_id")?;
+        let todo_n = parse_i64_id(raw_todo, '#', "invalid_todo_id")?;
+        if let Some(ref st) = req.state {
+            validate_todo_state(st)?;
+        }
+        let parsed_liveness = match req.liveness.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_todo_liveness(raw)?),
+            _ => None,
+        };
+
+        let mut tx = self.begin_write().await?;
+        let existing_row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
+            .bind(issue_id)
+            .bind(todo_n)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                HubError::not_found(
+                    "todo_not_found",
+                    format!("Todo #{issue_id}/{todo_n} not found"),
+                )
+            })?;
+        let existing = Self::row_to_todo(&existing_row);
+        let ts = now_iso();
+
+        let next_state = req.state.clone().unwrap_or_else(|| existing.state.clone());
+        let next_phase = if req.phase.is_some() {
+            opt_trimmed(req.phase.clone())
+        } else {
+            existing.phase.clone()
+        };
+        let next_progress_note = if req.progress_note.is_some() {
+            opt_trimmed(req.progress_note.clone())
+        } else {
+            existing.progress_note.clone()
+        };
+        let next_summary = if req.summary.is_some() {
+            opt_trimmed(req.summary.clone())
+        } else {
+            existing.summary.clone()
+        };
+
+        let replace_steps = req.replace_steps.unwrap_or(false);
+        let next_steps = match req.steps {
+            Some(patches) => {
+                if patches.is_empty() && !replace_steps {
+                    existing.steps.clone()
+                } else {
+                    let merged = apply_step_patches(
+                        existing.steps.clone().unwrap_or_default(),
+                        patches,
+                        replace_steps,
+                        &ts,
+                    )?;
+                    if merged.is_empty() && replace_steps {
+                        None
+                    } else {
+                        Some(merged)
+                    }
+                }
+            }
+            None => existing.steps.clone(),
+        };
+
+        let next_evidence = match req.evidence {
+            Some(patch_ev) => {
+                let mut merged = existing.evidence.clone().unwrap_or_default();
+                merged.merge(patch_ev);
+                (!merged.is_empty()).then_some(merged)
+            }
+            None => existing.evidence.clone(),
+        };
+
+        let next_liveness = if let Some(liv) = parsed_liveness {
+            Some(liv)
+        } else if req.state.is_some() {
+            match next_state.as_str() {
+                "done" | "dropped" => Some(TodoLiveness::Completed),
+                "ask" | "wait" | "blocked" => Some(TodoLiveness::WaitingHuman),
+                "todo" => Some(TodoLiveness::Queued),
+                "doing" => Some(TodoLiveness::Active),
+                _ => existing.liveness,
+            }
+        } else if next_state == "doing" {
+            Some(TodoLiveness::Active)
+        } else {
+            existing.liveness
+        };
+
+        let next_heartbeat = if let Some(hb) = opt_trimmed(req.last_heartbeat.clone()) {
+            Some(hb)
+        } else if matches!(
+            parsed_liveness,
+            Some(TodoLiveness::Stalled | TodoLiveness::UnreportedIdle)
+        ) {
+            existing.last_heartbeat.clone()
+        } else {
+            Some(ts.clone())
+        };
+
+        let steps_json = next_steps
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let evidence_json = next_evidence
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        sqlx::query(
+            "UPDATE todos SET
+               state = ?, phase = ?, progress_note = ?, steps_json = ?, summary = ?,
+               evidence_json = ?, last_heartbeat = ?, liveness = ?, updated_at = ?, extra_json = ?
+             WHERE issue_id = ? AND n = ?",
+        )
+        .bind(&next_state)
+        .bind(&next_phase)
+        .bind(&next_progress_note)
+        .bind(&steps_json)
+        .bind(&next_summary)
+        .bind(&evidence_json)
+        .bind(&next_heartbeat)
+        .bind(next_liveness.map(|l| l.as_str().to_string()))
+        .bind(&ts)
+        .bind(map_to_extra_json(&existing.extra))
+        .bind(issue_id)
+        .bind(todo_n)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
+            .bind(&ts)
+            .bind(issue_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if req.state.is_some() {
+            Self::settle_issue_tx(&mut tx, issue_id).await?;
+        }
+
+        let ev = Self::log_event_tx(
+            &mut tx,
+            "todo.progress",
+            Some("todo"),
+            Some(&format!("{issue_id}/{todo_n}")),
+            existing.agent.as_deref(),
+            Some(json!({
+                "state": next_state,
+                "phase": next_phase,
+                "progress_note": next_progress_note,
+                "liveness": next_liveness.map(|l| l.as_str()),
+                "summary": next_summary,
+            })),
+        )
+        .await?;
+
+        let row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
+            .bind(issue_id)
+            .bind(todo_n)
+            .fetch_one(&mut *tx)
+            .await?;
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM issues WHERE id = ?")
+            .bind(issue_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.publish_event(ev);
+        Ok(TodoWithIssue {
+            issue: issue_id,
+            status,
+            todo: Self::row_to_todo(&row),
+        })
     }
 
     pub async fn delete_todo(&self, raw_issue: &str, raw_todo: &str) -> Result<Value, HubError> {
@@ -1050,8 +1661,9 @@ impl HubDb {
             .execute(&mut *tx)
             .await?;
         Self::settle_issue_tx(&mut tx, issue_id).await?;
-        Self::log_event_tx(&mut tx, "todo.delete", Some("todo"), Some(&format!("{issue_id}/{todo_n}")), None, None).await?;
+        let ev = Self::log_event_tx(&mut tx, "todo.delete", Some("todo"), Some(&format!("{issue_id}/{todo_n}")), None, None).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(json!({ "deleted": true, "issue": issue_id, "n": todo_n }))
     }
 
@@ -1132,7 +1744,7 @@ impl HubDb {
         };
         let ts = now_iso();
         Self::upsert_question_row_tx(&mut tx, id, obj, Some(&ts)).await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "question.upsert",
             Some("question"),
@@ -1142,6 +1754,7 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         self.get_question(&id.to_string())
             .await?
             .ok_or_else(|| HubError::not_found("question_not_found", format!("Question Q{id} not found")))
@@ -1171,7 +1784,7 @@ impl HubDb {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "question.answer",
             Some("question"),
@@ -1181,6 +1794,7 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         self.get_question(&id.to_string())
             .await?
             .ok_or_else(|| HubError::not_found("question_not_found", format!("Question Q{id} not found")))
@@ -1340,7 +1954,7 @@ impl HubDb {
             merged.insert("updated".into(), Value::String(ts.clone()));
         }
         Self::upsert_doc_row_tx(&mut tx, &doc_path, &merged, Some(&ts)).await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "doc.upsert",
             Some("doc"),
@@ -1354,6 +1968,7 @@ impl HubDb {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(Self::row_to_doc(&row))
     }
 
@@ -1389,8 +2004,9 @@ impl HubDb {
             .bind(&doc_path)
             .execute(&mut *tx)
             .await?;
-        Self::log_event_tx(&mut tx, "doc.answer", Some("doc"), doc_id.as_deref().or(Some(&doc_path)), by.as_deref(), Some(json!({ "to": to }))).await?;
+        let ev = Self::log_event_tx(&mut tx, "doc.answer", Some("doc"), doc_id.as_deref().or(Some(&doc_path)), by.as_deref(), Some(json!({ "to": to }))).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(inserted)
     }
 
@@ -1442,15 +2058,16 @@ impl HubDb {
             let cfg_val = Value::Object(cfg);
             Self::set_meta_tx(&mut tx, "baton_config", &cfg_val).await?;
             if !obj.contains_key("from") && !obj.contains_key("to") && !obj.contains_key("at") {
-                Self::log_event_tx(&mut tx, "baton.config", Some("baton"), Some("config"), None, Some(json!({ "on": cfg_val.get("on") }))).await?;
+                let ev = Self::log_event_tx(&mut tx, "baton.config", Some("baton"), Some("config"), None, Some(json!({ "on": cfg_val.get("on") }))).await?;
                 tx.commit().await?;
+                self.publish_event(ev);
                 return Ok(json!({ "config": cfg_val }));
             }
         }
         let ts = now_iso();
         let (row, _) = Self::upsert_baton_row_tx(&mut tx, obj, Some(&ts)).await?;
         let id: i64 = row.get("id");
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "baton.log",
             Some("baton"),
@@ -1460,6 +2077,7 @@ impl HubDb {
         )
         .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(serde_json::to_value(Self::row_to_baton(&row, true))?)
     }
 
@@ -1469,8 +2087,9 @@ impl HubDb {
         if sqlx::query("DELETE FROM baton_log WHERE id = ?").bind(id).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("baton_not_found", format!("Baton log #{id} not found")));
         }
-        Self::log_event_tx(&mut tx, "baton.delete", Some("baton"), Some(&id.to_string()), None, None).await?;
+        let ev = Self::log_event_tx(&mut tx, "baton.delete", Some("baton"), Some(&id.to_string()), None, None).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(json!({ "deleted": true, "id": id }))
     }
 
@@ -1517,7 +2136,7 @@ impl HubDb {
         let ts = now_iso();
         let mut tx = self.begin_write().await?;
         Self::upsert_inquiry_row_tx(&mut tx, &iid, obj, Some(ts.clone()), &ts).await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "inquiry.upsert",
             Some("inquiry"),
@@ -1531,6 +2150,7 @@ impl HubDb {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(Self::row_to_inquiry(&row, true))
     }
 
@@ -1540,8 +2160,9 @@ impl HubDb {
         if sqlx::query("DELETE FROM inquiries_seen WHERE iid = ?").bind(key).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("inquiry_not_found", format!("Inquiry {key} not found")));
         }
-        Self::log_event_tx(&mut tx, "inquiry.delete", Some("inquiry"), Some(key), None, None).await?;
+        let ev = Self::log_event_tx(&mut tx, "inquiry.delete", Some("inquiry"), Some(key), None, None).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(json!({ "deleted": true, "iid": key }))
     }
 
@@ -1670,7 +2291,7 @@ impl HubDb {
         .bind(&ts)
         .execute(&mut *tx)
         .await?;
-        Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "agent.upsert",
             Some("agent"),
@@ -1684,6 +2305,7 @@ impl HubDb {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(Self::row_to_agent(&row))
     }
 
@@ -1695,8 +2317,9 @@ impl HubDb {
         if sqlx::query("DELETE FROM runtime_agents WHERE uri = ?").bind(&key).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("agent_not_found", format!("Runtime agent not found: {key}")));
         }
-        Self::log_event_tx(&mut tx, "agent.delete", Some("agent"), Some(&key), None, None).await?;
+        let ev = Self::log_event_tx(&mut tx, "agent.delete", Some("agent"), Some(&key), None, None).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(json!({ "deleted": true, "uri": key }))
     }
 
@@ -2133,7 +2756,7 @@ impl HubDb {
             _ => ("agent", to.uri.clone()),
         };
 
-        let event_id = Self::log_event_tx(
+        let ev = Self::log_event_tx(
             &mut tx,
             "agent.handoff",
             Some(entity_type),
@@ -2152,7 +2775,9 @@ impl HubDb {
             })),
         )
         .await?;
+        let event_id = ev.id;
         tx.commit().await?;
+        self.publish_event(ev);
 
         Ok(HandoffResponse {
             ok: true,
@@ -2166,6 +2791,317 @@ impl HubDb {
             todo_reassigned: reassigned_todo.is_some(),
             todo: reassigned_todo,
             created_at: ts,
+        })
+    }
+
+    // ---------- Agent Work Tracking ----------
+
+    fn find_runtime_agent<'a>(
+        raw: &str,
+        by_uri: &HashMap<String, &'a RuntimeAgent>,
+        by_addr: &HashMap<String, &'a RuntimeAgent>,
+    ) -> Option<&'a RuntimeAgent> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(parsed) = parse_runtime_uri(trimmed) {
+            if let Some(a) = by_uri.get(&parsed.uri) {
+                return Some(*a);
+            }
+            if parsed.runtime == "herdr"
+                && let Some(a) = by_addr.get(&parsed.address)
+            {
+                return Some(*a);
+            }
+            return None;
+        }
+        by_addr
+            .get(trimmed)
+            .copied()
+            .or_else(|| by_uri.get(&format!("herdr://{trimmed}")).copied())
+    }
+
+    pub async fn get_tracking(
+        &self,
+        status: Option<&str>,
+        stale_sec: Option<i64>,
+    ) -> Result<TrackingOverview, HubError> {
+        let status_filter = match status.map(str::trim).filter(|s| !s.is_empty()) {
+            None => "open".to_string(),
+            Some(s) => {
+                let lower = s.to_ascii_lowercase();
+                if matches!(lower.as_str(), "open" | "all" | "closed") {
+                    lower
+                } else {
+                    return Err(HubError::bad_request(
+                        "invalid_status",
+                        format!("Invalid tracking status filter: {s} (expected open, all, or closed)"),
+                    ));
+                }
+            }
+        };
+        let threshold_sec = match stale_sec {
+            None => 300,
+            Some(v) if v > 0 => v,
+            Some(v) => {
+                return Err(HubError::bad_request(
+                    "invalid_stale_sec",
+                    format!("stale_sec must be positive, got {v}"),
+                ));
+            }
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let all_issues = Self::list_issues_tx(&mut tx, None).await?.items;
+        let agent_rows = sqlx::query("SELECT * FROM runtime_agents ORDER BY uri ASC")
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let all_agents: Vec<RuntimeAgent> = agent_rows.iter().map(Self::row_to_agent).collect();
+        let mut by_uri: HashMap<String, &RuntimeAgent> = HashMap::new();
+        let mut by_addr: HashMap<String, &RuntimeAgent> = HashMap::new();
+        for a in &all_agents {
+            by_uri.insert(a.uri.clone(), a);
+            if let Some(ref addr) = a.address {
+                by_addr
+                    .entry(addr.clone())
+                    .and_modify(|existing| {
+                        if a.runtime == "herdr" {
+                            *existing = a;
+                        }
+                    })
+                    .or_insert(a);
+            }
+        }
+
+        // Collect all agents with active doing/ask TODOs across all open issues
+        let mut tracked_agents: HashSet<String> = HashSet::new();
+        let mut open_issues_count: usize = 0;
+        for issue in &all_issues {
+            if issue.status == "open" {
+                open_issues_count += 1;
+                for td in &issue.todos {
+                    if matches!(td.state.as_str(), "doing" | "ask")
+                        && let Some(ref raw_ag) = td.agent
+                    {
+                        let trimmed = raw_ag.trim();
+                        if !trimmed.is_empty() {
+                            tracked_agents.insert(trimmed.to_string());
+                            if let Ok(parsed) = parse_runtime_uri(trimmed) {
+                                tracked_agents.insert(parsed.uri);
+                                if parsed.runtime == "herdr" {
+                                    tracked_agents.insert(parsed.address);
+                                }
+                            } else {
+                                tracked_agents.insert(format!("herdr://{trimmed}"));
+                            }
+                            if let Some(matched) = Self::find_runtime_agent(trimmed, &by_uri, &by_addr) {
+                                tracked_agents.insert(matched.uri.clone());
+                                if let Some(ref addr) = matched.address {
+                                    tracked_agents.insert(addr.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let mut issues_out: Vec<IssueTracking> = Vec::new();
+        let mut stalled_todos: Vec<TrackingAlert> = Vec::new();
+        let mut unreported_idle_todos: Vec<TrackingAlert> = Vec::new();
+        let mut summary = TrackingSummary {
+            open_issues: open_issues_count,
+            ..Default::default()
+        };
+
+        for issue in all_issues {
+            let include = match status_filter.as_str() {
+                "all" => true,
+                "open" => issue.status == "open",
+                "closed" => issue.status == "closed",
+                _ => false,
+            };
+            if !include {
+                continue;
+            }
+
+            let mut working: Vec<Todo> = Vec::new();
+            let mut remaining: Vec<Todo> = Vec::new();
+            let mut done: Vec<Todo> = Vec::new();
+            let mut ask_count: usize = 0;
+
+            for mut td in issue.todos {
+                match td.state.as_str() {
+                    "doing" => {
+                        let matched_agent = td
+                            .agent
+                            .as_deref()
+                            .and_then(|a| Self::find_runtime_agent(a, &by_uri, &by_addr));
+                        let ref_ts = td
+                            .last_heartbeat
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| (!td.updated.trim().is_empty()).then_some(td.updated.as_str()));
+                        let age_sec = ref_ts
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0));
+                        let is_stale = age_sec.is_some_and(|age| age >= threshold_sec);
+                        let has_agent = td.agent.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+                        if issue.status == "open" {
+                            if td.liveness == Some(TodoLiveness::WaitingHuman)
+                                || matched_agent
+                                    .is_some_and(|a| is_agent_blocked_status(a.status.as_deref()))
+                            {
+                                td.liveness = Some(TodoLiveness::WaitingHuman);
+                            } else if td.liveness == Some(TodoLiveness::UnreportedIdle)
+                                || (has_agent
+                                    && matched_agent
+                                        .is_none_or(|a| !is_agent_active_status(a.status.as_deref())))
+                            {
+                                td.liveness = Some(TodoLiveness::UnreportedIdle);
+                                let reason = match matched_agent {
+                                    None if has_agent => {
+                                        "Assigned agent is missing from runtime_agents".to_string()
+                                    }
+                                    Some(a) => format!(
+                                        "Assigned agent {} has status '{}'",
+                                        a.uri,
+                                        a.status.as_deref().unwrap_or("unknown")
+                                    ),
+                                    None => "Todo marked unreported_idle".to_string(),
+                                };
+                                unreported_idle_todos.push(TrackingAlert {
+                                    kind: "unreported_idle".to_string(),
+                                    issue_id: issue.id,
+                                    issue_title: issue.title.clone(),
+                                    todo_n: td.n,
+                                    todo_text: td.text.clone(),
+                                    agent: td.agent.clone(),
+                                    agent_status: matched_agent.and_then(|a| a.status.clone()),
+                                    phase: td.phase.clone(),
+                                    progress_note: td.progress_note.clone(),
+                                    last_heartbeat: td.last_heartbeat.clone(),
+                                    stale_sec: age_sec,
+                                    liveness: TodoLiveness::UnreportedIdle,
+                                    reason,
+                                });
+                            } else if td.liveness == Some(TodoLiveness::Stalled) || is_stale {
+                                td.liveness = Some(TodoLiveness::Stalled);
+                                let reason = match age_sec {
+                                    Some(age) if age >= threshold_sec => format!(
+                                        "Heartbeat stale for {age}s (threshold {threshold_sec}s)"
+                                    ),
+                                    _ => "Todo marked stalled".to_string(),
+                                };
+                                stalled_todos.push(TrackingAlert {
+                                    kind: "stalled".to_string(),
+                                    issue_id: issue.id,
+                                    issue_title: issue.title.clone(),
+                                    todo_n: td.n,
+                                    todo_text: td.text.clone(),
+                                    agent: td.agent.clone(),
+                                    agent_status: matched_agent.and_then(|a| a.status.clone()),
+                                    phase: td.phase.clone(),
+                                    progress_note: td.progress_note.clone(),
+                                    last_heartbeat: td.last_heartbeat.clone(),
+                                    stale_sec: age_sec,
+                                    liveness: TodoLiveness::Stalled,
+                                    reason,
+                                });
+                            } else {
+                                td.liveness = Some(TodoLiveness::Active);
+                            }
+                        } else if td.liveness.is_none() {
+                            td.liveness = Some(TodoLiveness::Active);
+                        }
+                        working.push(td);
+                    }
+                    "ask" => {
+                        td.liveness = Some(TodoLiveness::WaitingHuman);
+                        ask_count += 1;
+                        working.push(td);
+                    }
+                    "done" | "dropped" => {
+                        td.liveness = Some(TodoLiveness::Completed);
+                        done.push(td);
+                    }
+                    "wait" | "blocked" => {
+                        td.liveness = Some(td.liveness.unwrap_or(TodoLiveness::WaitingHuman));
+                        remaining.push(td);
+                    }
+                    _ => {
+                        td.liveness = Some(td.liveness.unwrap_or(TodoLiveness::Queued));
+                        remaining.push(td);
+                    }
+                }
+            }
+
+            let working_count = working.len();
+            let remaining_count = remaining.len();
+            let done_count = done.len();
+            summary.working_count += working_count;
+            summary.remaining_count += remaining_count;
+            summary.done_count += done_count;
+            summary.ask_count += ask_count;
+
+            issues_out.push(IssueTracking {
+                id: issue.id,
+                title: issue.title,
+                status: issue.status,
+                by: issue.by,
+                created: issue.created,
+                updated: issue.updated,
+                closed: issue.closed,
+                working_count,
+                remaining_count,
+                done_count,
+                ask_count,
+                working,
+                remaining,
+                done,
+            });
+        }
+
+        let untracked_agents: Vec<RuntimeAgent> = all_agents
+            .into_iter()
+            .filter(|a| {
+                if !is_agent_active_status(a.status.as_deref()) {
+                    return false;
+                }
+                if a.role
+                    .as_deref()
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("root"))
+                {
+                    return false;
+                }
+                let is_tracked = tracked_agents.contains(&a.uri)
+                    || (a.runtime == "herdr"
+                        && a.address
+                            .as_deref()
+                            .is_some_and(|addr| tracked_agents.contains(addr)));
+                !is_tracked
+            })
+            .collect();
+
+        summary.issues_total = issues_out.len();
+        summary.stalled_count = stalled_todos.len();
+        summary.unreported_idle_count = unreported_idle_todos.len();
+        summary.untracked_agents_count = untracked_agents.len();
+
+        Ok(TrackingOverview {
+            status_filter,
+            stale_sec: threshold_sec,
+            summary,
+            issues: issues_out,
+            stalled_todos,
+            unreported_idle_todos,
+            untracked_agents,
+            time: now_iso(),
         })
     }
 
@@ -2240,8 +3176,9 @@ impl HubDb {
             }
         }
 
-        Self::log_event_tx(&mut tx, "import.herdr_state", Some("system"), Some("herdr-state"), None, serde_json::to_value(&imported).ok()).await?;
+        let ev = Self::log_event_tx(&mut tx, "import.herdr_state", Some("system"), Some("herdr-state"), None, serde_json::to_value(&imported).ok()).await?;
         tx.commit().await?;
+        self.publish_event(ev);
         Ok(ImportResponse { ok: true, imported, counts: self.get_counts().await? })
     }
 

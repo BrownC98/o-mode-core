@@ -9,7 +9,8 @@ use omode_cli::migrate::{MigrateMode, run_migrate};
 use omode_cli::public_check::{load_extra_denylist, scan_directory};
 use omode_cli::sync::{SyncMode, resolve_repo_root, run_sync};
 use omode_common::{
-    CrossViewResponse, HandoffRequest, HandoffResponse, HubStatusResponse, UpsertAgentRequest,
+    CrossViewResponse, HandoffRequest, HandoffResponse, HubStatusResponse, TodoEvidence,
+    TodoProgressRequest, TodoStepPatch, TrackingOverview, UpsertAgentRequest,
 };
 
 #[derive(Parser)]
@@ -121,6 +122,18 @@ enum HubCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Query /api/v1/tracking 3-bucket agent work tracking and liveness alerts
+    Tracking {
+        /// Include closed issues as well as open issues
+        #[arg(long)]
+        all: bool,
+        /// Heartbeat staleness threshold in seconds (default: 300)
+        #[arg(long)]
+        stale_sec: Option<i64>,
+        /// Output JSON instead of summary text
+        #[arg(long)]
+        json: bool,
+    },
     /// Hand off work between runtime agent URIs via /api/v1/handoff
     Handoff {
         /// Source agent URI (herdr://, paseo://, loom://, orca://)
@@ -191,6 +204,36 @@ enum IssuesCmd {
     },
 }
 
+#[derive(Args)]
+struct TodoProgressArgs {
+    issue_id: String,
+    todo_id: String,
+    #[arg(long)]
+    phase: Option<String>,
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long = "step")]
+    steps: Vec<String>,
+    #[arg(long = "step-done")]
+    steps_done: Vec<String>,
+    #[arg(long)]
+    summary: Option<String>,
+    #[arg(long)]
+    branch: Option<String>,
+    #[arg(long)]
+    commit: Option<String>,
+    #[arg(long)]
+    tests: Option<String>,
+    #[arg(long)]
+    files_changed: Option<i64>,
+    #[arg(long)]
+    url: Option<String>,
+    #[arg(long)]
+    liveness: Option<String>,
+    #[arg(long)]
+    state: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum TodosCmd {
     Add {
@@ -203,9 +246,20 @@ enum TodosCmd {
         issue_id: String,
         todo_id: String,
     },
+    Progress(Box<TodoProgressArgs>),
     Done {
         issue_id: String,
         todo_id: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        tests: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
     },
     Delete {
         issue_id: String,
@@ -427,6 +481,20 @@ async fn run() -> Result<ExitCode> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
+                HubCmd::Tracking {
+                    all,
+                    stale_sec,
+                    json,
+                } => {
+                    let status = if all { Some("all") } else { Some("open") };
+                    let overview = client.tracking(status, stale_sec).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&overview)?);
+                    } else {
+                        print_tracking(&overview);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
                 HubCmd::Handoff {
                     from,
                     to,
@@ -488,8 +556,93 @@ async fn run() -> Result<ExitCode> {
                             TodosCmd::Start { issue_id, todo_id } => {
                                 client.update_todo_state(&issue_id, &todo_id, "doing").await?
                             }
-                            TodosCmd::Done { issue_id, todo_id } => {
-                                client.update_todo_state(&issue_id, &todo_id, "done").await?
+                            TodosCmd::Progress(args) => {
+                                let TodoProgressArgs {
+                                    issue_id,
+                                    todo_id,
+                                    phase,
+                                    note,
+                                    steps,
+                                    steps_done,
+                                    summary,
+                                    branch,
+                                    commit,
+                                    tests,
+                                    files_changed,
+                                    url,
+                                    liveness,
+                                    state,
+                                } = *args;
+                                let mut step_patches: Vec<TodoStepPatch> = Vec::new();
+                                for text in steps {
+                                    step_patches.push(TodoStepPatch {
+                                        id: None,
+                                        text: Some(text),
+                                        done: Some(false),
+                                        at: None,
+                                    });
+                                }
+                                for text in steps_done {
+                                    step_patches.push(TodoStepPatch {
+                                        id: None,
+                                        text: Some(text),
+                                        done: Some(true),
+                                        at: None,
+                                    });
+                                }
+                                let ev = TodoEvidence {
+                                    branch,
+                                    commit,
+                                    tests,
+                                    files_changed,
+                                    url,
+                                    ..Default::default()
+                                };
+                                let req = TodoProgressRequest {
+                                    state,
+                                    phase,
+                                    progress_note: note,
+                                    steps: (!step_patches.is_empty()).then_some(step_patches),
+                                    replace_steps: None,
+                                    summary,
+                                    evidence: (!ev.is_empty()).then_some(ev),
+                                    last_heartbeat: None,
+                                    liveness,
+                                };
+                                serde_json::to_value(
+                                    client.todo_progress(&issue_id, &todo_id, &req).await?,
+                                )?
+                            }
+                            TodosCmd::Done {
+                                issue_id,
+                                todo_id,
+                                summary,
+                                branch,
+                                commit,
+                                tests,
+                                url,
+                            } => {
+                                let ev = TodoEvidence {
+                                    branch,
+                                    commit,
+                                    tests,
+                                    url,
+                                    ..Default::default()
+                                };
+                                if summary.is_some() || !ev.is_empty() {
+                                    let req = TodoProgressRequest {
+                                        state: Some("done".to_string()),
+                                        summary,
+                                        evidence: (!ev.is_empty()).then_some(ev),
+                                        liveness: Some("completed".to_string()),
+                                        ..Default::default()
+                                    };
+                                    serde_json::to_value(
+                                        client.todo_progress(&issue_id, &todo_id, &req).await?,
+                                    )?
+                                } else {
+                                    client.update_todo_state(&issue_id, &todo_id, "done").await?
+                                }
                             }
                             TodosCmd::Delete { issue_id, todo_id } => {
                                 client.delete_todo(&issue_id, &todo_id).await?
@@ -565,6 +718,7 @@ async fn run() -> Result<ExitCode> {
                         },
                         HubCmd::Status { .. }
                         | HubCmd::CrossView { .. }
+                        | HubCmd::Tracking { .. }
                         | HubCmd::Handoff { .. } => unreachable!(),
                     };
                     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -701,6 +855,118 @@ fn print_handoff(res: &HandoffResponse) {
     }
 }
 
+fn print_tracking(overview: &TrackingOverview) {
+    let s = &overview.summary;
+    println!(
+        "[omode-hub tracking] status={} stale_sec={} issues={} (open={}) working={} remaining={} done={} ask={}",
+        overview.status_filter,
+        overview.stale_sec,
+        s.issues_total,
+        s.open_issues,
+        s.working_count,
+        s.remaining_count,
+        s.done_count,
+        s.ask_count
+    );
+    println!(
+        "  alerts: stalled={} unreported_idle={} untracked_agents={}",
+        s.stalled_count, s.unreported_idle_count, s.untracked_agents_count
+    );
+    for iss in &overview.issues {
+        println!(
+            "  #{} [{}] {} (working={}, remaining={}, done={}, ask={})",
+            iss.id,
+            iss.status,
+            iss.title,
+            iss.working_count,
+            iss.remaining_count,
+            iss.done_count,
+            iss.ask_count
+        );
+        for td in &iss.working {
+            let ag = td.agent.as_deref().unwrap_or("-");
+            let liv = td.liveness.map(|l| l.as_str()).unwrap_or("-");
+            let phase = td.phase.as_deref().unwrap_or("-");
+            let steps_info = td
+                .steps
+                .as_ref()
+                .map(|st| {
+                    let done_n = st.iter().filter(|x| x.done).count();
+                    format!(" steps={done_n}/{}", st.len())
+                })
+                .unwrap_or_default();
+            let note = td
+                .progress_note
+                .as_deref()
+                .map(|n| format!(" note=\"{n}\""))
+                .unwrap_or_default();
+            println!(
+                "    [WORKING #{}/{}] {} (agent={ag} state={} liveness={liv} phase={phase}{steps_info}{note})",
+                iss.id, td.n, td.text, td.state
+            );
+        }
+        for td in &iss.remaining {
+            let ag = td.agent.as_deref().unwrap_or("-");
+            println!(
+                "    [REMAIN  #{}/{}] {} (agent={ag} state={})",
+                iss.id, td.n, td.text, td.state
+            );
+        }
+        for td in &iss.done {
+            let summary = td
+                .summary
+                .as_deref()
+                .map(|m| format!(" summary=\"{m}\""))
+                .unwrap_or_default();
+            let commit = td
+                .evidence
+                .as_ref()
+                .and_then(|e| e.commit.as_deref())
+                .map(|c| format!(" commit={c}"))
+                .unwrap_or_default();
+            println!(
+                "    [DONE    #{}/{}] {}{summary}{commit}",
+                iss.id, td.n, td.text
+            );
+        }
+    }
+    if !overview.stalled_todos.is_empty() {
+        println!("  stalled_todos:");
+        for a in &overview.stalled_todos {
+            println!(
+                "    - #{}/{} ({}) {}",
+                a.issue_id,
+                a.todo_n,
+                a.agent.as_deref().unwrap_or("-"),
+                a.reason
+            );
+        }
+    }
+    if !overview.unreported_idle_todos.is_empty() {
+        println!("  unreported_idle_todos:");
+        for a in &overview.unreported_idle_todos {
+            println!(
+                "    - #{}/{} ({}) {}",
+                a.issue_id,
+                a.todo_n,
+                a.agent.as_deref().unwrap_or("-"),
+                a.reason
+            );
+        }
+    }
+    if !overview.untracked_agents.is_empty() {
+        println!("  untracked_agents:");
+        for ag in &overview.untracked_agents {
+            println!(
+                "    - {} (role={} status={})",
+                ag.uri,
+                ag.role.as_deref().unwrap_or("-"),
+                ag.status.as_deref().unwrap_or("-")
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +1092,111 @@ mod tests {
                 && to == "loom://n1"
                 && issue == "#96"
                 && note == "Stage 3 handoff"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_tracking_and_todo_progress_subcommands() {
+        let cli = Cli::try_parse_from([
+            "omode-core",
+            "hub",
+            "tracking",
+            "--all",
+            "--stale-sec",
+            "120",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub(HubArgs {
+                cmd: HubCmd::Tracking {
+                    all: true,
+                    stale_sec: Some(120),
+                    json: true,
+                },
+                ..
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "omode-core",
+            "hub",
+            "todos",
+            "progress",
+            "111",
+            "1",
+            "--phase",
+            "testing",
+            "--note",
+            "Running integration tests",
+            "--step",
+            "Schema migration",
+            "--step-done",
+            "s1",
+            "--summary",
+            "All checks passed",
+            "--commit",
+            "abc1234",
+            "--tests",
+            "41/41 PASS",
+            "--liveness",
+            "active",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub(HubArgs {
+                cmd: HubCmd::Todos {
+                    action: TodosCmd::Progress(ref args)
+                },
+                ..
+            }) if args.issue_id == "111"
+                && args.todo_id == "1"
+                && args.phase.as_deref() == Some("testing")
+                && args.note.as_deref() == Some("Running integration tests")
+                && args.steps == vec!["Schema migration".to_string()]
+                && args.steps_done == vec!["s1".to_string()]
+                && args.summary.as_deref() == Some("All checks passed")
+                && args.commit.as_deref() == Some("abc1234")
+                && args.tests.as_deref() == Some("41/41 PASS")
+                && args.liveness.as_deref() == Some("active")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "omode-core",
+            "hub",
+            "todos",
+            "done",
+            "111",
+            "1",
+            "--summary",
+            "Shipped tracking",
+            "--commit",
+            "deadbeef",
+            "--tests",
+            "20/20 PASS",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub(HubArgs {
+                cmd: HubCmd::Todos {
+                    action: TodosCmd::Done {
+                        ref issue_id,
+                        ref todo_id,
+                        summary: Some(ref summary),
+                        commit: Some(ref commit),
+                        tests: Some(ref tests),
+                        ..
+                    }
+                },
+                ..
+            }) if issue_id == "111"
+                && todo_id == "1"
+                && summary == "Shipped tracking"
+                && commit == "deadbeef"
+                && tests == "20/20 PASS"
         ));
     }
 }

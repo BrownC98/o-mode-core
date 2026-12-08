@@ -20,4 +20,6 @@ pub enum CommonError {
     PolicyViolation(String),
     #[error("Invalid runtime agent URI (expected herdr://, paseo://, loom://, or orca://[scope/]target): {0}")]
     InvalidRuntimeUri(String),
+    #[error("Invalid todo liveness (expected active, stalled, unreported_idle, waiting_human, queued, or completed): {0}")]
+    InvalidLiveness(String),
 }

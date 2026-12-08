@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use omode_hub::{AppState, HubDb, build_router};
+use omode_hub::{AppState, HubDb, build_router, build_router_with_keepalive};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
 fn repo_policy_dir() -> PathBuf {
@@ -61,7 +63,7 @@ async fn hub_api_full_crud_wal_and_events() {
     assert_eq!(health["db"], "ok");
     assert_eq!(health["journal_mode"], "wal");
     assert_eq!(health["foreign_keys"], true);
-    assert_eq!(health["schema_version"], 1);
+    assert_eq!(health["schema_version"], 2);
 
     // Policy endpoint
     let (st, roles) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
@@ -318,10 +320,11 @@ async fn hub_api_bearer_token_auth_keeps_health_open() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(issues["items"].as_array().unwrap().len(), 0);
 
-    // Stage 3 routes also require Bearer token
+    // Stage 3 + Tracking routes also require Bearer token
     for (method, path, body) in [
         (Method::GET, "/api/v1/status", None),
         (Method::GET, "/api/v1/cross-view", None),
+        (Method::GET, "/api/v1/tracking", None),
         (Method::GET, "/api/v1/agents/resolve?uri=herdr%3A%2F%2Ft1", None),
         (
             Method::POST,
@@ -936,4 +939,626 @@ async fn hub_api_cross_view_and_agents_filters_and_concurrent_wal_writes() {
     let (st, issues) = send_json(&app, Method::GET, "/api/v1/issues", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(issues["items"].as_array().unwrap().len(), 16);
+}
+
+#[tokio::test]
+async fn hub_api_migration_v1_to_v2_preserves_existing_todos_and_extra_tracking() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy-v1.db");
+
+    // Seed a pure v1 schema database with pre-existing rows (including extra_json tracking data)
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let v1_sql = include_str!("../migrations/0001_initial.sql");
+        sqlx::raw_sql(v1_sql).execute(&pool).await.unwrap();
+        // Record migration 1 in _sqlx_migrations the same way sqlx does? No—better:
+        // just run v1 statements and verify IF NOT EXISTS in 0001 + ALTER TABLE in 0002 succeed cleanly!
+        sqlx::query(
+            "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at)
+             VALUES (10, 'Legacy v1 issue', 'open', 'herdr://t101', '2026-12-08T00:00:00.000Z', '2026-12-08T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO todos (issue_id, n, text, agent, state, updated_at, extra_json)
+             VALUES (10, 1, 'Existing todo', 'herdr://wsl/t2', 'doing', '2026-12-08T00:00:00.000Z', ?)",
+        )
+        .bind(
+            json!({
+                "phase": "implement",
+                "progress_note": "From legacy extra_json",
+                "liveness": "active",
+                "customFlag": true
+            })
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    // Reconnect via HubDb::connect which applies 0002_todo_tracking.sql
+    let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_policy_dir(),
+    });
+
+    let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["schema_version"], 2);
+
+    let (st, issue) = send_json(&app, Method::GET, "/api/v1/issues/10", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(issue["title"], "Legacy v1 issue");
+    let td = &issue["todos"][0];
+    assert_eq!(td["text"], "Existing todo");
+    assert_eq!(td["phase"], "implement");
+    assert_eq!(td["progress_note"], "From legacy extra_json");
+    assert_eq!(td["liveness"], "active");
+    assert_eq!(td["customFlag"], true);
+}
+
+#[tokio::test]
+async fn hub_api_todo_progress_and_tracking_reconciliation() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect(tmp.path().join("tracking.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_policy_dir(),
+    });
+
+    // Register runtime agents:
+    // - root (active, excluded from untracked_agents)
+    // - wsl/t1 (active, assigned to fresh doing todo)
+    // - wsl/t2 (active, assigned to stale doing todo)
+    // - wsl/t3 (idle, assigned to doing todo -> unreported_idle)
+    // - wsl/t4 (active, NO doing/ask todos -> untracked_agents)
+    // - paseo://wsl/a1 (active, assigned to ask todo -> NOT untracked)
+    // - wsl/t5 (idle, NO todos -> NOT untracked because not active)
+    for payload in [
+        json!({ "uri": "herdr://t101", "role": "root", "status": "active" }),
+        json!({ "uri": "herdr://wsl/t1", "role": "worker-mid", "status": "active" }),
+        json!({ "uri": "herdr://wsl/t2", "role": "worker-mid", "status": "active" }),
+        json!({ "uri": "herdr://wsl/t3", "role": "worker-mid", "status": "idle" }),
+        json!({ "uri": "herdr://wsl/t4", "role": "worker-high", "status": "active" }),
+        json!({ "uri": "paseo://wsl/a1", "role": "designer", "status": "active" }),
+        json!({ "uri": "herdr://wsl/t5", "role": "worker-easy", "status": "idle" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", None, Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Create Issue #1 (open) with todos across all 3 buckets + reconciliation cases
+    let (st, iss1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({
+            "title": "Agent Work Tracking",
+            "by": "herdr://t101",
+            "todos": [
+                {
+                    "n": 1,
+                    "text": "Fresh active task",
+                    "agent": "herdr://wsl/t1",
+                    "state": "doing",
+                    "phase": "implement",
+                    "progress_note": "Writing migrations",
+                    "liveness": "active"
+                },
+                {
+                    "n": 2,
+                    "text": "Stale active task",
+                    "agent": "herdr://wsl/t2",
+                    "state": "doing",
+                    "phase": "testing",
+                    "last_heartbeat": "2020-01-01T00:00:00.000Z"
+                },
+                {
+                    "n": 3,
+                    "text": "Idle agent task",
+                    "agent": "wsl/t3",
+                    "state": "doing"
+                },
+                {
+                    "n": 4,
+                    "text": "Missing agent task",
+                    "agent": "herdr://wsl/t999",
+                    "state": "doing"
+                },
+                {
+                    "n": 5,
+                    "text": "Waiting for human approval",
+                    "agent": "paseo://wsl/a1",
+                    "state": "ask"
+                },
+                {
+                    "n": 6,
+                    "text": "Queued backlog task",
+                    "state": "todo"
+                },
+                {
+                    "n": 7,
+                    "text": "Already shipped task",
+                    "agent": "herdr://wsl/t1",
+                    "state": "done",
+                    "summary": "Shipped initial contract",
+                    "evidence": { "branch": "feat/tracking", "commit": "1111aaa", "files_changed": 3 }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid1 = iss1["id"].as_i64().unwrap();
+
+    // Create Issue #2 (closed) to verify ?status=open vs ?status=all
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({
+            "title": "Closed issue",
+            "todos": [{ "text": "Done item", "state": "done", "summary": "Finished" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. POST /api/v1/issues/{id}/todos/{n}/progress — steps upsert/toggle + evidence merge + heartbeat refresh
+    let (st, p1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid1}/todos/1/progress"),
+        None,
+        Some(json!({
+            "phase": "testing",
+            "progress_note": "Running integration tests (3/4 passed)",
+            "steps": [
+                { "text": "Schema migration", "done": false },
+                { "text": "Playwright E2E", "done": false }
+            ],
+            "evidence": {
+                "branch": "feat/tracking",
+                "files_changed": 5
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p1["phase"], "testing");
+    assert_eq!(p1["progress_note"], "Running integration tests (3/4 passed)");
+    assert_eq!(p1["liveness"], "active");
+    assert!(p1["last_heartbeat"].as_str().is_some());
+    assert_eq!(p1["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["steps"][0]["id"], "s1");
+    assert_eq!(p1["steps"][1]["id"], "s2");
+
+    // Toggle s1 by id, toggle s2 by text, and merge commit/tests into evidence without losing branch/files_changed
+    let (st, p2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid1}/todos/1/progress"),
+        None,
+        Some(json!({
+            "steps": [
+                { "id": "s1", "done": true },
+                { "text": "playwright e2e", "done": true }
+            ],
+            "evidence": {
+                "commit": "668e7c98c",
+                "tests": "41/41 PASS",
+                "url": "http://127.0.0.1:47720/doc?p=test"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p2["steps"][0]["text"], "Schema migration");
+    assert_eq!(p2["steps"][0]["done"], true);
+    assert_eq!(p2["steps"][1]["text"], "Playwright E2E");
+    assert_eq!(p2["steps"][1]["done"], true);
+    assert_eq!(p2["evidence"]["branch"], "feat/tracking");
+    assert_eq!(p2["evidence"]["files_changed"], 5);
+    assert_eq!(p2["evidence"]["commit"], "668e7c98c");
+    assert_eq!(p2["evidence"]["tests"], "41/41 PASS");
+    assert_eq!(p2["evidence"]["url"], "http://127.0.0.1:47720/doc?p=test");
+
+    // Invalid liveness rejected with 400
+    let (st, bad_liv) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid1}/todos/1/progress"),
+        None,
+        Some(json!({ "liveness": "zombie" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_liv["error"], "invalid_liveness");
+
+    // Verify GET /api/v1/cross-view preserves tracking fields
+    let (st, cv) = send_json(&app, Method::GET, "/api/v1/cross-view", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cv_td1 = &cv["open_issues"][0]["todos"][0];
+    assert_eq!(cv_td1["phase"], "testing");
+    assert_eq!(cv_td1["evidence"]["commit"], "668e7c98c");
+    assert_eq!(cv_td1["steps"].as_array().unwrap().len(), 2);
+
+    // 2. GET /api/v1/tracking (default open, stale_sec=300)
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr["status_filter"], "open");
+    assert_eq!(tr["stale_sec"], 300);
+    assert_eq!(tr["issues"].as_array().unwrap().len(), 1);
+    let tr_iss = &tr["issues"][0];
+    assert_eq!(tr_iss["working_count"], 5); // 4 doing + 1 ask
+    assert_eq!(tr_iss["ask_count"], 1);
+    assert_eq!(tr_iss["remaining_count"], 1); // 1 todo
+    assert_eq!(tr_iss["done_count"], 1); // 1 done
+
+    // Verify reconciled liveness values on working todos
+    let working = tr_iss["working"].as_array().unwrap();
+    assert_eq!(working[0]["liveness"], "active"); // todo 1 fresh + active
+    assert_eq!(working[1]["liveness"], "stalled"); // todo 2 stale heartbeat + active agent
+    assert_eq!(working[2]["liveness"], "unreported_idle"); // todo 3 idle agent
+    assert_eq!(working[3]["liveness"], "unreported_idle"); // todo 4 missing agent
+    assert_eq!(working[4]["liveness"], "waiting_human"); // todo 5 ask
+
+    // Verify alerts
+    let stalled = tr["stalled_todos"].as_array().unwrap();
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["todo_n"], 2);
+    assert_eq!(stalled[0]["liveness"], "stalled");
+
+    let idle_alerts = tr["unreported_idle_todos"].as_array().unwrap();
+    assert_eq!(idle_alerts.len(), 2);
+    let idle_ns: Vec<i64> = idle_alerts
+        .iter()
+        .map(|a| a["todo_n"].as_i64().unwrap())
+        .collect();
+    assert_eq!(idle_ns, vec![3, 4]);
+
+    // Verify untracked_agents: ONLY herdr://wsl/t4 (active, non-root, zero doing/ask todos)
+    let untracked = tr["untracked_agents"].as_array().unwrap();
+    assert_eq!(untracked.len(), 1);
+    assert_eq!(untracked[0]["uri"], "herdr://wsl/t4");
+
+    // 3. GET /api/v1/tracking?status=all includes closed issue too
+    let (st, tr_all) = send_json(&app, Method::GET, "/api/v1/tracking?status=all", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr_all["status_filter"], "all");
+    assert_eq!(tr_all["issues"].as_array().unwrap().len(), 2);
+    assert_eq!(tr_all["summary"]["open_issues"], 1);
+
+    // Invalid status / stale_sec rejected
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/tracking?status=bogus", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=0", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. POST .../progress with state="done" marks completed and auto-closes single-todo issue
+    let (st, iss3) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({
+            "title": "Auto close via progress",
+            "todos": [{ "text": "Finish work", "agent": "herdr://wsl/t1", "state": "doing" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid3 = iss3["id"].as_i64().unwrap();
+
+    let (st, done_td) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid3}/todos/1/progress"),
+        None,
+        Some(json!({
+            "state": "done",
+            "summary": "Completed via progress endpoint",
+            "evidence": { "commit": "abc9999", "tests": "12/12 PASS" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done_td["status"], "closed");
+    assert_eq!(done_td["state"], "done");
+    assert_eq!(done_td["liveness"], "completed");
+    assert_eq!(done_td["summary"], "Completed via progress endpoint");
+    assert_eq!(done_td["evidence"]["commit"], "abc9999");
+}
+
+async fn read_sse_until(
+    body: Body,
+    predicate: impl Fn(&str) -> bool,
+    timeout_ms: u64,
+) -> String {
+    let mut stream = body.into_data_stream();
+    let mut buf = String::new();
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+    loop {
+        if predicate(&buf) {
+            return buf;
+        }
+        tokio::select! {
+            _ = &mut deadline => break,
+            chunk = stream.next() => match chunk {
+                Some(Ok(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                _ => break,
+            }
+        }
+    }
+    buf
+}
+
+#[tokio::test]
+async fn hub_api_sse_events_stream_live_replay_keepalive_resync_and_auth() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect_with_broadcast_capacity(
+        tmp.path().join("sse.db").to_str().unwrap(),
+        2,
+    )
+    .await
+    .unwrap();
+    let app = build_router_with_keepalive(
+        AppState {
+            db,
+            data_dir: tmp.path().display().to_string(),
+            token: Some("sse-secret".into()),
+            policy_dir: repo_policy_dir(),
+        },
+        Duration::from_millis(40),
+    );
+
+    // 1. Auth checks: missing/wrong rejected, Bearer header and ?token= query param accepted
+    let resp_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let resp_bad_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid cursor returns 400
+    let resp_bad_cursor = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=sse-secret&after_id=notanumber")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_cursor.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Live event delivery + keepalive comment via ?token= query param (EventSource compatible)
+    let live_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=sse-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_resp.status(), StatusCode::OK);
+    let ct = live_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"), "unexpected content-type: {ct}");
+
+    let live_body = live_resp.into_body();
+    let reader = tokio::spawn(async move {
+        read_sse_until(
+            live_body,
+            |s| s.contains("event: todo.progress") && s.contains(": keepalive"),
+            2000,
+        )
+        .await
+    });
+
+    // Give stream task a tick to start, then write issue + todo progress
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some("sse-secret"),
+        Some(json!({
+            "title": "SSE Live Test",
+            "todos": [{ "text": "Stream check", "state": "doing" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid = iss["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        Some("sse-secret"),
+        Some(json!({ "phase": "testing", "progress_note": "Checking SSE" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let live_text = reader.await.unwrap();
+    assert!(live_text.contains("event: issue.upsert"), "live SSE: {live_text}");
+    assert!(live_text.contains("event: todo.progress"), "live SSE: {live_text}");
+    assert!(live_text.contains("\"entity_type\":\"todo\""), "live SSE: {live_text}");
+    assert!(live_text.contains(&format!("\"entity_id\":\"{iid}/1\"")), "live SSE: {live_text}");
+    assert!(live_text.contains("id: 1"), "live SSE: {live_text}");
+    assert!(live_text.contains("id: 2"), "live SSE: {live_text}");
+    assert!(live_text.contains(": keepalive"), "live SSE missing keepalive: {live_text}");
+
+    // Add a 3rd event so we have ids 1, 2, 3
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some("sse-secret"),
+        Some(json!({ "uri": "herdr://wsl/t77", "role": "worker-mid", "status": "active" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. Last-Event-ID header replay (Bearer header auth)
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream")
+                .header("authorization", "Bearer sse-secret")
+                .header("last-event-id", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_text = read_sse_until(
+        replay_resp.into_body(),
+        |s| s.contains("event: agent.upsert"),
+        1000,
+    )
+    .await;
+    assert!(!replay_text.contains("event: issue.upsert"), "should not replay id=1: {replay_text}");
+    assert!(replay_text.contains("event: todo.progress"), "missing id=2: {replay_text}");
+    assert!(replay_text.contains("event: agent.upsert"), "missing id=3: {replay_text}");
+
+    // 4. after_id query param replay
+    let after_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=sse-secret&after_id=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_resp.status(), StatusCode::OK);
+    let after_text = read_sse_until(
+        after_resp.into_body(),
+        |s| s.contains("event: agent.upsert"),
+        1000,
+    )
+    .await;
+    assert!(!after_text.contains("event: todo.progress"), "should not replay id=2: {after_text}");
+    assert!(after_text.contains("event: agent.upsert"), "missing id=3: {after_text}");
+
+    // 5. Gap exceeded -> event: resync (3 events after 0 with limit=2)
+    let gap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=sse-secret&after_id=0&limit=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gap_resp.status(), StatusCode::OK);
+    let gap_text = read_sse_until(
+        gap_resp.into_body(),
+        |s| s.contains("event: resync"),
+        1000,
+    )
+    .await;
+    assert!(gap_text.contains("event: resync"), "gap SSE: {gap_text}");
+    assert!(gap_text.contains("\"reason\":\"gap_exceeded\""), "gap SSE: {gap_text}");
+
+    // 6. Receiver lag -> event: resync (broadcast capacity is 2; fire 5 writes before reading)
+    let lag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream?token=sse-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lag_resp.status(), StatusCode::OK);
+
+    // Send 5 rapid writes without consuming the SSE stream yet (overflows broadcast buffer of 2)
+    for i in 0..5 {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/issues/{iid}/todos/1/progress"),
+            Some("sse-secret"),
+            Some(json!({ "progress_note": format!("burst {i}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let lag_text = read_sse_until(
+        lag_resp.into_body(),
+        |s| s.contains("event: resync") && s.contains("\"reason\":\"lagged\""),
+        1500,
+    )
+    .await;
+    assert!(
+        lag_text.contains("event: resync") && lag_text.contains("\"reason\":\"lagged\""),
+        "expected lagged resync event, got: {lag_text}"
+    );
 }

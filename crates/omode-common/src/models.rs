@@ -160,6 +160,130 @@ pub struct HealthResponse {
     pub time: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoLiveness {
+    Active,
+    Stalled,
+    UnreportedIdle,
+    WaitingHuman,
+    Queued,
+    Completed,
+}
+
+impl TodoLiveness {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Stalled => "stalled",
+            Self::UnreportedIdle => "unreported_idle",
+            Self::WaitingHuman => "waiting_human",
+            Self::Queued => "queued",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CommonError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "stalled" => Ok(Self::Stalled),
+            "unreported_idle" => Ok(Self::UnreportedIdle),
+            "waiting_human" => Ok(Self::WaitingHuman),
+            "queued" => Ok(Self::Queued),
+            "completed" => Ok(Self::Completed),
+            _ => Err(CommonError::InvalidLiveness(raw.trim().to_string())),
+        }
+    }
+}
+
+impl std::fmt::Display for TodoLiveness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TodoLiveness {
+    type Err = CommonError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoStep {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoStepPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<String>,
+    #[serde(default, alias = "filesChanged", skip_serializing_if = "Option::is_none")]
+    pub files_changed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl TodoEvidence {
+    pub fn is_empty(&self) -> bool {
+        self.branch.is_none()
+            && self.commit.is_none()
+            && self.tests.is_none()
+            && self.files_changed.is_none()
+            && self.url.is_none()
+            && self.extra.is_empty()
+    }
+
+    pub fn merge(&mut self, patch: TodoEvidence) {
+        if patch.branch.is_some() {
+            self.branch = patch.branch.filter(|s| !s.trim().is_empty());
+        }
+        if patch.commit.is_some() {
+            self.commit = patch.commit.filter(|s| !s.trim().is_empty());
+        }
+        if patch.tests.is_some() {
+            self.tests = patch.tests.filter(|s| !s.trim().is_empty());
+        }
+        if patch.files_changed.is_some() {
+            self.files_changed = patch.files_changed;
+        }
+        if patch.url.is_some() {
+            self.url = patch.url.filter(|s| !s.trim().is_empty());
+        }
+        for (k, v) in patch.extra {
+            if v.is_null() {
+                self.extra.remove(&k);
+            } else {
+                self.extra.insert(k, v);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Todo {
@@ -180,6 +304,30 @@ pub struct Todo {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "progress_note",
+        alias = "progressNote",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<TodoStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<TodoEvidence>,
+    #[serde(
+        rename = "last_heartbeat",
+        alias = "lastHeartbeat",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_heartbeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<TodoLiveness>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -287,8 +435,99 @@ pub struct TodoInput {
     pub from: Option<String>,
     #[serde(default)]
     pub from_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "progress_note",
+        alias = "progressNote",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<TodoStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<TodoEvidence>,
+    #[serde(
+        rename = "last_heartbeat",
+        alias = "lastHeartbeat",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_heartbeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "progress_note",
+        alias = "progressNote",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<TodoStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<TodoEvidence>,
+    #[serde(
+        rename = "last_heartbeat",
+        alias = "lastHeartbeat",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_heartbeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TodoProgressRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(alias = "progressNote", default, skip_serializing_if = "Option::is_none")]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<TodoStepPatch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_steps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<TodoEvidence>,
+    #[serde(alias = "lastHeartbeat", default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -524,6 +763,17 @@ pub struct EventRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamEvent {
+    pub id: i64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportStats {
     pub issues: i64,
@@ -652,6 +902,74 @@ pub struct HandoffResponse {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackingSummary {
+    pub issues_total: usize,
+    pub open_issues: usize,
+    pub working_count: usize,
+    pub remaining_count: usize,
+    pub done_count: usize,
+    pub ask_count: usize,
+    pub stalled_count: usize,
+    pub unreported_idle_count: usize,
+    pub untracked_agents_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueTracking {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub created: String,
+    pub updated: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<String>,
+    pub working_count: usize,
+    pub remaining_count: usize,
+    pub done_count: usize,
+    pub ask_count: usize,
+    pub working: Vec<Todo>,
+    pub remaining: Vec<Todo>,
+    pub done: Vec<Todo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackingAlert {
+    pub kind: String,
+    pub issue_id: i64,
+    pub issue_title: String,
+    pub todo_n: i64,
+    pub todo_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_sec: Option<i64>,
+    pub liveness: TodoLiveness,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackingOverview {
+    pub status_filter: String,
+    pub stale_sec: i64,
+    pub summary: TrackingSummary,
+    pub issues: Vec<IssueTracking>,
+    pub stalled_todos: Vec<TrackingAlert>,
+    pub unreported_idle_todos: Vec<TrackingAlert>,
+    pub untracked_agents: Vec<RuntimeAgent>,
+    pub time: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +1065,101 @@ mod tests {
         assert_eq!(from_uri.uri, "paseo://wsl/a1");
 
         assert!(runtime_uri_from_address("paseo", "herdr://t1").is_err());
+    }
+
+    #[test]
+    fn todo_tracking_json_contract_matches_verbatim() {
+        let raw = serde_json::json!({
+            "n": 1,
+            "text": "task title",
+            "agent": "herdr://wsl/t12j",
+            "state": "doing",
+            "phase": "testing",
+            "progress_note": "Running Playwright E2E (3/4 passed)",
+            "steps": [
+                { "id": "s1", "text": "Schema migration", "done": true, "at": "2026-12-08T05:00:00.000Z" },
+                { "id": "s2", "text": "Playwright E2E", "done": false, "at": "2026-12-08T05:04:00.000Z" }
+            ],
+            "summary": "Merged 668e7c98c, live test+prod verified HTTP 200",
+            "evidence": {
+                "branch": "feat/x",
+                "commit": "668e7c98c",
+                "tests": "41/41 PASS",
+                "files_changed": 5,
+                "url": "http://127.0.0.1:47720/doc?p=test"
+            },
+            "last_heartbeat": "2026-12-08T05:05:10.000Z",
+            "liveness": "active"
+        });
+        let parsed: Todo = serde_json::from_value(raw).expect("parse contract todo");
+        assert_eq!(parsed.phase.as_deref(), Some("testing"));
+        assert_eq!(
+            parsed.progress_note.as_deref(),
+            Some("Running Playwright E2E (3/4 passed)")
+        );
+        assert_eq!(parsed.steps.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            parsed.evidence.as_ref().unwrap().files_changed,
+            Some(5)
+        );
+        assert_eq!(parsed.liveness, Some(TodoLiveness::Active));
+
+        let serialized = serde_json::to_value(&parsed).expect("serialize todo");
+        assert_eq!(serialized["progress_note"], "Running Playwright E2E (3/4 passed)");
+        assert_eq!(serialized["last_heartbeat"], "2026-12-08T05:05:10.000Z");
+        assert_eq!(serialized["evidence"]["files_changed"], 5);
+        assert_eq!(serialized["liveness"], "active");
+        assert!(serialized.get("progressNote").is_none());
+        assert!(serialized.get("lastHeartbeat").is_none());
+
+        // Minimal legacy todo without tracking fields omits all optional tracking keys
+        let legacy: Todo = serde_json::from_value(serde_json::json!({
+            "n": 2,
+            "text": "legacy",
+            "state": "todo",
+            "updated": "2026-12-08T00:00:00.000Z"
+        }))
+        .unwrap();
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        for key in [
+            "phase",
+            "progress_note",
+            "steps",
+            "summary",
+            "evidence",
+            "last_heartbeat",
+            "liveness",
+        ] {
+            assert!(legacy_json.get(key).is_none(), "unexpected key: {key}");
+        }
+
+        // Liveness validation
+        for valid in [
+            "active",
+            "stalled",
+            "unreported_idle",
+            "waiting_human",
+            "queued",
+            "completed",
+        ] {
+            assert_eq!(TodoLiveness::parse(valid).unwrap().as_str(), valid);
+        }
+        assert!(TodoLiveness::parse("unknown_state").is_err());
+
+        // Evidence merge preserves existing fields
+        let mut ev = TodoEvidence {
+            branch: Some("feat/x".into()),
+            files_changed: Some(3),
+            ..Default::default()
+        };
+        ev.merge(TodoEvidence {
+            commit: Some("abc1234".into()),
+            tests: Some("10/10 PASS".into()),
+            ..Default::default()
+        });
+        assert_eq!(ev.branch.as_deref(), Some("feat/x"));
+        assert_eq!(ev.files_changed, Some(3));
+        assert_eq!(ev.commit.as_deref(), Some("abc1234"));
+        assert_eq!(ev.tests.as_deref(), Some("10/10 PASS"));
     }
 }
