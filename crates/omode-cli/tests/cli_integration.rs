@@ -258,6 +258,8 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
                 "by": "t1",
                 "created": "2026-12-08T00:00:00.000Z",
                 "updated": "2026-12-08T00:10:00.000Z",
+                "allDone": false,
+                "customExtra": "preserved",
                 "todos": [
                     { "n": 1, "text": "Read state", "agent": "wsl/t2", "state": "done", "updated": "2026-12-08T00:05:00.000Z" },
                     { "n": 2, "text": "Verify export", "agent": "wsl/t2", "state": "doing", "updated": "2026-12-08T00:10:00.000Z" }
@@ -315,7 +317,10 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
             "on": true,
             "models": { "program": "grok" },
             "rules": { "claude": { "to": "grok" } },
-            "log": [{ "at": "2026-12-08T00:04:00.000Z", "from": "t1", "to": "t2", "kind": "claude", "model": "gemini-4-neon", "reason": "limit" }]
+            "log": [
+                { "at": "2026-12-08T00:04:00.000Z", "from": "t1", "to": "t2", "kind": "claude", "model": "gemini-4-neon", "reason": "limit" },
+                { "from": "t2", "to": "t3", "kind": "codex", "reason": "no-at-idempotency" }
+            ]
         })
         .to_string(),
     )
@@ -367,7 +372,7 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
     assert_eq!(c1.issues, 1);
     assert_eq!(c1.todos, 2);
     assert_eq!(c1.doc_answers, 1);
-    assert_eq!(c1.baton_log, 1);
+    assert_eq!(c1.baton_log, 2);
     assert_eq!(c1.inquiries_seen, 1);
 
     // 3. Verify
@@ -377,7 +382,7 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
     assert!(ver1.ok, "diffs: {:?}", ver1.diffs);
     assert_eq!(ver1.diff_count, Some(0));
 
-    // 4. Apply #2 (idempotent — zero duplicates)
+    // 4. Apply #2 (idempotent — zero duplicates, including baton entry without 'at')
     let app2 = run_migrate(MigrateMode::Apply, Some(sd_str), None, &hub_url, None)
         .await
         .unwrap();
@@ -388,10 +393,133 @@ async fn migrate_dry_run_apply_verify_and_idempotent_reapply() {
     assert_eq!(c2.questions, 1);
     assert_eq!(c2.docs, 1);
     assert_eq!(c2.doc_answers, 1);
-    assert_eq!(c2.baton_log, 1);
+    assert_eq!(c2.baton_log, 2);
     assert_eq!(c2.inquiries_seen, 1);
 
+    // P1-5 regression: HubClient percent-encodes '#3' and 'docs/MOCK-001.html'
+    let client = omode_cli::hub::HubClient::new(&hub_url, None).unwrap();
+    let got_issue = client.get_issue("#3").await.unwrap();
+    assert_eq!(got_issue["id"], 3);
+    assert_eq!(got_issue["customExtra"], "preserved");
+    let got_doc = client.get_doc("docs/MOCK-001.html").await.unwrap();
+    assert_eq!(got_doc["id"], "MOCK-001");
+
+    // P2-6 regression: empty state-dir must error
+    let empty_dir = TempDir::new().unwrap();
+    let err = run_migrate(
+        MigrateMode::DryRun,
+        Some(empty_dir.path().to_str().unwrap()),
+        None,
+        &hub_url,
+        None,
+    )
+    .await;
+    assert!(err.is_err());
+
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn sync_rejects_invalid_target_overrides_unknown_only_and_preserves_custom_paseo_profiles() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let herdr_roles = root.join("herdr-roles");
+    let paseo_cfg_path = root.join("paseo-config.json");
+    let backup_dir = root.join("backups");
+
+    // Seed Paseo config with a custom unmanaged profile
+    fs::write(
+        &paseo_cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "daemon": {
+                "agentProfiles": [
+                    { "id": "custom-user-profile", "name": "My Custom Profile", "provider": "codex", "model": "custom" }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Valid config preserves unmanaged custom Paseo profile
+    let cfg_ok = root.join("local-ok.json");
+    fs::write(
+        &cfg_ok,
+        serde_json::to_string_pretty(&json!({
+            "backupDir": backup_dir,
+            "targets": {
+                "paseo": {
+                    "enabled": true,
+                    "configs": [{ "host": "WSL", "configPath": paseo_cfg_path }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let only_paseo: HashSet<String> = ["paseo".to_string()].into_iter().collect();
+    let rep = run_sync(
+        &repo_root(),
+        Some(cfg_ok.to_str().unwrap()),
+        SyncMode::Apply,
+        Some(&only_paseo),
+    )
+    .await
+    .unwrap();
+    assert!(rep.ok);
+    let after_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(&paseo_cfg_path).unwrap()).unwrap();
+    let profiles = after_cfg["daemon"]["agentProfiles"].as_array().unwrap();
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p["id"] == "custom-user-profile" && p["name"] == "My Custom Profile"),
+        "custom unmanaged Paseo profile must be preserved"
+    );
+
+    // 2. Unknown --only adapter name must fail
+    let bad_only: HashSet<String> = ["nonexistent".to_string()].into_iter().collect();
+    assert!(
+        run_sync(
+            &repo_root(),
+            Some(cfg_ok.to_str().unwrap()),
+            SyncMode::DryRun,
+            Some(&bad_only),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Target-level roleOverrides violating Grok model invariant must fail
+    let cfg_bad = root.join("local-bad.json");
+    fs::write(
+        &cfg_bad,
+        serde_json::to_string_pretty(&json!({
+            "backupDir": backup_dir,
+            "targets": {
+                "herdr": {
+                    "enabled": true,
+                    "rolesDir": herdr_roles,
+                    "roleOverrides": {
+                        "lead": { "program": "grok", "model": "wrong-model", "effort": "high" }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let only_herdr: HashSet<String> = ["herdr".to_string()].into_iter().collect();
+    assert!(
+        run_sync(
+            &repo_root(),
+            Some(cfg_bad.to_str().unwrap()),
+            SyncMode::DryRun,
+            Some(&only_herdr),
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[test]
@@ -412,6 +540,9 @@ fn public_check_detects_all_secret_and_pii_categories() {
     )
     .unwrap();
     fs::write(dir.join("local.json"), "{}\n").unwrap();
+    fs::write(dir.join("dev.local.json"), "{}\n").unwrap();
+    fs::create_dir_all(dir.join("backups")).unwrap();
+    fs::write(dir.join("backups").join("old.json"), "{}\n").unwrap();
     fs::write(dir.join("sample.db"), "sqlite-placeholder\n").unwrap();
 
     let deny_file = dir.join("deny.txt");

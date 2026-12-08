@@ -13,7 +13,6 @@ use omode_common::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
@@ -53,7 +52,7 @@ impl IntoResponse for AppError {
                 tracing::error!(error = %other, "internal hub error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "internal_error", "message": other.to_string() })),
+                    Json(json!({ "error": "internal_error", "message": "Internal server error" })),
                 )
                     .into_response()
             }
@@ -137,7 +136,8 @@ async fn get_policy(
         return Err(HubError::not_found("policy_not_found", format!("Policy {name} not found")).into());
     }
     let file_path = state.policy_dir.join(format!("{name}.json"));
-    let raw = std::fs::read_to_string(&file_path)
+    let raw = tokio::fs::read_to_string(&file_path)
+        .await
         .map_err(|_| HubError::not_found("policy_not_found", format!("Policy {name} not found")))?;
     let val: Value = serde_json::from_str(&raw).map_err(HubError::Json)?;
     Ok(Json(val))
@@ -214,7 +214,7 @@ async fn upsert_todo_by_id(
 async fn update_todo(
     State(state): State<AppState>,
     Path((id, todo_id)): Path<(String, String)>,
-    Json(patch): Json<TodoInput>,
+    Json(patch): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     let td = state.db.update_todo(&id, &todo_id, patch).await?;
     Ok(Json(serde_json::to_value(td).map_err(HubError::Json)?))
@@ -442,7 +442,6 @@ pub fn build_router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
-        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

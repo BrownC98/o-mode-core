@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /build
 
-ENV CARGO_BUILD_JOBS=4
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # Cache dependency compilation
 COPY Cargo.toml Cargo.lock ./
@@ -17,7 +18,7 @@ RUN mkdir -p crates/omode-common/src crates/omode-hub/src crates/omode-hub/migra
     echo "fn main() {}" > crates/omode-hub/src/main.rs && \
     echo "pub fn _stub() {}" > crates/omode-cli/src/lib.rs && \
     echo "fn main() {}" > crates/omode-cli/src/main.rs && \
-    cargo build --release --bin omode-hub && \
+    cargo build --release --locked --bin omode-hub && \
     rm -rf crates/omode-common/src crates/omode-hub/src crates/omode-cli/src
 
 # Build real omode-hub binary
@@ -27,18 +28,19 @@ COPY crates/omode-hub/src crates/omode-hub/src
 COPY crates/omode-cli/src crates/omode-cli/src
 
 RUN touch crates/omode-common/src/lib.rs crates/omode-hub/src/lib.rs crates/omode-hub/src/main.rs && \
-    cargo build --release --bin omode-hub
+    cargo build --release --locked --bin omode-hub
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 WORKDIR /app
 
 RUN groupadd --gid 10001 --system omode && \
     useradd --uid 10001 --gid omode --system --no-create-home --shell /usr/sbin/nologin omode && \
     mkdir -p /data /app/policy && \
-    chown -R omode:omode /data /app
+    chown -R omode:omode /data
 
 COPY --from=builder /build/target/release/omode-hub /usr/local/bin/omode-hub
-COPY --chown=omode:omode policy /app/policy
+COPY --chown=root:root policy /app/policy
+RUN chmod -R a-w /app/policy
 
 ENV OMODE_HUB_HOST=0.0.0.0 \
     OMODE_HUB_PORT=47721 \

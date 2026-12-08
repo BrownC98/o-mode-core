@@ -129,7 +129,32 @@ fn val_bool_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
 }
 
 fn val_json(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key).map(|v| v.to_string())
+    obj.get(key).filter(|v| !v.is_null()).map(ToString::to_string)
+}
+
+fn validate_issue_status(status: &str) -> Result<(), HubError> {
+    if matches!(status, "open" | "closed") {
+        Ok(())
+    } else {
+        Err(HubError::bad_request(
+            "invalid_status",
+            format!("Invalid issue status: {status} (expected open or closed)"),
+        ))
+    }
+}
+
+fn validate_todo_state(state: &str) -> Result<(), HubError> {
+    if matches!(
+        state,
+        "todo" | "doing" | "done" | "ask" | "wait" | "blocked" | "dropped"
+    ) {
+        Ok(())
+    } else {
+        Err(HubError::bad_request(
+            "invalid_state",
+            format!("Invalid todo state: {state}"),
+        ))
+    }
 }
 
 fn default_baton_cfg() -> Map<String, Value> {
@@ -169,6 +194,13 @@ impl HubDb {
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>, HubError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(HubError::from)
     }
 
     pub async fn get_health(&self, data_dir: &str, auth_required: bool) -> Result<HealthResponse, HubError> {
@@ -231,14 +263,6 @@ impl HubDb {
         Ok(row.and_then(|(s,)| serde_json::from_str(&s).ok()))
     }
 
-    async fn get_meta(&self, key: &str) -> Result<Option<Value>, HubError> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT value_json FROM meta WHERE key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.and_then(|(s,)| serde_json::from_str(&s).ok()))
-    }
-
     async fn set_meta_tx(tx: &mut Transaction<'_, Sqlite>, key: &str, val: &Value) -> Result<(), HubError> {
         sqlx::query(
             "INSERT INTO meta (key, value_json, updated_at) VALUES (?, ?, ?)
@@ -283,14 +307,6 @@ impl HubDb {
         Ok((max_id + 1).max(from_meta))
     }
 
-    async fn next_id(&self, table: &str, meta_key: &str) -> Result<i64, HubError> {
-        let (max_id,): (i64,) = sqlx::query_as(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"))
-            .fetch_one(&self.pool)
-            .await?;
-        let from_meta = self.get_meta(meta_key).await?.and_then(|v| v.as_i64()).unwrap_or(1);
-        Ok((max_id + 1).max(from_meta))
-    }
-
     async fn bump_next_meta_tx(tx: &mut Transaction<'_, Sqlite>, meta_key: &str, used_id: i64) -> Result<(), HubError> {
         let cur = Self::get_meta_tx(tx, meta_key).await?.and_then(|v| v.as_i64()).unwrap_or(1);
         Self::set_meta_tx(tx, meta_key, &json!(cur.max(used_id + 1))).await
@@ -329,14 +345,21 @@ impl HubDb {
         tx: &mut Transaction<'_, Sqlite>,
         id: i64,
         obj: &Map<String, Value>,
-        fallback_ts: &str,
+        fallback_ts: Option<&str>,
         preserve_created: bool,
     ) -> Result<(), HubError> {
-        let created = val_str(obj, "created").unwrap_or_else(|| fallback_ts.to_string());
-        let updated = val_str(obj, "updated").unwrap_or_else(|| created.clone());
+        let fb = fallback_ts.unwrap_or("");
+        let created = val_str(obj, "created").unwrap_or_else(|| fb.to_string());
+        let updated = val_str(obj, "updated").unwrap_or_else(|| {
+            if fallback_ts.is_some() {
+                created.clone()
+            } else {
+                String::new()
+            }
+        });
         let status = val_str(obj, "status").unwrap_or_else(|| "open".into());
         let closed = val_str(obj, "closed")
-            .or_else(|| (!preserve_created && status == "closed").then(|| fallback_ts.to_string()));
+            .or_else(|| (!preserve_created && status == "closed").then(|| fallback_ts.map(str::to_string)).flatten());
         let sql = if preserve_created {
             "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at, closed_at, all_done, extra_json)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -372,8 +395,9 @@ impl HubDb {
         issue_id: i64,
         n: i64,
         obj: &Map<String, Value>,
-        fallback_ts: &str,
+        fallback_ts: Option<&str>,
     ) -> Result<(), HubError> {
+        let fb = fallback_ts.unwrap_or("");
         sqlx::query(
             "INSERT INTO todos (issue_id, n, text, agent, state, qid, dropped, from_agent, from_state, updated_at, extra_json)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -391,7 +415,7 @@ impl HubDb {
         .bind(val_bool_i64(obj, "dropped"))
         .bind(val_str(obj, "from"))
         .bind(val_str(obj, "fromState"))
-        .bind(val_str(obj, "updated").unwrap_or_else(|| fallback_ts.to_string()))
+        .bind(val_str(obj, "updated").unwrap_or_else(|| fb.to_string()))
         .bind(pick_extra(obj, TODO_KNOWN))
         .execute(&mut **tx)
         .await?;
@@ -402,8 +426,9 @@ impl HubDb {
         tx: &mut Transaction<'_, Sqlite>,
         id: i64,
         obj: &Map<String, Value>,
-        fallback_ts: &str,
+        fallback_ts: Option<&str>,
     ) -> Result<(), HubError> {
+        let fb = fallback_ts.unwrap_or("");
         sqlx::query(
             "INSERT INTO questions (
                id, status, ref, from_agent, text, opts_json, rec, parts_json,
@@ -432,7 +457,7 @@ impl HubDb {
         .bind(val_json(obj, "docs"))
         .bind(val_json(obj, "draftFiles"))
         .bind(val_json(obj, "answer"))
-        .bind(val_str(obj, "created").unwrap_or_else(|| fallback_ts.to_string()))
+        .bind(val_str(obj, "created").unwrap_or_else(|| fb.to_string()))
         .bind(val_str(obj, "answered"))
         .bind(pick_extra(obj, QUESTION_KNOWN))
         .execute(&mut **tx)
@@ -444,10 +469,17 @@ impl HubDb {
         tx: &mut Transaction<'_, Sqlite>,
         doc_path: &str,
         obj: &Map<String, Value>,
-        fallback_ts: &str,
+        fallback_ts: Option<&str>,
     ) -> Result<bool, HubError> {
-        let created = val_str(obj, "created").unwrap_or_else(|| fallback_ts.to_string());
-        let updated = val_str(obj, "updated").unwrap_or_else(|| created.clone());
+        let fb = fallback_ts.unwrap_or("");
+        let created = val_str(obj, "created").unwrap_or_else(|| fb.to_string());
+        let updated = val_str(obj, "updated").unwrap_or_else(|| {
+            if fallback_ts.is_some() {
+                created.clone()
+            } else {
+                String::new()
+            }
+        });
         let doc_id = val_str(obj, "id");
         sqlx::query(
             "INSERT INTO docs (
@@ -485,7 +517,7 @@ impl HubDb {
             && val_str(ans, "text").is_some_and(|s| !s.is_empty())
         {
             let (_, inserted) =
-                Self::insert_doc_answer_tx(tx, doc_path, doc_id.as_deref(), ans).await?;
+                Self::insert_doc_answer_tx(tx, doc_path, doc_id.as_deref(), ans, fallback_ts).await?;
             return Ok(inserted);
         }
         Ok(false)
@@ -494,18 +526,20 @@ impl HubDb {
     async fn upsert_baton_row_tx(
         tx: &mut Transaction<'_, Sqlite>,
         obj: &Map<String, Value>,
-        fallback_ts: &str,
+        fallback_ts: Option<&str>,
     ) -> Result<(SqliteRow, bool), HubError> {
-        let at = val_str(obj, "at").unwrap_or_else(|| fallback_ts.to_string());
+        let at = val_str(obj, "at").unwrap_or_else(|| fallback_ts.unwrap_or("").to_string());
         let from = val_str(obj, "from");
         let to = val_str(obj, "to");
         let kind = val_str(obj, "kind");
         let file = val_str(obj, "file");
         let reason = val_str(obj, "reason");
         let dedup_key = sha256_json(&json!([at, from, to, kind, file, reason]));
-        let (before,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM baton_log")
-            .fetch_one(&mut **tx)
-            .await?;
+        let existed: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM baton_log WHERE dedup_key = ? LIMIT 1")
+                .bind(&dedup_key)
+                .fetch_optional(&mut **tx)
+                .await?;
         sqlx::query(
             "INSERT INTO baton_log (at, from_agent, to_agent, kind, model, effort, reason, file, steps_json, extra_json, dedup_key)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -526,14 +560,11 @@ impl HubDb {
         .bind(&dedup_key)
         .execute(&mut **tx)
         .await?;
-        let (after,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM baton_log")
-            .fetch_one(&mut **tx)
-            .await?;
         let row = sqlx::query("SELECT * FROM baton_log WHERE dedup_key = ?")
             .bind(&dedup_key)
             .fetch_one(&mut **tx)
             .await?;
-        Ok((row, after > before))
+        Ok((row, existed.is_none()))
     }
 
     async fn upsert_inquiry_row_tx(
@@ -643,18 +674,21 @@ impl HubDb {
         Ok(())
     }
 
-    pub async fn list_issues(&self, status: Option<&str>) -> Result<IssuesList, HubError> {
+    async fn list_issues_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        status: Option<&str>,
+    ) -> Result<IssuesList, HubError> {
         let issue_rows = match status {
             Some(s) => sqlx::query("SELECT * FROM issues WHERE status = ? ORDER BY id ASC")
                 .bind(s)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **tx)
                 .await?,
             None => sqlx::query("SELECT * FROM issues ORDER BY id ASC")
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **tx)
                 .await?,
         };
         let todo_rows = sqlx::query("SELECT * FROM todos ORDER BY issue_id ASC, n ASC")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **tx)
             .await?;
         let mut todo_map: HashMap<i64, Vec<Todo>> = HashMap::new();
         for tr in &todo_rows {
@@ -664,25 +698,35 @@ impl HubDb {
             .iter()
             .map(|r| Self::row_to_issue(r, todo_map.remove(&r.get("id")).unwrap_or_default()))
             .collect();
-        Ok(IssuesList { next: self.next_id("issues", "issues_next").await?, items })
+        let next = Self::next_id_tx(tx, "issues", "issues_next").await?;
+        Ok(IssuesList { next, items })
+    }
+
+    pub async fn list_issues(&self, status: Option<&str>) -> Result<IssuesList, HubError> {
+        let mut tx = self.pool.begin().await?;
+        let list = Self::list_issues_tx(&mut tx, status).await?;
+        tx.commit().await?;
+        Ok(list)
     }
 
     pub async fn get_issue(&self, raw_id: &str) -> Result<Option<Issue>, HubError> {
         let id = parse_i64_id(raw_id, '#', "invalid_issue_id")?;
+        let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query("SELECT * FROM issues WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
         else {
             return Ok(None);
         };
         let todos = sqlx::query("SELECT * FROM todos WHERE issue_id = ? ORDER BY n ASC")
             .bind(id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
             .iter()
             .map(Self::row_to_todo)
             .collect();
+        tx.commit().await?;
         Ok(Some(Self::row_to_issue(&row, todos)))
     }
 
@@ -690,7 +734,15 @@ impl HubDb {
         if input.title.trim().is_empty() {
             return Err(HubError::bad_request("missing_title", "Issue title is required"));
         }
-        let mut tx = self.pool.begin().await?;
+        if let Some(ref st) = input.status {
+            validate_issue_status(st)?;
+        }
+        for td in &input.todos {
+            if let Some(ref st) = td.state {
+                validate_todo_state(st)?;
+            }
+        }
+        let mut tx = self.begin_write().await?;
         let id = match input.id {
             Some(v) if v > 0 => v,
             Some(_) => return Err(HubError::bad_request("invalid_issue_id", "Issue id must be positive")),
@@ -699,7 +751,7 @@ impl HubDb {
         let ts = now_iso();
         let val = serde_json::to_value(&input)?;
         let obj = val.as_object().cloned().unwrap_or_default();
-        Self::upsert_issue_row_tx(&mut tx, id, &obj, &ts, false).await?;
+        Self::upsert_issue_row_tx(&mut tx, id, &obj, Some(&ts), false).await?;
 
         for td in &input.todos {
             let n = match td.n {
@@ -713,7 +765,10 @@ impl HubDb {
                 }
             };
             let td_val = serde_json::to_value(td)?;
-            Self::upsert_todo_row_tx(&mut tx, id, n, td_val.as_object().unwrap(), &ts).await?;
+            Self::upsert_todo_row_tx(&mut tx, id, n, td_val.as_object().unwrap(), Some(&ts)).await?;
+        }
+        if !input.todos.is_empty() {
+            Self::settle_issue_tx(&mut tx, id).await?;
         }
         Self::log_event_tx(
             &mut tx,
@@ -732,7 +787,15 @@ impl HubDb {
 
     pub async fn update_issue(&self, raw_id: &str, patch: UpdateIssueRequest) -> Result<Issue, HubError> {
         let id = parse_i64_id(raw_id, '#', "invalid_issue_id")?;
-        let mut tx = self.pool.begin().await?;
+        if let Some(ref st) = patch.status {
+            validate_issue_status(st)?;
+        }
+        if let Some(ref title) = patch.title
+            && title.trim().is_empty()
+        {
+            return Err(HubError::bad_request("missing_title", "Issue title cannot be empty"));
+        }
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query("SELECT * FROM issues WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -788,7 +851,10 @@ impl HubDb {
         if input.text.as_deref().unwrap_or("").trim().is_empty() {
             return Err(HubError::bad_request("missing_text", "Todo text is required"));
         }
-        let mut tx = self.pool.begin().await?;
+        if let Some(ref st) = input.state {
+            validate_todo_state(st)?;
+        }
+        let mut tx = self.begin_write().await?;
         if sqlx::query_as::<_, (i64,)>("SELECT id FROM issues WHERE id = ?")
             .bind(issue_id)
             .fetch_optional(&mut *tx)
@@ -810,7 +876,7 @@ impl HubDb {
         };
         let ts = input.updated.clone().unwrap_or_else(now_iso);
         let val = serde_json::to_value(&input)?;
-        Self::upsert_todo_row_tx(&mut tx, issue_id, n, val.as_object().unwrap(), &ts).await?;
+        Self::upsert_todo_row_tx(&mut tx, issue_id, n, val.as_object().unwrap(), Some(&ts)).await?;
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
             .bind(&ts)
             .bind(issue_id)
@@ -840,10 +906,21 @@ impl HubDb {
         Ok(TodoWithIssue { issue: issue_id, status, todo })
     }
 
-    pub async fn update_todo(&self, raw_issue: &str, raw_todo: &str, patch: TodoInput) -> Result<TodoWithIssue, HubError> {
+    pub async fn update_todo(&self, raw_issue: &str, raw_todo: &str, patch: Value) -> Result<TodoWithIssue, HubError> {
         let issue_id = parse_i64_id(raw_issue, '#', "invalid_issue_id")?;
         let todo_n = parse_i64_id(raw_todo, '#', "invalid_todo_id")?;
-        let mut tx = self.pool.begin().await?;
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
+        if let Some(v) = obj.get("text")
+            && v.as_str().map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err(HubError::bad_request("missing_text", "Todo text cannot be empty"));
+        }
+        if let Some(st) = val_str(obj, "state") {
+            validate_todo_state(&st)?;
+        }
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
             .bind(issue_id)
             .bind(todo_n)
@@ -852,19 +929,64 @@ impl HubDb {
             .ok_or_else(|| HubError::not_found("todo_not_found", format!("Todo #{issue_id}/{todo_n} not found")))?;
 
         let ts = now_iso();
-        let next_agent: Option<String> = patch.agent.clone().or_else(|| existing.get("agent"));
+        let next_text: String = if obj.contains_key("text") {
+            val_str(obj, "text").unwrap_or_default()
+        } else {
+            existing.get("text")
+        };
+        let next_agent: Option<String> = if obj.contains_key("agent") {
+            val_str(obj, "agent")
+        } else {
+            existing.get("agent")
+        };
+        let next_state: String = if obj.contains_key("state") {
+            val_str(obj, "state").unwrap_or_else(|| existing.get("state"))
+        } else {
+            existing.get("state")
+        };
+        let next_qid: Option<i64> = if obj.contains_key("qid") {
+            val_i64(obj, "qid")
+        } else {
+            existing.get("qid")
+        };
+        let next_dropped: Option<i64> = if obj.contains_key("dropped") {
+            val_bool_i64(obj, "dropped")
+        } else {
+            existing.get("dropped")
+        };
+        let next_from: Option<String> = if obj.contains_key("from") {
+            val_str(obj, "from")
+        } else {
+            existing.get("from_agent")
+        };
+        let next_from_state: Option<String> = if obj.contains_key("fromState") {
+            val_str(obj, "fromState")
+        } else {
+            existing.get("from_state")
+        };
+        let mut extra = parse_extra_map(existing.get("extra_json"));
+        for (k, v) in obj {
+            if !TODO_KNOWN.contains(&k.as_str()) {
+                if v.is_null() {
+                    extra.remove(k);
+                } else {
+                    extra.insert(k.clone(), v.clone());
+                }
+            }
+        }
         sqlx::query(
-            "UPDATE todos SET text = ?, agent = ?, state = ?, qid = ?, dropped = ?, from_agent = ?, from_state = ?, updated_at = ?
+            "UPDATE todos SET text = ?, agent = ?, state = ?, qid = ?, dropped = ?, from_agent = ?, from_state = ?, updated_at = ?, extra_json = ?
              WHERE issue_id = ? AND n = ?",
         )
-        .bind(patch.text.clone().unwrap_or_else(|| existing.get("text")))
+        .bind(&next_text)
         .bind(&next_agent)
-        .bind(patch.state.clone().unwrap_or_else(|| existing.get("state")))
-        .bind(patch.qid.or_else(|| existing.get("qid")))
-        .bind(patch.dropped.map(i64::from).or_else(|| existing.get("dropped")))
-        .bind(patch.from.clone().or_else(|| existing.get("from_agent")))
-        .bind(patch.from_state.clone().or_else(|| existing.get("from_state")))
+        .bind(&next_state)
+        .bind(next_qid)
+        .bind(next_dropped)
+        .bind(&next_from)
+        .bind(&next_from_state)
         .bind(&ts)
+        .bind(map_to_extra_json(&extra))
         .bind(issue_id)
         .bind(todo_n)
         .execute(&mut *tx)
@@ -881,7 +1003,7 @@ impl HubDb {
             Some("todo"),
             Some(&format!("{issue_id}/{todo_n}")),
             next_agent.as_deref(),
-            serde_json::to_value(&patch).ok(),
+            Some(patch),
         )
         .await?;
         let row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
@@ -900,7 +1022,7 @@ impl HubDb {
     pub async fn delete_todo(&self, raw_issue: &str, raw_todo: &str) -> Result<Value, HubError> {
         let issue_id = parse_i64_id(raw_issue, '#', "invalid_issue_id")?;
         let todo_n = parse_i64_id(raw_todo, '#', "invalid_todo_id")?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let res = sqlx::query("DELETE FROM todos WHERE issue_id = ? AND n = ?")
             .bind(issue_id)
             .bind(todo_n)
@@ -944,20 +1066,31 @@ impl HubDb {
         }
     }
 
-    pub async fn list_questions(&self, status: Option<&str>) -> Result<QuestionsList, HubError> {
+    async fn list_questions_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        status: Option<&str>,
+    ) -> Result<QuestionsList, HubError> {
         let rows = match status {
             Some(s) => sqlx::query("SELECT * FROM questions WHERE status = ? ORDER BY id ASC")
                 .bind(s)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **tx)
                 .await?,
             None => sqlx::query("SELECT * FROM questions ORDER BY id ASC")
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **tx)
                 .await?,
         };
+        let next = Self::next_id_tx(tx, "questions", "questions_next").await?;
         Ok(QuestionsList {
-            next: self.next_id("questions", "questions_next").await?,
+            next,
             items: rows.iter().map(Self::row_to_question).collect(),
         })
+    }
+
+    pub async fn list_questions(&self, status: Option<&str>) -> Result<QuestionsList, HubError> {
+        let mut tx = self.pool.begin().await?;
+        let list = Self::list_questions_tx(&mut tx, status).await?;
+        tx.commit().await?;
+        Ok(list)
     }
 
     pub async fn get_question(&self, raw_id: &str) -> Result<Option<Question>, HubError> {
@@ -977,7 +1110,7 @@ impl HubDb {
         if !has_text && !has_parts {
             return Err(HubError::bad_request("missing_text", "Question text or parts is required"));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let id = match obj.get("id") {
             Some(Value::Number(n)) => n.as_i64().filter(|&v| v > 0)
                 .ok_or_else(|| HubError::bad_request("invalid_question_id", "Question id must be positive"))?,
@@ -985,7 +1118,7 @@ impl HubDb {
             _ => Self::next_id_tx(&mut tx, "questions", "questions_next").await?,
         };
         let ts = now_iso();
-        Self::upsert_question_row_tx(&mut tx, id, obj, &ts).await?;
+        Self::upsert_question_row_tx(&mut tx, id, obj, Some(&ts)).await?;
         Self::log_event_tx(
             &mut tx,
             "question.upsert",
@@ -1005,7 +1138,7 @@ impl HubDb {
         let id = parse_i64_id(raw_id, 'Q', "invalid_question_id")?;
         let obj = input.as_object().ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
         let force = obj.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let (status,) = sqlx::query_as::<_, (String,)>("SELECT status FROM questions WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -1074,51 +1207,66 @@ impl HubDb {
         }
     }
 
-    async fn find_doc_row(&self, id_or_path: &str) -> Result<Option<SqliteRow>, HubError> {
+    async fn find_doc_row_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        id_or_path: &str,
+    ) -> Result<Option<SqliteRow>, HubError> {
         let key = normalize_doc_path(id_or_path);
         if let Some(r) = sqlx::query("SELECT * FROM docs WHERE path = ?")
             .bind(&key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut **tx)
             .await?
         {
             return Ok(Some(r));
         }
         Ok(sqlx::query("SELECT * FROM docs WHERE doc_id = ? ORDER BY updated_at DESC LIMIT 1")
             .bind(id_or_path)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut **tx)
             .await?)
     }
 
-    pub async fn list_docs(&self) -> Result<DocsList, HubError> {
+    async fn list_docs_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<DocsList, HubError> {
         let rows = sqlx::query("SELECT * FROM docs ORDER BY created_at ASC, path ASC")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **tx)
             .await?;
         Ok(DocsList { items: rows.iter().map(Self::row_to_doc).collect() })
     }
 
+    pub async fn list_docs(&self) -> Result<DocsList, HubError> {
+        let mut tx = self.pool.begin().await?;
+        let list = Self::list_docs_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(list)
+    }
+
     pub async fn get_doc(&self, id_or_path: &str) -> Result<Option<DocDetail>, HubError> {
-        let Some(row) = self.find_doc_row(id_or_path).await? else { return Ok(None); };
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = Self::find_doc_row_tx(&mut tx, id_or_path).await? else { return Ok(None); };
         let doc = Self::row_to_doc(&row);
         let answers = sqlx::query("SELECT * FROM doc_answers WHERE doc_path = ? ORDER BY id ASC")
             .bind(&doc.path)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
             .iter()
             .map(Self::row_to_doc_answer)
             .collect();
+        tx.commit().await?;
         Ok(Some(DocDetail { doc, answers }))
     }
 
     pub async fn list_doc_answers(&self, id_or_path: &str) -> Result<Vec<DocAnswer>, HubError> {
-        let Some(row) = self.find_doc_row(id_or_path).await? else { return Ok(Vec::new()); };
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = Self::find_doc_row_tx(&mut tx, id_or_path).await? else { return Ok(Vec::new()); };
         let path: String = row.get("path");
-        Ok(sqlx::query("SELECT * FROM doc_answers WHERE doc_path = ? ORDER BY id ASC")
+        let answers = sqlx::query("SELECT * FROM doc_answers WHERE doc_path = ? ORDER BY id ASC")
             .bind(&path)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
             .iter()
             .map(Self::row_to_doc_answer)
-            .collect())
+            .collect();
+        tx.commit().await?;
+        Ok(answers)
     }
 
     async fn insert_doc_answer_tx(
@@ -1126,8 +1274,9 @@ impl HubDb {
         doc_path: &str,
         doc_id: Option<&str>,
         answer: &Map<String, Value>,
+        fallback_ts: Option<&str>,
     ) -> Result<(DocAnswer, bool), HubError> {
-        let answered_at = val_str(answer, "at").unwrap_or_else(now_iso);
+        let answered_at = val_str(answer, "at").unwrap_or_else(|| fallback_ts.unwrap_or("").to_string());
         let to_agent = val_str(answer, "to");
         let text = val_str(answer, "text").unwrap_or_default();
         let dedup_key = sha256_json(&json!([doc_path, answered_at, to_agent, text]));
@@ -1157,7 +1306,10 @@ impl HubDb {
             .or_else(|| val_str(obj, "id"))
             .ok_or_else(|| HubError::bad_request("missing_path", "Doc path or id is required"))?;
         let doc_path = normalize_doc_path(&raw_path);
-        let mut tx = self.pool.begin().await?;
+        if doc_path.trim().is_empty() {
+            return Err(HubError::bad_request("missing_path", "Doc path cannot be empty"));
+        }
+        let mut tx = self.begin_write().await?;
         let mut merged = match sqlx::query("SELECT * FROM docs WHERE path = ?")
             .bind(&doc_path)
             .fetch_optional(&mut *tx)
@@ -1174,7 +1326,7 @@ impl HubDb {
         if !obj.contains_key("updated") {
             merged.insert("updated".into(), Value::String(ts.clone()));
         }
-        Self::upsert_doc_row_tx(&mut tx, &doc_path, &merged, &ts).await?;
+        Self::upsert_doc_row_tx(&mut tx, &doc_path, &merged, Some(&ts)).await?;
         Self::log_event_tx(
             &mut tx,
             "doc.upsert",
@@ -1198,8 +1350,8 @@ impl HubDb {
         if text.trim().is_empty() {
             return Err(HubError::bad_request("missing_text", "Answer text is required"));
         }
-        let existing = self
-            .find_doc_row(id_or_path)
+        let mut tx = self.begin_write().await?;
+        let existing = Self::find_doc_row_tx(&mut tx, id_or_path)
             .await?
             .ok_or_else(|| HubError::not_found("doc_not_found", format!("Doc not found: {id_or_path}")))?;
         let doc_path: String = existing.get("path");
@@ -1207,19 +1359,20 @@ impl HubDb {
         let to = val_str(obj, "to").or_else(|| existing.get("owner"));
         let by = val_str(obj, "by");
 
+        let ts = now_iso();
         let mut last_answer = Map::new();
-        last_answer.insert("at".into(), Value::String(val_str(obj, "at").unwrap_or_else(now_iso)));
+        last_answer.insert("at".into(), Value::String(val_str(obj, "at").unwrap_or_else(|| ts.clone())));
         last_answer.insert("to".into(), to.clone().map(Value::String).unwrap_or(Value::Null));
         last_answer.insert("text".into(), Value::String(text));
         if let Some(ref b) = by {
             last_answer.insert("by".into(), Value::String(b.clone()));
         }
 
-        let mut tx = self.pool.begin().await?;
-        let (inserted, _) = Self::insert_doc_answer_tx(&mut tx, &doc_path, doc_id.as_deref(), &last_answer).await?;
+        let (inserted, _) =
+            Self::insert_doc_answer_tx(&mut tx, &doc_path, doc_id.as_deref(), &last_answer, Some(&ts)).await?;
         sqlx::query("UPDATE docs SET last_answer_json = ?, updated_at = ? WHERE path = ?")
             .bind(Value::Object(last_answer).to_string())
-            .bind(now_iso())
+            .bind(&ts)
             .bind(&doc_path)
             .execute(&mut *tx)
             .await?;
@@ -1247,21 +1400,22 @@ impl HubDb {
     }
 
     pub async fn list_baton(&self) -> Result<Value, HubError> {
-        let mut cfg = self
-            .get_meta("baton_config")
+        let mut tx = self.pool.begin().await?;
+        let mut cfg = Self::get_meta_tx(&mut tx, "baton_config")
             .await?
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_else(default_baton_cfg);
         let rows = sqlx::query("SELECT * FROM baton_log ORDER BY id ASC")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         cfg.insert("log".into(), serde_json::to_value(rows.iter().map(|r| Self::row_to_baton(r, true)).collect::<Vec<_>>())?);
         Ok(Value::Object(cfg))
     }
 
     pub async fn add_baton_entry(&self, input: Value) -> Result<Value, HubError> {
         let obj = input.as_object().ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if obj.contains_key("on") || obj.contains_key("rules") || obj.contains_key("models") {
             let mut cfg = Self::get_meta_tx(&mut tx, "baton_config")
                 .await?
@@ -1281,7 +1435,7 @@ impl HubDb {
             }
         }
         let ts = now_iso();
-        let (row, _) = Self::upsert_baton_row_tx(&mut tx, obj, &ts).await?;
+        let (row, _) = Self::upsert_baton_row_tx(&mut tx, obj, Some(&ts)).await?;
         let id: i64 = row.get("id");
         Self::log_event_tx(
             &mut tx,
@@ -1298,7 +1452,7 @@ impl HubDb {
 
     pub async fn delete_baton_entry(&self, raw_id: &str) -> Result<Value, HubError> {
         let id = parse_i64_id(raw_id, '#', "invalid_baton_id")?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if sqlx::query("DELETE FROM baton_log WHERE id = ?").bind(id).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("baton_not_found", format!("Baton log #{id} not found")));
         }
@@ -1326,10 +1480,12 @@ impl HubDb {
     }
 
     pub async fn list_inquiries(&self) -> Result<InquiriesList, HubError> {
-        let config = self.get_meta("inquiry_config").await?.unwrap_or_else(|| json!({}));
+        let mut tx = self.pool.begin().await?;
+        let config = Self::get_meta_tx(&mut tx, "inquiry_config").await?.unwrap_or_else(|| json!({}));
         let rows = sqlx::query("SELECT * FROM inquiries_seen ORDER BY iid ASC")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         let mut seen = BTreeMap::new();
         let mut items = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -1346,7 +1502,7 @@ impl HubDb {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| HubError::bad_request("missing_iid", "Inquiry iid is required"))?;
         let ts = now_iso();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         Self::upsert_inquiry_row_tx(&mut tx, &iid, obj, Some(ts.clone()), &ts).await?;
         Self::log_event_tx(
             &mut tx,
@@ -1367,7 +1523,7 @@ impl HubDb {
 
     pub async fn delete_inquiry(&self, iid: &str) -> Result<Value, HubError> {
         let key = iid.trim();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if sqlx::query("DELETE FROM inquiries_seen WHERE iid = ?").bind(key).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("inquiry_not_found", format!("Inquiry {key} not found")));
         }
@@ -1427,9 +1583,28 @@ impl HubDb {
                 .map_err(|e| HubError::bad_request("invalid_runtime_uri", e.to_string()))?;
         }
         let ts = now_iso();
-        let status = input.status.unwrap_or_else(|| "active".into());
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query("SELECT * FROM runtime_agents WHERE uri = ?")
+            .bind(&parsed.uri)
+            .fetch_optional(&mut *tx)
+            .await?
+            .as_ref()
+            .map(Self::row_to_agent);
+
+        let address = input.address.or_else(|| existing.as_ref().and_then(|e| e.address.clone()));
+        let role = input.role.or_else(|| existing.as_ref().and_then(|e| e.role.clone()));
+        let program = input.program.or_else(|| existing.as_ref().and_then(|e| e.program.clone()));
+        let model = input.model.or_else(|| existing.as_ref().and_then(|e| e.model.clone()));
+        let effort = input.effort.or_else(|| existing.as_ref().and_then(|e| e.effort.clone()));
+        let status = input
+            .status
+            .or_else(|| existing.as_ref().and_then(|e| e.status.clone()))
+            .unwrap_or_else(|| "active".into());
+        let parent_uri = input.parent_uri.or_else(|| existing.as_ref().and_then(|e| e.parent_uri.clone()));
+        let project = input.project.or_else(|| existing.as_ref().and_then(|e| e.project.clone()));
+        let meta = input.meta.or_else(|| existing.as_ref().and_then(|e| e.meta.clone()));
         let seen_at = input.seen_at.unwrap_or_else(|| ts.clone());
-        let mut tx = self.pool.begin().await?;
+
         sqlx::query(
             "INSERT INTO runtime_agents (
                uri, runtime, address, role, program, model, effort, status,
@@ -1443,15 +1618,15 @@ impl HubDb {
         )
         .bind(&parsed.uri)
         .bind(&parsed.runtime)
-        .bind(&input.address)
-        .bind(&input.role)
-        .bind(&input.program)
-        .bind(&input.model)
-        .bind(&input.effort)
+        .bind(&address)
+        .bind(&role)
+        .bind(&program)
+        .bind(&model)
+        .bind(&effort)
         .bind(&status)
-        .bind(&input.parent_uri)
-        .bind(&input.project)
-        .bind(input.meta.as_ref().map(ToString::to_string))
+        .bind(&parent_uri)
+        .bind(&project)
+        .bind(meta.as_ref().map(ToString::to_string))
         .bind(&seen_at)
         .bind(&ts)
         .bind(&ts)
@@ -1463,7 +1638,7 @@ impl HubDb {
             Some("agent"),
             Some(&parsed.uri),
             Some(&parsed.uri),
-            Some(json!({ "runtime": parsed.runtime, "role": input.role, "status": status })),
+            Some(json!({ "runtime": parsed.runtime, "role": role, "status": status })),
         )
         .await?;
         let row = sqlx::query("SELECT * FROM runtime_agents WHERE uri = ?")
@@ -1476,7 +1651,7 @@ impl HubDb {
 
     pub async fn delete_agent(&self, uri: &str) -> Result<Value, HubError> {
         let key = uri.trim();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if sqlx::query("DELETE FROM runtime_agents WHERE uri = ?").bind(key).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("agent_not_found", format!("Runtime agent not found: {key}")));
         }
@@ -1488,7 +1663,7 @@ impl HubDb {
     // ---------- Lossless Idempotent Herdr .state Import / Export ----------
 
     pub async fn import_herdr_state(&self, payload: HerdrStateSnapshot) -> Result<ImportResponse, HubError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut imported = ImportStats::default();
         let ts = now_iso();
 
@@ -1499,11 +1674,11 @@ impl HubDb {
             }
             for it in doc.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
                 let Some(id) = val_i64(it, "id") else { continue; };
-                Self::upsert_issue_row_tx(&mut tx, id, it, &ts, true).await?;
+                Self::upsert_issue_row_tx(&mut tx, id, it, None, true).await?;
                 imported.issues += 1;
                 for td in it.get("todos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
                     let Some(n) = val_i64(td, "n") else { continue; };
-                    Self::upsert_todo_row_tx(&mut tx, id, n, td, &ts).await?;
+                    Self::upsert_todo_row_tx(&mut tx, id, n, td, None).await?;
                     imported.todos += 1;
                 }
             }
@@ -1516,7 +1691,7 @@ impl HubDb {
             }
             for q in doc.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
                 let Some(id) = val_i64(q, "id") else { continue; };
-                Self::upsert_question_row_tx(&mut tx, id, q, &ts).await?;
+                Self::upsert_question_row_tx(&mut tx, id, q, None).await?;
                 imported.questions += 1;
             }
         }
@@ -1524,7 +1699,7 @@ impl HubDb {
         if let Some(doc) = payload.docs.as_ref().and_then(Value::as_object) {
             for d in doc.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
                 let Some(raw_path) = val_str(d, "path").or_else(|| val_str(d, "id")) else { continue; };
-                let inserted_ans = Self::upsert_doc_row_tx(&mut tx, &normalize_doc_path(&raw_path), d, &ts).await?;
+                let inserted_ans = Self::upsert_doc_row_tx(&mut tx, &normalize_doc_path(&raw_path), d, None).await?;
                 imported.docs += 1;
                 if inserted_ans {
                     imported.doc_answers += 1;
@@ -1537,7 +1712,7 @@ impl HubDb {
             let log = cfg.remove("log");
             Self::set_meta_tx(&mut tx, "baton_config", &Value::Object(cfg)).await?;
             for entry in log.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
-                let (_, inserted) = Self::upsert_baton_row_tx(&mut tx, entry, &ts).await?;
+                let (_, inserted) = Self::upsert_baton_row_tx(&mut tx, entry, None).await?;
                 if inserted {
                     imported.baton_log += 1;
                 }
@@ -1562,26 +1737,31 @@ impl HubDb {
     }
 
     pub async fn export_herdr_state(&self) -> Result<HerdrStateSnapshot, HubError> {
-        let mut baton_cfg = self
-            .get_meta("baton_config")
+        let mut tx = self.pool.begin().await?;
+        let mut baton_cfg = Self::get_meta_tx(&mut tx, "baton_config")
             .await?
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_else(default_baton_cfg);
-        let baton_rows = sqlx::query("SELECT * FROM baton_log ORDER BY id ASC").fetch_all(&self.pool).await?;
+        let baton_rows = sqlx::query("SELECT * FROM baton_log ORDER BY id ASC").fetch_all(&mut *tx).await?;
         baton_cfg.insert("log".into(), serde_json::to_value(baton_rows.iter().map(|r| Self::row_to_baton(r, false)).collect::<Vec<_>>())?);
 
-        let mut inquiry_cfg = self.get_meta("inquiry_config").await?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        let inquiry_rows = sqlx::query("SELECT * FROM inquiries_seen ORDER BY iid ASC").fetch_all(&self.pool).await?;
+        let mut inquiry_cfg = Self::get_meta_tx(&mut tx, "inquiry_config").await?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let inquiry_rows = sqlx::query("SELECT * FROM inquiries_seen ORDER BY iid ASC").fetch_all(&mut *tx).await?;
         let mut seen = Map::new();
         for r in &inquiry_rows {
             seen.insert(r.get("iid"), serde_json::to_value(Self::row_to_inquiry(r, false))?);
         }
         inquiry_cfg.insert("seen".into(), Value::Object(seen));
 
+        let issues = Self::list_issues_tx(&mut tx, None).await?;
+        let questions = Self::list_questions_tx(&mut tx, None).await?;
+        let docs = Self::list_docs_tx(&mut tx).await?;
+        tx.commit().await?;
+
         Ok(HerdrStateSnapshot {
-            issues: Some(serde_json::to_value(self.list_issues(None).await?)?),
-            questions: Some(serde_json::to_value(self.list_questions(None).await?)?),
-            docs: Some(serde_json::to_value(self.list_docs().await?)?),
+            issues: Some(serde_json::to_value(issues)?),
+            questions: Some(serde_json::to_value(questions)?),
+            docs: Some(serde_json::to_value(docs)?),
             baton: Some(Value::Object(baton_cfg)),
             inquiry_intake: Some(Value::Object(inquiry_cfg)),
         })

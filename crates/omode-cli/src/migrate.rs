@@ -112,6 +112,12 @@ pub fn read_herdr_state_dir(state_dir: &Path) -> Result<(Vec<String>, HerdrState
             }
         }
     }
+    if files.is_empty() {
+        bail!(
+            "No recognized Herdr state JSON files found in {}",
+            state_dir.display()
+        );
+    }
     Ok((files, snapshot))
 }
 
@@ -195,10 +201,63 @@ fn canonicalize(val: &Value) -> Value {
     }
 }
 
+fn val_i64(obj: &Value, key: &str) -> Option<i64> {
+    obj.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
 fn field_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
     let va = a.unwrap_or(&Value::Null);
     let vb = b.unwrap_or(&Value::Null);
     canonicalize(va) == canonicalize(vb)
+}
+
+fn str_or_null_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let norm = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => Value::String(String::new()),
+        Some(other) => canonicalize(other),
+    };
+    norm(a) == norm(b)
+}
+
+fn compare_all_object_fields(
+    label: &str,
+    src: &Value,
+    exp: &Value,
+    skip_keys: &[&str],
+    nullable_str_keys: &[&str],
+    diffs: &mut Vec<String>,
+) {
+    let (Some(sm), Some(em)) = (src.as_object(), exp.as_object()) else {
+        if canonicalize(src) != canonicalize(exp) {
+            diffs.push(format!("{label} mismatch"));
+        }
+        return;
+    };
+    let mut keys: Vec<&str> = sm.keys().map(String::as_str).collect();
+    for k in em.keys() {
+        if !sm.contains_key(k) {
+            keys.push(k.as_str());
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    for k in keys {
+        if skip_keys.contains(&k) {
+            continue;
+        }
+        let eq = if nullable_str_keys.contains(&k) {
+            str_or_null_eq(sm.get(k), em.get(k))
+        } else {
+            field_eq(sm.get(k), em.get(k))
+        };
+        if !eq {
+            diffs.push(format!("{label}.{k} mismatch"));
+        }
+    }
 }
 
 pub fn verify_herdr_state(
@@ -214,6 +273,7 @@ pub fn verify_herdr_state(
         ("todos", src_counts.todos, exp_counts.todos),
         ("questions", src_counts.questions, exp_counts.questions),
         ("docs", src_counts.docs, exp_counts.docs),
+        ("doc_answers", src_counts.doc_answers, exp_counts.doc_answers),
         ("baton_log", src_counts.baton_log, exp_counts.baton_log),
         (
             "inquiries_seen",
@@ -227,6 +287,19 @@ pub fn verify_herdr_state(
     }
 
     // Issues + TODOs
+    if let Some(src_issues_doc) = &source.issues
+        && let Some(src_next) = val_i64(src_issues_doc, "next")
+    {
+        let exp_next = exported
+            .issues
+            .as_ref()
+            .and_then(|v| val_i64(v, "next"));
+        if exp_next != Some(src_next) {
+            diffs.push(format!(
+                "issues.next mismatch: source={src_next} hub={exp_next:?}"
+            ));
+        }
+    }
     let exp_issues: HashMap<i64, &Value> = exported
         .issues
         .as_ref()
@@ -234,7 +307,7 @@ pub fn verify_herdr_state(
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter_map(|i| i.get("id").and_then(|v| v.as_i64()).map(|id| (id, i)))
+        .filter_map(|i| val_i64(i, "id").map(|id| (id, i)))
         .collect();
     if let Some(items) = source
         .issues
@@ -243,16 +316,21 @@ pub fn verify_herdr_state(
         .and_then(|v| v.as_array())
     {
         for s in items {
-            let id = s.get("id").and_then(|v| v.as_i64()).unwrap_or_default();
+            let Some(id) = val_i64(s, "id") else {
+                continue;
+            };
             let Some(&e) = exp_issues.get(&id) else {
                 diffs.push(format!("issue #{id} missing in hub export"));
                 continue;
             };
-            for field in ["title", "status", "by", "created", "updated", "closed"] {
-                if !field_eq(s.get(field), e.get(field)) {
-                    diffs.push(format!("issue #{id}.{field} mismatch"));
-                }
-            }
+            compare_all_object_fields(
+                &format!("issue #{id}"),
+                s,
+                e,
+                &["id", "todos"],
+                &["created", "updated"],
+                &mut diffs,
+            );
             let s_todos = s
                 .get("todos")
                 .and_then(|v| v.as_array())
@@ -272,33 +350,42 @@ pub fn verify_herdr_state(
             }
             let e_todo_map: HashMap<i64, &Value> = e_todos
                 .iter()
-                .filter_map(|t| t.get("n").and_then(|v| v.as_i64()).map(|n| (n, t)))
+                .filter_map(|t| val_i64(t, "n").map(|n| (n, t)))
                 .collect();
             for st in s_todos {
-                let n = st.get("n").and_then(|v| v.as_i64()).unwrap_or_default();
+                let Some(n) = val_i64(st, "n") else {
+                    continue;
+                };
                 let Some(&et) = e_todo_map.get(&n) else {
                     diffs.push(format!("issue #{id} todo #{n} missing in hub export"));
                     continue;
                 };
-                for field in [
-                    "text",
-                    "agent",
-                    "state",
-                    "qid",
-                    "dropped",
-                    "from",
-                    "fromState",
-                    "updated",
-                ] {
-                    if !field_eq(st.get(field), et.get(field)) {
-                        diffs.push(format!("issue #{id} todo #{n}.{field} mismatch"));
-                    }
-                }
+                compare_all_object_fields(
+                    &format!("issue #{id} todo #{n}"),
+                    st,
+                    et,
+                    &["n"],
+                    &["updated"],
+                    &mut diffs,
+                );
             }
         }
     }
 
     // Questions
+    if let Some(src_q_doc) = &source.questions
+        && let Some(src_next) = val_i64(src_q_doc, "next")
+    {
+        let exp_next = exported
+            .questions
+            .as_ref()
+            .and_then(|v| val_i64(v, "next"));
+        if exp_next != Some(src_next) {
+            diffs.push(format!(
+                "questions.next mismatch: source={src_next} hub={exp_next:?}"
+            ));
+        }
+    }
     let exp_qs: HashMap<i64, &Value> = exported
         .questions
         .as_ref()
@@ -306,7 +393,7 @@ pub fn verify_herdr_state(
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter_map(|q| q.get("id").and_then(|v| v.as_i64()).map(|id| (id, q)))
+        .filter_map(|q| val_i64(q, "id").map(|id| (id, q)))
         .collect();
     if let Some(items) = source
         .questions
@@ -315,19 +402,21 @@ pub fn verify_herdr_state(
         .and_then(|v| v.as_array())
     {
         for s in items {
-            let id = s.get("id").and_then(|v| v.as_i64()).unwrap_or_default();
+            let Some(id) = val_i64(s, "id") else {
+                continue;
+            };
             let Some(&e) = exp_qs.get(&id) else {
                 diffs.push(format!("question Q{id} missing in hub export"));
                 continue;
             };
-            for field in [
-                "status", "ref", "from", "text", "rec", "issue", "todo", "doc", "created",
-                "answered", "opts", "parts", "docs", "answer",
-            ] {
-                if !field_eq(s.get(field), e.get(field)) {
-                    diffs.push(format!("question Q{id}.{field} mismatch"));
-                }
-            }
+            compare_all_object_fields(
+                &format!("question Q{id}"),
+                s,
+                e,
+                &["id"],
+                &["created"],
+                &mut diffs,
+            );
         }
     }
 
@@ -362,54 +451,34 @@ pub fn verify_herdr_state(
                 diffs.push(format!("doc {p} missing in hub export"));
                 continue;
             };
-            for field in [
-                "id",
-                "kind",
-                "title",
-                "state",
-                "version",
-                "author",
-                "owner",
-                "project",
-                "created",
-                "updated",
-                "open",
-                "checked",
-                "lastAnswer",
-            ] {
-                if !field_eq(s.get(field), e.get(field)) {
-                    diffs.push(format!("doc {p}.{field} mismatch"));
-                }
-            }
+            compare_all_object_fields(
+                &format!("doc {p}"),
+                s,
+                e,
+                &["path"],
+                &["created", "updated"],
+                &mut diffs,
+            );
         }
     }
 
-    // Baton
+    // Baton (config keys + log entries)
     if let Some(src_b) = &source.baton {
-        let exp_b = exported.baton.as_ref();
-        if src_b.get("on").and_then(|v| v.as_bool()).unwrap_or(false)
-            != exp_b
-                .and_then(|b| b.get("on"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        {
-            diffs.push("baton.on mismatch".into());
-        }
-        if !field_eq(src_b.get("rules"), exp_b.and_then(|b| b.get("rules"))) {
-            diffs.push("baton.rules mismatch".into());
-        }
+        let exp_b = exported.baton.as_ref().unwrap_or(&Value::Null);
+        compare_all_object_fields("baton", src_b, exp_b, &["log"], &[], &mut diffs);
         let log_key = |x: &Value| {
             format!(
-                "{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}",
                 x.get("at").and_then(|v| v.as_str()).unwrap_or(""),
                 x.get("from").and_then(|v| v.as_str()).unwrap_or(""),
                 x.get("to").and_then(|v| v.as_str()).unwrap_or(""),
                 x.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
                 x.get("file").and_then(|v| v.as_str()).unwrap_or(""),
+                x.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
             )
         };
         let exp_log: HashMap<String, &Value> = exp_b
-            .and_then(|b| b.get("log"))
+            .get("log")
             .and_then(|v| v.as_array())
             .into_iter()
             .flatten()
@@ -422,46 +491,44 @@ pub fn verify_herdr_state(
                     diffs.push(format!("baton log entry missing: {k}"));
                     continue;
                 };
-                for field in ["model", "effort", "reason", "steps"] {
-                    if !field_eq(s.get(field), e.get(field)) {
-                        diffs.push(format!("baton log {k}.{field} mismatch"));
-                    }
-                }
+                compare_all_object_fields(
+                    &format!("baton log {k}"),
+                    s,
+                    e,
+                    &[],
+                    &["at"],
+                    &mut diffs,
+                );
             }
         }
     }
 
-    // Inquiries Seen
-    if let Some(src_seen) = source
-        .inquiry_intake
-        .as_ref()
-        .and_then(|v| v.get("seen"))
-        .and_then(|v| v.as_object())
-    {
-        let exp_seen = exported
-            .inquiry_intake
-            .as_ref()
-            .and_then(|v| v.get("seen"))
-            .and_then(|v| v.as_object());
-        for (iid, s) in src_seen {
-            let Some(e) = exp_seen.and_then(|m| m.get(iid)) else {
-                diffs.push(format!("inquiry seen {iid} missing in hub export"));
-                continue;
-            };
-            for field in [
-                "status",
-                "reason",
-                "at",
-                "oIssue",
-                "terminal",
-                "title",
-                "url",
-                "labels",
-                "attachments",
-            ] {
-                if !field_eq(s.get(field), e.get(field)) {
-                    diffs.push(format!("inquiry seen {iid}.{field} mismatch"));
-                }
+    // Inquiries (config keys + seen entries)
+    if let Some(src_intake) = &source.inquiry_intake {
+        let exp_intake = exported.inquiry_intake.as_ref().unwrap_or(&Value::Null);
+        compare_all_object_fields(
+            "inquiryIntake",
+            src_intake,
+            exp_intake,
+            &["seen"],
+            &[],
+            &mut diffs,
+        );
+        if let Some(src_seen) = src_intake.get("seen").and_then(|v| v.as_object()) {
+            let exp_seen = exp_intake.get("seen").and_then(|v| v.as_object());
+            for (iid, s) in src_seen {
+                let Some(e) = exp_seen.and_then(|m| m.get(iid)) else {
+                    diffs.push(format!("inquiry seen {iid} missing in hub export"));
+                    continue;
+                };
+                compare_all_object_fields(
+                    &format!("inquiry seen {iid}"),
+                    s,
+                    e,
+                    &[],
+                    &[],
+                    &mut diffs,
+                );
             }
         }
     }

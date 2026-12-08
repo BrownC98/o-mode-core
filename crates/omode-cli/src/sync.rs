@@ -3,12 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use omode_common::{
-    BatonPolicy, HerdrTarget, LoadedPolicy, LoomTarget, OrcaTarget, PaseoTarget, RoleOverride,
-    atomic_write_file, backup_file, expand_home, load_local_config, load_policy,
+    BatonPolicy, HerdrTarget, LoadedPolicy, LoomTarget, OrcaTarget, PaseoTarget, Role,
+    RoleOverride, atomic_write_file, backup_file, expand_home, load_local_config, load_policy,
     normalize_newlines, normalize_program, read_json_file, render_role_frontmatter, timestamp_id,
+    validate_role_invariants,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -41,8 +42,7 @@ enum OpAction {
     },
     LoomSqlite {
         db_path: PathBuf,
-        before_settings: Value,
-        after_settings: Value,
+        desired_roles: Value,
     },
 }
 
@@ -130,6 +130,8 @@ fn plan_herdr(policy: &LoadedPolicy, target: &HerdrTarget) -> Result<Vec<Planned
                 apply_role_override(&mut role, ov);
             }
             role.program = normalize_program(&role.program);
+            validate_role_invariants(&role.key, &role.program, &role.model, &role.effort)
+                .map_err(|e| anyhow::anyhow!("herdr target override policy violation: {e}"))?;
             let file_path = roles_dir.join(format!("{}.md", role.key));
             ops.push(plan_file_write(
                 "herdr",
@@ -202,92 +204,108 @@ fn apply_role_override(role: &mut omode_common::Role, ov: &RoleOverride) {
     }
 }
 
+struct ResolvedPaseoRole {
+    provider: String,
+    model: String,
+    effort: String,
+    mode_id: String,
+    options: Option<Map<String, Value>>,
+}
+
+fn resolve_paseo_role(role: &Role, ov: Option<&RoleOverride>) -> Result<ResolvedPaseoRole> {
+    let raw_provider = ov
+        .and_then(|o| o.provider.as_deref().or(o.program.as_deref()))
+        .unwrap_or(&role.program);
+    let provider = normalize_program(raw_provider);
+    let model = ov
+        .and_then(|o| o.model.as_deref())
+        .unwrap_or(&role.model)
+        .to_string();
+    let effort = ov
+        .and_then(|o| o.thinking_option_id.as_deref().or(o.effort.as_deref()))
+        .unwrap_or(&role.effort)
+        .to_string();
+    validate_role_invariants(&role.key, &provider, &model, &effort)
+        .map_err(|e| anyhow::anyhow!("paseo target override policy violation: {e}"))?;
+    let mode_id = ov
+        .and_then(|o| o.mode_id.clone())
+        .or_else(|| role.paseo.mode_id.clone())
+        .unwrap_or_else(|| match provider.as_str() {
+            "grok" => "agent".into(),
+            "codex" => "full-access".into(),
+            _ => "bypassPermissions".into(),
+        });
+    let options = ov.and_then(|o| o.options.clone()).or_else(|| {
+        role.paseo
+            .options
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .cloned()
+    });
+    Ok(ResolvedPaseoRole {
+        provider,
+        model,
+        effort,
+        mode_id,
+        options,
+    })
+}
+
 fn build_paseo_profiles(
     policy: &LoadedPolicy,
     existing_profiles: &[Value],
     role_overrides: &HashMap<String, RoleOverride>,
-) -> Vec<Value> {
+) -> Result<Vec<Value>> {
     let by_name: HashMap<&str, &Value> = existing_profiles
         .iter()
         .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(|n| (n, p)))
         .collect();
 
-    policy
-        .roles
-        .iter()
-        .map(|role| {
-            let existing = by_name.get(role.name.as_str()).copied();
-            let ov = role_overrides.get(&role.key);
-            let raw_provider = ov
-                .and_then(|o| o.provider.as_deref())
-                .unwrap_or(&role.program);
-            let provider = normalize_program(raw_provider);
-            let model = ov
-                .and_then(|o| o.model.as_deref())
-                .unwrap_or(&role.model)
-                .to_string();
-            let mode_id = ov
-                .and_then(|o| o.mode_id.clone())
-                .or_else(|| role.paseo.mode_id.clone())
-                .unwrap_or_else(|| match provider.as_str() {
-                    "grok" => "agent".into(),
-                    "codex" => "full-access".into(),
-                    _ => "bypassPermissions".into(),
-                });
-            let thinking_option_id = ov
-                .and_then(|o| o.thinking_option_id.clone())
-                .or_else(|| (!role.effort.is_empty()).then(|| role.effort.clone()));
-            let options = ov.and_then(|o| o.options.clone()).or_else(|| {
-                role.paseo
-                    .options
-                    .as_ref()
-                    .filter(|m| !m.is_empty())
-                    .cloned()
+    let mut out = Vec::with_capacity(policy.roles.len());
+    for role in &policy.roles {
+        let existing = by_name.get(role.name.as_str()).copied();
+        let ov = role_overrides.get(&role.key);
+        let resolved = resolve_paseo_role(role, ov)?;
+        let ids = existing
+            .and_then(|e| e.get("ids"))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "WIN": format!("role-{}", role.key),
+                    "WSL": format!("role-{}", role.key),
+                })
             });
-            let ids = existing
-                .and_then(|e| e.get("ids"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    json!({
-                        "WIN": format!("role-{}", role.key),
-                        "WSL": format!("role-{}", role.key),
-                    })
-                });
-            let model_wsl = ov
-                .and_then(|o| o.model_wsl.clone())
-                .or_else(|| {
-                    existing
-                        .and_then(|e| e.get("modelWSL"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                });
+        let model_wsl = ov.and_then(|o| o.model_wsl.clone()).or_else(|| {
+            existing
+                .and_then(|e| e.get("modelWSL"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
 
-            let mut entry = Map::new();
-            entry.insert("name".into(), json!(role.name));
-            entry.insert("provider".into(), json!(provider));
-            if !model.is_empty() {
-                entry.insert("model".into(), json!(model));
-            }
-            if !mode_id.is_empty() {
-                entry.insert("modeId".into(), json!(mode_id));
-            }
-            if let Some(t) = thinking_option_id
-                && !t.is_empty()
-            {
-                entry.insert("thinkingOptionId".into(), json!(t));
-            }
-            if let Some(opts) = options {
-                entry.insert("options".into(), Value::Object(opts));
-            }
-            entry.insert("ids".into(), ids);
-            if let Some(mw) = model_wsl
-                && !mw.is_empty()
-            {
-                entry.insert("modelWSL".into(), json!(mw));
-            }
-            Value::Object(entry)
-        })
-        .collect()
+        let mut entry = Map::new();
+        entry.insert("name".into(), json!(role.name));
+        entry.insert("provider".into(), json!(resolved.provider));
+        if !resolved.model.is_empty() {
+            entry.insert("model".into(), json!(resolved.model));
+        }
+        if !resolved.mode_id.is_empty() {
+            entry.insert("modeId".into(), json!(resolved.mode_id));
+        }
+        if !resolved.effort.is_empty() {
+            entry.insert("thinkingOptionId".into(), json!(resolved.effort));
+        }
+        if let Some(opts) = resolved.options {
+            entry.insert("options".into(), Value::Object(opts));
+        }
+        entry.insert("ids".into(), ids);
+        if let Some(mw) = model_wsl
+            && !mw.is_empty()
+        {
+            entry.insert("modelWSL".into(), json!(mw));
+        }
+        out.push(Value::Object(entry));
+    }
+    Ok(out)
 }
 
 fn build_host_profiles(
@@ -395,6 +413,29 @@ fn build_host_profiles(
         result.push(Value::Object(target_obj));
     }
 
+    // Preserve unmanaged user-defined custom daemon profiles
+    let managed_ids: HashSet<String> = result
+        .iter()
+        .filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    let managed_names: HashSet<String> = result
+        .iter()
+        .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for existing in existing_daemon_profiles {
+        let id_managed = existing
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| managed_ids.contains(id));
+        let name_managed = existing
+            .get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|name| managed_names.contains(name));
+        if !id_managed && !name_managed {
+            result.push(existing.clone());
+        }
+    }
+
     result
 }
 
@@ -418,7 +459,7 @@ fn plan_paseo(policy: &LoadedPolicy, target: &PaseoTarget) -> Result<Vec<Planned
         }
     }
 
-    let profiles = build_paseo_profiles(policy, &existing_profiles, &target.role_overrides);
+    let profiles = build_paseo_profiles(policy, &existing_profiles, &target.role_overrides)?;
     let switch_template = existing_baton
         .get("switchTemplate")
         .and_then(|v| v.as_str())
@@ -464,22 +505,10 @@ fn plan_paseo(policy: &LoadedPolicy, target: &PaseoTarget) -> Result<Vec<Planned
         let roles_dir = pdir.join("agent").join("roles");
         for base_role in &policy.roles {
             let mut role = base_role.clone();
-            if let Some(ov) = target.role_overrides.get(&base_role.key) {
-                let raw_prog = ov
-                    .provider
-                    .as_deref()
-                    .or(ov.program.as_deref())
-                    .unwrap_or(&base_role.program);
-                role.program = normalize_program(raw_prog);
-                if let Some(m) = &ov.model {
-                    role.model = m.clone();
-                }
-                if let Some(e) = ov.thinking_option_id.as_ref().or(ov.effort.as_ref()) {
-                    role.effort = e.clone();
-                }
-            } else {
-                role.program = normalize_program(&role.program);
-            }
+            let resolved = resolve_paseo_role(base_role, target.role_overrides.get(&base_role.key))?;
+            role.program = resolved.provider;
+            role.model = resolved.model;
+            role.effort = resolved.effort;
             ops.push(plan_file_write(
                 "paseo",
                 roles_dir.join(format!("{}.md", role.key)),
@@ -672,10 +701,6 @@ async fn plan_loom(policy: &LoadedPolicy, target: &LoomTarget) -> Result<Vec<Pla
     };
     let current_settings: Value = serde_json::from_str(&raw_value)?;
     let changed = current_settings.get("roles") != Some(&desired_roles);
-    let mut next_settings = current_settings.clone();
-    if let Some(obj) = next_settings.as_object_mut() {
-        obj.insert("roles".into(), desired_roles);
-    }
 
     Ok(vec![PlannedOp {
         adapter: "loom",
@@ -685,16 +710,31 @@ async fn plan_loom(policy: &LoadedPolicy, target: &LoomTarget) -> Result<Vec<Pla
         changed,
         action: OpAction::LoomSqlite {
             db_path,
-            before_settings: current_settings,
-            after_settings: next_settings,
+            desired_roles,
         },
     }])
+}
+
+fn ts_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn render_orca_jobs_ts(
     policy: &LoadedPolicy,
     role_overrides: &HashMap<String, RoleOverride>,
-) -> String {
+) -> Result<String> {
     let mut lines = vec![
         "// Generated by o-mode-core (omode-sync). Edit policy/roles.json or ~/.o-mode/local.json instead.".to_string(),
         "import { readFileSync } from 'node:fs';".to_string(),
@@ -717,13 +757,18 @@ fn render_orca_jobs_ts(
         let effort = ov
             .and_then(|o| o.effort.as_deref())
             .unwrap_or(&base.effort);
+        validate_role_invariants(key, &program, model, effort)
+            .map_err(|e| anyhow::anyhow!("orca target override policy violation: {e}"))?;
         let formatted_key = if key.contains('-') {
-            format!("'{key}'")
+            ts_single_quote(key)
         } else {
             key.to_string()
         };
         lines.push(format!(
-            "  {formatted_key}: {{ program: '{program}', model: '{model}', effort: '{effort}' }},"
+            "  {formatted_key}: {{ program: {}, model: {}, effort: {} }},",
+            ts_single_quote(&program),
+            ts_single_quote(model),
+            ts_single_quote(effort),
         ));
     }
     lines.push("};".into());
@@ -735,7 +780,7 @@ fn render_orca_jobs_ts(
     );
     lines.push("}".into());
     lines.push(String::new());
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 fn plan_orca(policy: &LoadedPolicy, target: &OrcaTarget) -> Result<Vec<PlannedOp>> {
@@ -753,7 +798,7 @@ fn plan_orca(policy: &LoadedPolicy, target: &OrcaTarget) -> Result<Vec<PlannedOp
     ops.push(plan_file_write(
         "orca",
         plugin_dir.join("src").join("jobs.ts"),
-        render_orca_jobs_ts(policy, &target.role_overrides),
+        render_orca_jobs_ts(policy, &target.role_overrides)?,
         "orca src/jobs.ts".into(),
     )?);
 
@@ -804,6 +849,15 @@ pub async fn run_sync(
     mode: SyncMode,
     only: Option<&HashSet<String>>,
 ) -> Result<SyncReport> {
+    if let Some(set) = only {
+        for name in set {
+            if !matches!(name.as_str(), "herdr" | "paseo" | "loom" | "orca") {
+                bail!(
+                    "Unknown --only adapter '{name}' (valid values: herdr, paseo, loom, orca)"
+                );
+            }
+        }
+    }
     let (resolved_cfg, local_cfg) = load_local_config(config_path)?;
     let policy = load_policy(repo_root, &local_cfg)?;
     let allow = |name: &str| only.is_none_or(|set| set.contains(name));
@@ -856,14 +910,8 @@ pub async fn run_sync(
                 }
                 OpAction::LoomSqlite {
                     db_path,
-                    before_settings,
-                    after_settings,
+                    desired_roles,
                 } => {
-                    if let Some(ref b_root) = backup_root {
-                        backed_up = Some(backup_file(db_path, b_root)?.display().to_string());
-                        let snap_path = b_root.join("loom-settings-before.json");
-                        atomic_write_file(&snap_path, &pretty_json_nl(before_settings)?)?;
-                    }
                     let opts = SqliteConnectOptions::new()
                         .filename(db_path)
                         .busy_timeout(Duration::from_secs(5));
@@ -871,9 +919,41 @@ pub async fn run_sync(
                         .max_connections(1)
                         .connect_with(opts)
                         .await?;
-                    let mut tx = pool.begin().await?;
+                    if let Some(ref b_root) = backup_root {
+                        let raw = db_path.to_string_lossy();
+                        let safe_rel = raw.trim_start_matches('/').replace([':', '\\'], "_");
+                        let dest = b_root.join(safe_rel);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        if dest.exists() {
+                            let _ = fs::remove_file(&dest);
+                        }
+                        sqlx::query("VACUUM INTO ?")
+                            .bind(dest.to_string_lossy().as_ref())
+                            .execute(&pool)
+                            .await?;
+                        backed_up = Some(dest.display().to_string());
+                    }
+                    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                    let row: Option<(String,)> =
+                        sqlx::query_as("SELECT value FROM settings WHERE id = 1")
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    let Some((raw_value,)) = row else {
+                        bail!("loom.db settings[id=1] disappeared before update");
+                    };
+                    let current_settings: Value = serde_json::from_str(&raw_value)?;
+                    if let Some(ref b_root) = backup_root {
+                        let snap_path = b_root.join("loom-settings-before.json");
+                        atomic_write_file(&snap_path, &pretty_json_nl(&current_settings)?)?;
+                    }
+                    let mut next_settings = current_settings;
+                    if let Some(obj) = next_settings.as_object_mut() {
+                        obj.insert("roles".into(), desired_roles.clone());
+                    }
                     sqlx::query("UPDATE settings SET value = ? WHERE id = 1")
-                        .bind(serde_json::to_string(after_settings)?)
+                        .bind(serde_json::to_string(&next_settings)?)
                         .execute(&mut *tx)
                         .await?;
                     tx.commit().await?;

@@ -138,8 +138,10 @@ fn build_content_rules(extra_terms: &[String]) -> Vec<ContentRule> {
 fn forbidden_filename_rules() -> Vec<Regex> {
     vec![
         RegexBuilder::new(r"(^|/)\.state/").case_insensitive(true).build().unwrap(),
+        RegexBuilder::new(r"(^|/)backups/").case_insensitive(true).build().unwrap(),
         RegexBuilder::new(r"\.db(?:-wal|-shm)?$").case_insensitive(true).build().unwrap(),
         RegexBuilder::new(r"(^|/)local\.json$").case_insensitive(true).build().unwrap(),
+        RegexBuilder::new(r"\.local\.json$").case_insensitive(true).build().unwrap(),
         RegexBuilder::new(r"(^|/)\.env(?:\..+)?$").case_insensitive(true).build().unwrap(),
         RegexBuilder::new(r"\.(?:pem|key|p12|pfx)$").case_insensitive(true).build().unwrap(),
     ]

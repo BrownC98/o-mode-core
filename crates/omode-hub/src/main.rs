@@ -80,10 +80,23 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| format!("{}/omode-hub.db", data_dir.trim_end_matches('/')));
     let token = std::env::var("OMODE_HUB_TOKEN")
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let allow_unauth_non_loopback = std::env::var("OMODE_HUB_ALLOW_UNAUTH_NON_LOOPBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let policy_dir = std::env::var("OMODE_POLICY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("policy"));
+
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    if !addr.ip().is_loopback() && token.is_none() && !allow_unauth_non_loopback {
+        anyhow::bail!(
+            "Refusing to bind unauthenticated omode-hub to non-loopback address {addr}. \
+             Set OMODE_HUB_TOKEN, bind to 127.0.0.1, or set OMODE_HUB_ALLOW_UNAUTH_NON_LOOPBACK=1 \
+             when protected by a host loopback port mapping."
+        );
+    }
 
     let db = HubDb::connect(&db_path).await?;
     let health = db.get_health(&data_dir, token.is_some()).await?;
@@ -94,14 +107,21 @@ async fn main() -> anyhow::Result<()> {
         policy_dir,
     };
 
-    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    let auth_mode = if token.is_some() {
+        "bearer"
+    } else if addr.ip().is_loopback() {
+        "loopback"
+    } else {
+        "unauth-non-loopback"
+    };
+
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(
         %addr,
         db = %db_path,
         journal_mode = %health.journal_mode,
         schema = health.schema_version,
-        auth = if token.is_some() { "bearer" } else { "loopback" },
+        auth = auth_mode,
         "omode-hub listening"
     );
 

@@ -318,3 +318,112 @@ async fn hub_api_bearer_token_auth_keeps_health_open() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(issues["items"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn hub_api_concurrent_wal_writes_and_cors_hardening() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("concurrent.db");
+    let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: dir.path().display().to_string(),
+        token: None,
+        policy_dir: repo_policy_dir(),
+    });
+
+    // P0 regression: 16 concurrent POST /api/v1/issues must ALL succeed with BEGIN IMMEDIATE (0 SQLITE_BUSY)
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            send_json(
+                &app_clone,
+                Method::POST,
+                "/api/v1/issues",
+                None,
+                Some(json!({ "title": format!("Concurrent issue {i}"), "by": "worker" })),
+            )
+            .await
+        }));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for h in handles {
+        let (st, body) = h.await.unwrap();
+        assert_eq!(st, StatusCode::CREATED, "unexpected status: {body}");
+        ids.insert(body["id"].as_i64().unwrap());
+    }
+    assert_eq!(ids.len(), 16);
+
+    // P1-1 regression: cross-origin preflight must NOT receive access-control-allow-origin
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/api/v1/export/herdr-state")
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert!(
+        resp.headers().get("access-control-allow-origin").is_none(),
+        "permissive CORS must not be enabled"
+    );
+
+    // P2-2 regressions: partial agent upsert preserves fields; update_todo clears null & rejects invalid state
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        None,
+        Some(json!({ "uri": "herdr://t99", "role": "reviewer", "program": "grok", "status": "active" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, ag) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        None,
+        Some(json!({ "uri": "herdr://t99", "status": "idle" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ag["role"], "reviewer");
+    assert_eq!(ag["program"], "grok");
+    assert_eq!(ag["status"], "idle");
+
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({
+            "title": "Auto settle check",
+            "todos": [{ "text": "already done", "state": "done", "agent": "t1" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(iss["status"], "closed");
+
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/issues/{}/todos/1", iss["id"].as_i64().unwrap()),
+        None,
+        Some(json!({ "state": "bogus_state" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, cleared) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/issues/{}/todos/1", iss["id"].as_i64().unwrap()),
+        None,
+        Some(json!({ "agent": null, "customMeta": "keep" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cleared.get("agent").is_none());
+    assert_eq!(cleared["customMeta"], "keep");
+}

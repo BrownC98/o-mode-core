@@ -3,8 +3,19 @@ services:
     build:
       context: ..
       dockerfile: hub/Dockerfile
+      args:
+        CARGO_BUILD_JOBS: "${CARGO_BUILD_JOBS:-4}"
     container_name: omode-hub
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    mem_limit: 256m
+    pids_limit: 128
     ports:
       - "127.0.0.1:47721:47721"
     environment:
@@ -14,6 +25,8 @@ services:
       OMODE_DB_PATH: "/data/omode-hub.db"
       OMODE_POLICY_DIR: "/app/policy"
       OMODE_HUB_TOKEN: "${OMODE_HUB_TOKEN:-}"
+      # Host port mapping is strictly bound to 127.0.0.1:47721
+      OMODE_HUB_ALLOW_UNAUTH_NON_LOOPBACK: "${OMODE_HUB_ALLOW_UNAUTH_NON_LOOPBACK:-1}"
       RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - omode_hub_data:/data

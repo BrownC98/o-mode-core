@@ -15,6 +15,18 @@ pub struct HubClient {
     http: reqwest::Client,
 }
 
+pub fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl HubClient {
     pub fn new(base_url: &str, token: Option<&str>) -> Result<Self> {
         let http = reqwest::Client::builder()
@@ -22,7 +34,9 @@ impl HubClient {
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            token: token.map(str::to_string).filter(|s| !s.is_empty()),
+            token: token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             http,
         })
     }
@@ -67,15 +81,19 @@ impl HubClient {
 
     pub async fn list_issues(&self, status: Option<&str>) -> Result<Value> {
         let path = match status {
-            Some(s) => format!("/api/v1/issues?status={s}"),
+            Some(s) => format!("/api/v1/issues?status={}", pct_encode(s)),
             None => "/api/v1/issues".into(),
         };
         self.request(Method::GET, &path, None).await
     }
 
     pub async fn get_issue(&self, id: &str) -> Result<Value> {
-        self.request(Method::GET, &format!("/api/v1/issues/{id}"), None)
-            .await
+        self.request(
+            Method::GET,
+            &format!("/api/v1/issues/{}", pct_encode(id)),
+            None,
+        )
+        .await
     }
 
     pub async fn create_issue(&self, title: &str, by: Option<&str>) -> Result<Value> {
@@ -86,15 +104,19 @@ impl HubClient {
 
     pub async fn update_issue_status(&self, id: &str, status: &str) -> Result<Value> {
         let body = json!({ "status": status });
-        self.request(Method::PATCH, &format!("/api/v1/issues/{id}"), Some(&body))
-            .await
+        self.request(
+            Method::PATCH,
+            &format!("/api/v1/issues/{}", pct_encode(id)),
+            Some(&body),
+        )
+        .await
     }
 
     pub async fn add_todo(&self, issue_id: &str, text: &str, agent: Option<&str>) -> Result<Value> {
         let body = json!({ "text": text, "agent": agent });
         self.request(
             Method::POST,
-            &format!("/api/v1/issues/{issue_id}/todos"),
+            &format!("/api/v1/issues/{}/todos", pct_encode(issue_id)),
             Some(&body),
         )
         .await
@@ -104,7 +126,11 @@ impl HubClient {
         let body = json!({ "state": state });
         self.request(
             Method::PATCH,
-            &format!("/api/v1/issues/{issue_id}/todos/{todo_id}"),
+            &format!(
+                "/api/v1/issues/{}/todos/{}",
+                pct_encode(issue_id),
+                pct_encode(todo_id)
+            ),
             Some(&body),
         )
         .await
@@ -113,7 +139,11 @@ impl HubClient {
     pub async fn delete_todo(&self, issue_id: &str, todo_id: &str) -> Result<Value> {
         self.request(
             Method::DELETE,
-            &format!("/api/v1/issues/{issue_id}/todos/{todo_id}"),
+            &format!(
+                "/api/v1/issues/{}/todos/{}",
+                pct_encode(issue_id),
+                pct_encode(todo_id)
+            ),
             None,
         )
         .await
@@ -121,7 +151,7 @@ impl HubClient {
 
     pub async fn list_questions(&self, status: Option<&str>) -> Result<Value> {
         let path = match status {
-            Some(s) => format!("/api/v1/questions?status={s}"),
+            Some(s) => format!("/api/v1/questions?status={}", pct_encode(s)),
             None => "/api/v1/questions".into(),
         };
         self.request(Method::GET, &path, None).await
@@ -143,7 +173,7 @@ impl HubClient {
         let body = json!({ "text": text, "choice": choice });
         self.request(
             Method::POST,
-            &format!("/api/v1/questions/{id}/answer"),
+            &format!("/api/v1/questions/{}/answer", pct_encode(id)),
             Some(&body),
         )
         .await
@@ -154,17 +184,21 @@ impl HubClient {
     }
 
     pub async fn get_doc(&self, id: &str) -> Result<Value> {
-        self.request(Method::GET, &format!("/api/v1/docs/{id}"), None)
-            .await
+        self.request(
+            Method::GET,
+            &format!("/api/v1/docs/{}", pct_encode(id)),
+            None,
+        )
+        .await
     }
 
     pub async fn list_agents(&self, runtime: Option<&str>, status: Option<&str>) -> Result<Value> {
         let mut params = Vec::new();
         if let Some(r) = runtime {
-            params.push(format!("runtime={r}"));
+            params.push(format!("runtime={}", pct_encode(r)));
         }
         if let Some(s) = status {
-            params.push(format!("status={s}"));
+            params.push(format!("status={}", pct_encode(s)));
         }
         let path = if params.is_empty() {
             "/api/v1/agents".into()
@@ -192,17 +226,11 @@ impl HubClient {
     }
 
     pub async fn delete_agent(&self, uri: &str) -> Result<Value> {
-        let encoded: String = uri
-            .bytes()
-            .flat_map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    vec![b as char]
-                } else {
-                    format!("%{b:02X}").chars().collect()
-                }
-            })
-            .collect();
-        self.request(Method::DELETE, &format!("/api/v1/agents?uri={encoded}"), None)
-            .await
+        self.request(
+            Method::DELETE,
+            &format!("/api/v1/agents?uri={}", pct_encode(uri)),
+            None,
+        )
+        .await
     }
 }

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -264,6 +265,33 @@ pub fn load_local_config(config_path: Option<&str>) -> Result<(PathBuf, LocalCon
     Ok((resolved, cfg))
 }
 
+pub fn validate_role_invariants(
+    role_key: &str,
+    program: &str,
+    model: &str,
+    effort: &str,
+) -> Result<(), String> {
+    if program == "cursor" {
+        return Err(format!(
+            "role {role_key}: program \"cursor\" is forbidden (must be \"grok\")"
+        ));
+    }
+    if program == "grok" {
+        if role_key == "designer" {
+            if model != GROK_DESIGNER_MODEL || effort != GROK_DESIGNER_EFFORT {
+                return Err(format!(
+                    "role designer: Grok designer must be {GROK_DESIGNER_MODEL}/{GROK_DESIGNER_EFFORT}, got {model}/{effort}"
+                ));
+            }
+        } else if model != GROK_DEFAULT_MODEL || effort != GROK_DEFAULT_EFFORT {
+            return Err(format!(
+                "role {role_key}: non-designer Grok role must be {GROK_DEFAULT_MODEL}/{GROK_DEFAULT_EFFORT}, got {model}/{effort}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
     static KEY_RE: OnceLock<Regex> = OnceLock::new();
     let key_re = KEY_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("valid regex"));
@@ -281,23 +309,8 @@ pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
         if !seen.insert(role.key.clone()) {
             errors.push(format!("duplicate role key: {}", role.key));
         }
-        if role.program == "cursor" {
-            errors.push(format!("role {}: program \"cursor\" is forbidden (must be \"grok\")", role.key));
-        }
-        if role.program == "grok" {
-            if role.key == "designer" {
-                if role.model != GROK_DESIGNER_MODEL || role.effort != GROK_DESIGNER_EFFORT {
-                    errors.push(format!(
-                        "role designer: Grok designer must be {GROK_DESIGNER_MODEL}/{GROK_DESIGNER_EFFORT}, got {}/{}",
-                        role.model, role.effort
-                    ));
-                }
-            } else if role.model != GROK_DEFAULT_MODEL || role.effort != GROK_DEFAULT_EFFORT {
-                errors.push(format!(
-                    "role {}: non-designer Grok role must be {GROK_DEFAULT_MODEL}/{GROK_DEFAULT_EFFORT}, got {}/{}",
-                    role.key, role.model, role.effort
-                ));
-            }
+        if let Err(msg) = validate_role_invariants(&role.key, &role.program, &role.model, &role.effort) {
+            errors.push(msg);
         }
     }
 
@@ -415,23 +428,37 @@ pub fn backup_file(source: &Path, backup_root: &Path) -> Result<PathBuf, CommonE
 }
 
 pub fn atomic_write_file(target: &Path, content: &str) -> Result<(), CommonError> {
-    if let Some(parent) = target.parent() {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dest = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+        }
+        _ => target.to_path_buf(),
+    };
+    if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|source| CommonError::Io {
             path: parent.display().to_string(),
             source,
         })?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", target.display(), std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}.{}",
+        dest.display(),
+        std::process::id(),
+        seq
+    ));
     fs::write(&tmp, content).map_err(|source| CommonError::Io {
         path: tmp.display().to_string(),
         source,
     })?;
-    if fs::rename(&tmp, target).is_err() {
-        fs::copy(&tmp, target).map_err(|source| CommonError::Io {
-            path: target.display().to_string(),
+    if fs::rename(&tmp, &dest).is_err() {
+        let copy_res = fs::copy(&tmp, &dest);
+        let _ = fs::remove_file(&tmp);
+        copy_res.map_err(|source| CommonError::Io {
+            path: dest.display().to_string(),
             source,
         })?;
-        let _ = fs::remove_file(&tmp);
     }
     Ok(())
 }
