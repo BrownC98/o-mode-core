@@ -225,15 +225,17 @@ Bridges call these hub routes first (add `Authorization: Bearer <token>` when `O
 | Hub summary | `GET /api/v1/status` |
 | Cross-runtime view | `GET /api/v1/cross-view` (`?runtime=...&status=...&project=...`) |
 | Cross-runtime handoff | `POST /api/v1/handoff` |
+| Reconciled tracking | `GET /api/v1/tracking` (`?status=open\|all\|closed&stale_sec=300`) |
+| Native CLI hook ingest | `POST /api/v1/hooks/ingest` |
 | Static policy | `GET /api/v1/policy/{roles\|baton\|programs}` |
 | Issues CRUD | `GET / POST /api/v1/issues`, `GET / PATCH /api/v1/issues/{id}` |
-| TODOs CRUD | `POST /api/v1/issues/{id}/todos`, `POST / PATCH / DELETE /api/v1/issues/{id}/todos/{todo_id}` |
+| TODOs CRUD & progress | `POST /api/v1/issues/{id}/todos`, `POST / PATCH / DELETE /api/v1/issues/{id}/todos/{todo_id}`, `POST /api/v1/issues/{id}/todos/{todo_id}/progress` |
 | Questions | `GET / POST /api/v1/questions`, `GET /api/v1/questions/{id}`, `POST /api/v1/questions/{id}/answer` |
 | Docs and answers | `GET / POST /api/v1/docs`, `GET /api/v1/docs/{id}`, `GET / POST /api/v1/docs/{id}/answers` |
 | Baton log | `GET / POST /api/v1/baton` (alias `/api/v1/baton/log`), `DELETE /api/v1/baton/{id}` |
 | Inquiry history | `GET / POST /api/v1/inquiries` (alias `/api/v1/inquiries/seen`), `DELETE /api/v1/inquiries/{iid}` |
 | Runtime agents | `GET / POST / DELETE /api/v1/agents` (`DELETE`: `?uri=...` or `/api/v1/agents/{*uri}`), `GET /api/v1/agents/resolve?uri=...` |
-| Audit events | `GET /api/v1/events` (`?limit=...&kind=...`) |
+| Audit events & SSE | `GET /api/v1/events` (`?limit=...&kind=...`), `GET /api/v1/events/stream` (`Last-Event-ID`/`?after_id=...`) |
 | State snapshot | `POST /api/v1/import/herdr-state`, `GET /api/v1/export/herdr-state` |
 
 **Offline local fallback pattern**:

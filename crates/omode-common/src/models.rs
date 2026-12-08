@@ -172,6 +172,7 @@ pub struct HealthResponse {
 #[serde(rename_all = "snake_case")]
 pub enum TodoLiveness {
     Active,
+    Errored,
     Stalled,
     UnreportedIdle,
     WaitingHuman,
@@ -183,6 +184,7 @@ impl TodoLiveness {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Errored => "errored",
             Self::Stalled => "stalled",
             Self::UnreportedIdle => "unreported_idle",
             Self::WaitingHuman => "waiting_human",
@@ -194,6 +196,7 @@ impl TodoLiveness {
     pub fn parse(raw: &str) -> Result<Self, CommonError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "active" => Ok(Self::Active),
+            "errored" => Ok(Self::Errored),
             "stalled" => Ok(Self::Stalled),
             "unreported_idle" => Ok(Self::UnreportedIdle),
             "waiting_human" => Ok(Self::WaitingHuman),
@@ -536,6 +539,8 @@ pub struct TodoProgressRequest {
     pub last_heartbeat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -918,6 +923,8 @@ pub struct TrackingSummary {
     pub remaining_count: usize,
     pub done_count: usize,
     pub ask_count: usize,
+    #[serde(default)]
+    pub errored_count: usize,
     pub stalled_count: usize,
     pub unreported_idle_count: usize,
     pub untracked_agents_count: usize,
@@ -972,10 +979,146 @@ pub struct TrackingOverview {
     pub stale_sec: i64,
     pub summary: TrackingSummary,
     pub issues: Vec<IssueTracking>,
+    #[serde(default)]
+    pub errored_todos: Vec<TrackingAlert>,
     pub stalled_todos: Vec<TrackingAlert>,
     pub unreported_idle_todos: Vec<TrackingAlert>,
     pub untracked_agents: Vec<RuntimeAgent>,
     pub time: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HookIngestRequest {
+    #[serde(
+        default,
+        alias = "hook_event_name",
+        alias = "hookEventName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub event: Option<String>,
+    #[serde(
+        default,
+        alias = "provider",
+        alias = "cli",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<String>,
+    #[serde(
+        default,
+        alias = "agentUri",
+        alias = "uri",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_uri: Option<String>,
+    #[serde(
+        default,
+        alias = "agentAddr",
+        alias = "agent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(
+        default,
+        alias = "sessionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        alias = "issueId",
+        alias = "issue",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issue_id: Option<Value>,
+    #[serde(
+        default,
+        alias = "todoId",
+        alias = "todo",
+        alias = "todo_n",
+        alias = "todoN",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub todo_id: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(
+        default,
+        alias = "workspaceRoot",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_root: Option<String>,
+    #[serde(
+        default,
+        alias = "toolName",
+        alias = "tool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_name: Option<String>,
+    #[serde(
+        default,
+        alias = "toolInput",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+    #[serde(
+        default,
+        alias = "errorDetails",
+        alias = "message",
+        alias = "lastAssistantMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_details: Option<String>,
+    #[serde(
+        default,
+        alias = "notificationType",
+        alias = "type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notification_type: Option<String>,
+    #[serde(
+        default,
+        alias = "subagentType",
+        alias = "agentId",
+        alias = "agent_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_type: Option<String>,
+    #[serde(
+        default,
+        alias = "updatedAt",
+        alias = "updated_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookIngestResponse {
+    pub ok: bool,
+    pub event_id: i64,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<TodoLiveness>,
+    pub todo_updated: bool,
+    pub agent_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo: Option<TodoWithIssue>,
+    pub created_at: String,
 }
 
 #[cfg(test)]
@@ -1144,6 +1287,7 @@ mod tests {
         // Liveness validation
         for valid in [
             "active",
+            "errored",
             "stalled",
             "unreported_idle",
             "waiting_human",

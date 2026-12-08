@@ -608,6 +608,7 @@ async fn run() -> Result<ExitCode> {
                                     evidence: (!ev.is_empty()).then_some(ev),
                                     last_heartbeat: None,
                                     liveness,
+                                    source: None,
                                 };
                                 serde_json::to_value(
                                     client.todo_progress(&issue_id, &todo_id, &req).await?,
@@ -869,8 +870,8 @@ fn print_tracking(overview: &TrackingOverview) {
         s.ask_count
     );
     println!(
-        "  alerts: stalled={} unreported_idle={} untracked_agents={}",
-        s.stalled_count, s.unreported_idle_count, s.untracked_agents_count
+        "  alerts: errored={} stalled={} unreported_idle={} untracked_agents={}",
+        s.errored_count, s.stalled_count, s.unreported_idle_count, s.untracked_agents_count
     );
     for iss in &overview.issues {
         println!(
@@ -927,6 +928,18 @@ fn print_tracking(overview: &TrackingOverview) {
             println!(
                 "    [DONE    #{}/{}] {}{summary}{commit}",
                 iss.id, td.n, td.text
+            );
+        }
+    }
+    if !overview.errored_todos.is_empty() {
+        println!("  errored_todos:");
+        for a in &overview.errored_todos {
+            println!(
+                "    - #{}/{} ({}) {}",
+                a.issue_id,
+                a.todo_n,
+                a.agent.as_deref().unwrap_or("-"),
+                a.reason
             );
         }
     }

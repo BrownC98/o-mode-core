@@ -14,10 +14,10 @@ use axum::{Json, Router};
 use omode_common::public_check::{load_extra_denylist, scan_directory};
 use omode_common::sync::{SyncMode, list_backups, restore_backup, run_sync};
 use omode_common::{
-    BatonPolicy, CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, LoadedPolicy, LocalConfig,
-    ProgramsPolicy, RolesDoc, StreamEvent, TodoInput, TodoProgressRequest, UpdateIssueRequest,
-    UpsertAgentRequest, atomic_write_file, expand_home, home_dir, load_local_config, now_iso,
-    validate_policy,
+    BatonPolicy, CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, HookIngestRequest,
+    LoadedPolicy, LocalConfig, ProgramsPolicy, RolesDoc, StreamEvent, TodoInput,
+    TodoProgressRequest, UpdateIssueRequest, UpsertAgentRequest, atomic_write_file, expand_home,
+    home_dir, load_local_config, now_iso, validate_policy,
 };
 use regex::RegexBuilder;
 use serde::Deserialize;
@@ -1417,6 +1417,14 @@ async fn tracking(
     Ok(Json(serde_json::to_value(overview).map_err(HubError::Json)?))
 }
 
+async fn ingest_hook(
+    State(state): State<AppState>,
+    Json(req): Json<HookIngestRequest>,
+) -> Result<Json<Value>, AppError> {
+    let res = state.db.ingest_hook(req).await?;
+    Ok(Json(serde_json::to_value(res).map_err(HubError::Json)?))
+}
+
 async fn events_stream(
     State(state): State<AppState>,
     Extension(SseKeepAlive(keepalive)): Extension<SseKeepAlive>,
@@ -1612,6 +1620,7 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
         )
         .route("/api/v1/agents/resolve", get(resolve_agent))
         .route("/api/v1/agents/{*uri}", delete(delete_agent_path))
+        .route("/api/v1/hooks/ingest", post(ingest_hook))
         .route("/api/v1/events", get(list_events))
         .route_layer(middleware::from_fn_with_state(state.clone(), bearer_auth));
 

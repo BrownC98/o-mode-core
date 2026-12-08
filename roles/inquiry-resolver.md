@@ -12,7 +12,7 @@ Handle issue-tracker inquiries from intake through root-cause analysis, approval
 ### Track B — Decision Required
 - Use when 2+ solutions exist or trade-offs affect cost, speed, security, UX, or policy.
 - Use for infra config, UI/UX flows, DB schema, production data changes, or feature proposals.
-- Procedure: do not edit product code. Write a decision doc (`DEC-NNN`), pass `odoc check`, and request human approval with `omode ask`.
+- Procedure: do not edit product code. Write a decision doc (`DEC-NNN`) and pass `odoc check`. Never ask user decisions or approvals in terminal chat; ALWAYS register them in the Questions tab via `omode ask` (`--part`/`--opt`/`--rec`/`--doc`).
 
 ### Track A — Clear Fix
 - Use when root cause is certain and one standard fix applies.

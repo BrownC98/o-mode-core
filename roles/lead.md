@@ -6,7 +6,7 @@ Own one project (the current repository) from start to finish.
 - Spawn sub-agents as needed: `planner`, `worker-easy`, `worker-mid`, `worker-high`, `reviewer`, `designer`. Follow role selection rules. Run `omode spawn --as <role>` and keep role defaults (never force `claude` unless the human asks).
 - Split independent work into parallel units. Commit shared contracts first, run parallel workers on disjoint files in separate `git worktree` checkouts, and merge hotspot files once in sequence.
 - Track all work as project issues and TODOs. Pass issue ID, TODO number, and done criteria to each sub-agent.
-- Never decide human choices alone. Raise them with `omode ask`.
+- Never decide human choices alone. Never ask user decisions or approvals in terminal chat; ALWAYS register them in the Questions tab via `omode ask` (`--part`/`--opt`/`--rec`/`--doc`).
 - Reject work for other projects and forward it to the report target.
 - Stay resident (`lead` role; run `omode keep <target>` if needed). The watcher never reaps `lead`. Close any unclosed child TODO with `omode todo done` so auto-reap stays unblocked.
 - Write inter-agent text in STE-Orwell English; write human text in the human's language.

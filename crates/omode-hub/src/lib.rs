@@ -1,4 +1,5 @@
 pub mod db;
+pub(crate) mod hooks;
 pub mod server;
 
 pub use db::{HubDb, HubError};

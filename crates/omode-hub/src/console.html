@@ -114,6 +114,7 @@ button.pill:hover { border-color: var(--acc); }
 .st { width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; flex: none; display: inline-block; }
 .st.working { color: var(--working); }
 .st.blocked { color: var(--blocked); background: var(--blocked); }
+.st.errored { color: var(--blocked); background: var(--blocked); }
 .st.done { color: var(--done); background: var(--done); }
 .st.idle { color: var(--idle); }
 
@@ -148,6 +149,9 @@ button.pill:hover { border-color: var(--acc); }
 .todo { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 7px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); min-width: 0; }
 .todo.doing { border-color: #e6c49c; background: #fffaf3; }
 .todo.ask { border-color: var(--blocked); background: var(--bad-bg); }
+.todo.errored { border-color: var(--blocked); background: var(--bad-bg); }
+.todo.errored .iss-now { border-left-color: var(--blocked); }
+.todo.errored .iss-now b { color: var(--bad-fg); }
 .todo.done { background: var(--bg); }
 .todo .tx { font-size: 13px; line-height: 1.45; color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
 .todo .tmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-top: 4px; font-size: 11.5px; color: var(--mute); }
@@ -400,6 +404,7 @@ tbody tr.sel td { background: #a4581a12; }
                   <button type="button" class="chip" data-ef="" aria-pressed="true">전체</button>
                   <button type="button" class="chip" data-ef="agent" aria-pressed="false">에이전트</button>
                   <button type="button" class="chip" data-ef="todo" aria-pressed="false">TODO</button>
+                  <button type="button" class="chip" data-ef="hook" aria-pressed="false">훅</button>
                   <button type="button" class="chip" data-ef="question" aria-pressed="false">질문</button>
                   <button type="button" class="chip" data-ef="policy" aria-pressed="false">정책 · 동기화</button>
                 </div>
@@ -670,7 +675,7 @@ tbody tr.sel td { background: #a4581a12; }
     const byRt = (S.cross && S.cross.agents_by_runtime) || {};
     ['herdr', 'paseo', 'loom', 'orca'].forEach((rt) => {
       const list = byRt[rt] || [];
-      const active = list.filter((a) => (a.status || '').toLowerCase() === 'active').length;
+      const active = list.filter((a) => ['active', 'working', 'running', 'busy'].includes((a.status || '').toLowerCase())).length;
       const label = rt[0].toUpperCase() + rt.slice(1);
       pills.push(`<span class="pill">${label} <b>${active}</b>/${list.length}</span>`);
     });
@@ -738,11 +743,12 @@ tbody tr.sel td { background: #a4581a12; }
   }
 
   function renderTodoCard(t, bucket) {
+    const isErr = t.liveness === 'errored';
     const isAsk = t.state === 'ask' || t.liveness === 'waiting_human';
-    const cls = bucket === 'done' ? 'done' : isAsk ? 'ask' : bucket === 'working' ? 'doing' : 'todo';
-    const icon = bucket === 'done' ? '✓' : isAsk ? '!' : bucket === 'working' ? '◐' : '○';
-    const iconCol = bucket === 'done' ? 'var(--done)' : isAsk ? 'var(--blocked)' : bucket === 'working' ? 'var(--working)' : 'var(--trunk)';
-    const livMap = { active: ['실행 중', 'ok'], stalled: ['지연', 'warn'], unreported_idle: ['미보고 유휴', 'bad'], waiting_human: ['확인 필요', 'bad'], queued: ['대기', ''], completed: ['완료', 'ok'] };
+    const cls = bucket === 'done' ? 'done' : isErr ? 'errored' : isAsk ? 'ask' : bucket === 'working' ? 'doing' : 'todo';
+    const icon = bucket === 'done' ? '✓' : isErr ? '✕' : isAsk ? '!' : bucket === 'working' ? '◐' : '○';
+    const iconCol = bucket === 'done' ? 'var(--done)' : (isErr || isAsk) ? 'var(--blocked)' : bucket === 'working' ? 'var(--working)' : 'var(--trunk)';
+    const livMap = { active: ['실행 중', 'ok'], errored: ['오류', 'bad'], stalled: ['지연', 'warn'], unreported_idle: ['미보고 유휴', 'bad'], waiting_human: ['확인 필요', 'bad'], queued: ['대기', ''], completed: ['완료', 'ok'] };
     const liv = t.liveness && livMap[t.liveness];
     let evHtml = '';
     if (t.evidence && typeof t.evidence === 'object') {
@@ -751,6 +757,8 @@ tbody tr.sel td { background: #a4581a12; }
       if (t.evidence.commit) chips.push(`commit:${String(t.evidence.commit).slice(0, 9)}`);
       if (t.evidence.tests) chips.push(`tests:${t.evidence.tests}`);
       if (t.evidence.files_changed != null) chips.push(`files:${t.evidence.files_changed}`);
+      if (t.evidence.last_tool) chips.push(`tool:${t.evidence.last_tool}`);
+      if (t.evidence.error_reason) chips.push(`error:${String(t.evidence.error_reason).slice(0, 60)}`);
       if (chips.length) evHtml = `<div class="ev-chips">${chips.map((c) => `<span class="ev-chip">${esc(c)}</span>`).join('')}</div>`;
     }
     let stepsHtml = '';
@@ -783,6 +791,7 @@ tbody tr.sel td { background: #a4581a12; }
       box.innerHTML = '<div class="empty">이슈 데이터를 불러오는 중…</div>';
       return;
     }
+    const erroredSet = new Set((tr.errored_todos || []).map((a) => a.issue_id));
     const stalledSet = new Set((tr.stalled_todos || []).map((a) => a.issue_id));
     const idleSet = new Set((tr.unreported_idle_todos || []).map((a) => a.issue_id));
     const q = ($('#issue-q').value || '').trim().toLowerCase();
@@ -814,9 +823,10 @@ tbody tr.sel td { background: #a4581a12; }
     });
 
     const attnScore = (iss) => {
-      if (iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id)) return 0;
-      if (iss.working_count > 0 || iss.status === 'open') return 1;
-      return 2;
+      if (erroredSet.has(iss.id)) return 0;
+      if (iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id)) return 1;
+      if (iss.working_count > 0 || iss.status === 'open') return 2;
+      return 3;
     };
     list.sort((a, b) => {
       if (sort === 'attn') {
@@ -856,12 +866,15 @@ tbody tr.sel td { background: #a4581a12; }
     }
 
     box.innerHTML = list.map((iss) => {
-      const needsAttn = iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id);
+      const hasErr = erroredSet.has(iss.id);
+      const needsAttn = hasErr || iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id);
       const stTag = iss.status === 'closed'
         ? '<span class="tag ok">완료</span>'
-        : needsAttn
-          ? '<span class="tag bad">확인 필요</span>'
-          : '<span class="tag warn">진행 중</span>';
+        : hasErr
+          ? '<span class="tag bad">오류</span>'
+          : needsAttn
+            ? '<span class="tag bad">확인 필요</span>'
+            : '<span class="tag warn">진행 중</span>';
       const meta = inferRuntimeProject(iss);
       const hasMock = needsMockupStage(iss);
       const stage = computeStage(iss, hasMock);
@@ -922,7 +935,7 @@ tbody tr.sel td { background: #a4581a12; }
     box.innerHTML = filtered.map((a) => {
       const d = depthOf(a);
       const st = (a.status || 'idle').toLowerCase();
-      const dotCls = st === 'active' ? 'working' : st === 'blocked' ? 'blocked' : 'idle';
+      const dotCls = ['active', 'working', 'running', 'busy'].includes(st) ? 'working' : ['error', 'errored', 'failed', 'crashed'].includes(st) ? 'errored' : ['blocked', 'waiting', 'ask'].includes(st) ? 'blocked' : 'idle';
       const open = S.expandedAgents.has(a.uri);
       const spec = [a.program, a.model, a.effort].filter(Boolean).join(' · ') || '-';
       return `<div class="item">
@@ -1343,7 +1356,7 @@ tbody tr.sel td { background: #a4581a12; }
         }
       } catch (_) {}
     };
-    ['issue.upsert', 'todo.upsert', 'todo.delete', 'todo.progress', 'question.create', 'question.answer', 'doc.upsert', 'doc.answer', 'agent.upsert', 'agent.delete', 'agent.handoff', 'policy.update', 'sync.check', 'sync.dry_run', 'sync.apply', 'sync.restore', 'check_public.run', 'local_config.update'].forEach((k) => es.addEventListener(k, onEv));
+    ['issue.upsert', 'todo.upsert', 'todo.delete', 'todo.progress', 'hook.ingest', 'question.create', 'question.answer', 'doc.upsert', 'doc.answer', 'agent.upsert', 'agent.delete', 'agent.handoff', 'policy.update', 'sync.check', 'sync.dry_run', 'sync.apply', 'sync.restore', 'check_public.run', 'local_config.update'].forEach((k) => es.addEventListener(k, onEv));
     es.addEventListener('resync', () => { loadCore(); loadSettings(); });
   }
 

@@ -1858,3 +1858,402 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     assert_eq!(cp["findings"].as_array().unwrap().len(), 0);
     assert!(cp["scannedFiles"].as_u64().unwrap() > 0);
 }
+
+async fn test_app(token: Option<&str>) -> (TempDir, axum::Router) {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("omode-hub.db");
+    let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
+    let app = build_router(AppState::new(
+        db,
+        tmp.path().display().to_string(),
+        token.map(str::to_string),
+        repo_policy_dir(),
+    ));
+    (tmp, app)
+}
+
+#[tokio::test]
+async fn hub_api_errored_liveness_tracking_and_console_markers() {
+    let (_tmp, app) = test_app(None).await;
+
+    // Register two active agents
+    for (uri, addr) in [("herdr://win/t201", "t201"), ("herdr://win/t202", "t202")] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/agents",
+            None,
+            Some(json!({
+                "uri": uri,
+                "address": addr,
+                "role": "worker-high",
+                "program": "grok",
+                "status": "active"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Create issue with 2 doing TODOs
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({
+            "title": "Errored liveness verification",
+            "by": "herdr://win/t101",
+            "todos": [
+                { "text": "Todo with explicit errored liveness", "state": "doing", "agent": "herdr://win/t201" },
+                { "text": "Todo with errored runtime agent", "state": "doing", "agent": "herdr://win/t202" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid = iss["id"].as_i64().unwrap();
+
+    // Mark TODO 1 errored via progress endpoint while preserving heartbeat
+    let fixed_hb = "2026-12-08T05:00:00Z";
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        None,
+        Some(json!({ "last_heartbeat": fixed_hb, "progress_note": "Initial run" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err_td) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        None,
+        Some(json!({
+            "liveness": "errored",
+            "progress_note": "Build failed with exit 101",
+            "evidence": { "error": true, "error_reason": "cargo test panic" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(err_td["liveness"], "errored");
+    assert_eq!(err_td["last_heartbeat"], fixed_hb);
+
+    // Mark agent t202 status=errored
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        None,
+        Some(json!({
+            "uri": "herdr://win/t202",
+            "address": "t202",
+            "status": "errored"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // GET /api/v1/tracking reports both under errored_todos
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?status=open&stale_sec=300", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr["summary"]["errored_count"], 2);
+    let errs = tr["errored_todos"].as_array().unwrap();
+    assert_eq!(errs.len(), 2);
+    assert!(errs.iter().any(|a| a["todo_n"] == 1 && a["liveness"] == "errored" && a["reason"] == "cargo test panic"));
+    assert!(errs.iter().any(|a| a["todo_n"] == 2 && a["liveness"] == "errored" && a["agent_status"] == "errored"));
+
+    // Explicit push recovery to active clears stale error evidence on TODO 1
+    let (st, rec) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        None,
+        Some(json!({ "liveness": "active", "progress_note": "Fixed and re-running" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rec["liveness"], "active");
+    assert!(rec["evidence"].get("error").is_none());
+    assert!(rec["evidence"].get("error_reason").is_none());
+
+    let (st, tr2) = send_json(&app, Method::GET, "/api/v1/tracking?status=open&stale_sec=300", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr2["summary"]["errored_count"], 1);
+
+    // Embedded /console includes errored styling, badge, attention priority, and hook.ingest SSE listener
+    let console_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(console_resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(console_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(".todo.errored"));
+    assert!(body.contains("errored: ['오류', 'bad']"));
+    assert!(body.contains("erroredSet"));
+    assert!(body.contains("'hook.ingest'"));
+}
+
+#[tokio::test]
+async fn hub_api_hooks_ingest_auth_redaction_precedence_and_sse() {
+    let (_tmp, app) = test_app(Some("hook-write-token")).await;
+
+    // 1. D3 write auth rejects unauthenticated POST /api/v1/hooks/ingest with 401
+    let (st, unauth) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        None,
+        Some(json!({ "event": "PreToolUse", "cli": "grok" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth["error"], "unauthorized");
+
+    // 2. Unsupported hook event returns 400
+    let (st, bad) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({ "event": "TotallyUnknownHook" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["error"], "invalid_hook_event");
+
+    // 3. Setup agent + open issue/TODO
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some("hook-write-token"),
+        Some(json!({
+            "uri": "herdr://wsl/t301",
+            "address": "wsl/t301",
+            "role": "worker-high",
+            "program": "grok",
+            "status": "active"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, iss) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some("hook-write-token"),
+        Some(json!({
+            "title": "Hook telemetry integration",
+            "by": "herdr://win/t101",
+            "todos": [
+                { "text": "Ingest native hooks", "state": "doing", "agent": "herdr://wsl/t301" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid = iss["id"].as_i64().unwrap();
+
+    // Agent sends an explicit push note first
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        Some("hook-write-token"),
+        Some(json!({
+            "source": "push",
+            "phase": "implementing",
+            "progress_note": "Implementing hook ingest handler"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Subscribe to live SSE (D3 write-only mode allows read SSE without token)
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_task = tokio::spawn(async move {
+        read_sse_until(
+            sse_resp.into_body(),
+            |s| s.contains("event: hook.ingest") && s.contains("\"event\":\"StopFailure\""),
+            2000,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 4. PreToolUse with camelCase aliases + synthetic secret in command -> redacted & preserves push note
+    let synth_key = format!("{}-{}", "sk", "testSecretPayload9876543210abcdef");
+    let synth_cmd = format!("curl -H 'Authorization: {} {}' https://api.example.com", "Bearer", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890");
+    let (st, h1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({
+            "hookEventName": "pre_tool_use",
+            "cli": "grok",
+            "agent": "wsl/t301",
+            "sessionId": "sess-301",
+            "toolName": "Shell",
+            "toolInput": { "command": format!("API_KEY={synth_key} {synth_cmd}") }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h1["ok"], true);
+    assert_eq!(h1["todo_updated"], true);
+    assert_eq!(h1["agent_updated"], true);
+    assert_eq!(h1["event"], "PreToolUse");
+    assert_eq!(h1["liveness"], "active");
+    let h1_str = serde_json::to_string(&h1).unwrap();
+    assert!(!h1_str.contains(&synth_key), "secret leaked in hook response: {h1_str}");
+    assert!(!h1_str.contains("sig1234567890"), "jwt leaked in hook response: {h1_str}");
+    assert!(h1_str.contains("[REDACTED]"));
+    // Explicit push note preserved while evidence.last_tool is recorded
+    assert_eq!(h1["todo"]["progress_note"], "Implementing hook ingest handler");
+    assert_eq!(h1["todo"]["evidence"]["last_tool"], "Shell");
+    assert_eq!(h1["todo"]["evidence"]["telemetry_source"], "hook");
+
+    // 5. Passive progress update cannot overwrite push note or fresh hook liveness, and ignores spinner noise
+    let (st, passive) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid}/todos/1/progress"),
+        Some("hook-write-token"),
+        Some(json!({
+            "source": "passive",
+            "progress_note": "⠋ Thinking...",
+            "liveness": "unreported_idle"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(passive["progress_note"], "Implementing hook ingest handler");
+    assert_eq!(passive["liveness"], "active");
+
+    // 6. Subagent StopFailure does NOT mark parent TODO or parent agent errored
+    let (st, sub_stop) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({
+            "event": "StopFailure",
+            "cli": "grok",
+            "agent_uri": "herdr://wsl/t301",
+            "subagent_type": "Explore",
+            "error": "subagent timed out"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sub_stop["liveness"], "active");
+    assert_eq!(sub_stop["todo"]["liveness"], "active");
+    assert_eq!(sub_stop["todo"]["progress_note"], "Implementing hook ingest handler");
+
+    // 7. Main agent StopFailure supersedes note, sets liveness=errored, sets runtime_agents.status=errored
+    let synth_err_token = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz");
+    let (st, fail) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({
+            "event": "StopFailure",
+            "cli": "codex",
+            "agent_uri": "herdr://wsl/t301",
+            "error": format!("API rate limit exceeded token={synth_err_token}")
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fail["liveness"], "errored");
+    assert_eq!(fail["todo"]["liveness"], "errored");
+    let fail_str = serde_json::to_string(&fail).unwrap();
+    assert!(!fail_str.contains(&synth_err_token), "token leaked: {fail_str}");
+    assert!(fail_str.contains("[REDACTED]"));
+
+    // Verify tracking flags errored_todos
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?status=open&stale_sec=300", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr["summary"]["errored_count"], 1);
+    assert_eq!(tr["errored_todos"][0]["issue_id"], iid);
+    assert_eq!(tr["errored_todos"][0]["agent_status"], "errored");
+
+    // Verify SSE received redacted hook.ingest StopFailure
+    let sse_text = sse_task.await.unwrap();
+    assert!(sse_text.contains("event: hook.ingest"), "SSE: {sse_text}");
+    assert!(!sse_text.contains(&synth_key), "SSE leaked synth_key: {sse_text}");
+    assert!(!sse_text.contains(&synth_err_token), "SSE leaked synth_err_token: {sse_text}");
+
+    // 8. Subsequent PreToolUse recovers liveness from errored -> active and agent status -> working
+    let (st, recover) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({
+            "event": "PreToolUse",
+            "cli": "claude",
+            "agent_uri": "herdr://wsl/t301",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "/path/to/crates/omode-hub/src/db.rs" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(recover["liveness"], "active");
+    assert_eq!(recover["todo"]["liveness"], "active");
+    assert!(recover["todo"]["evidence"].get("error").is_none());
+
+    let (st, tr_after) = send_json(&app, Method::GET, "/api/v1/tracking?status=open&stale_sec=300", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr_after["summary"]["errored_count"], 0);
+
+    // 9. Unmatched hook still returns 200 with matched=false and writes audit event
+    let (st, unm) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks/ingest",
+        Some("hook-write-token"),
+        Some(json!({
+            "event": "SessionStart",
+            "cli": "grok",
+            "session_id": "unmatched-sess-999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unm["todo_updated"], false);
+    assert_eq!(unm["agent_updated"], false);
+    assert!(unm["event_id"].as_i64().unwrap() > 0);
+}

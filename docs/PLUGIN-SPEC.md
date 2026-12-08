@@ -139,7 +139,8 @@ Use `omode-hub` REST API as the primary SSOT for all dynamic state (issues, TODO
 | Embedded console & auth | `GET /console`, `GET /api/v1/auth/status` | Built-in web console UI and write/read auth state |
 | Health & summary | `GET /api/v1/health`, `GET /api/v1/status` | SQLite WAL check, aggregate counts |
 | Cross-view & handoff | `GET /api/v1/cross-view`, `POST /api/v1/handoff` | Multi-runtime view and handoff |
-| Tracking & progress | `GET /api/v1/tracking`, `POST /api/v1/issues/{id}/todos/{n}/progress` | Reconciled TODO buckets, liveness alerts, sub-steps, and evidence |
+| Tracking & progress | `GET /api/v1/tracking`, `POST /api/v1/issues/{id}/todos/{n}/progress` | Reconciled TODO buckets, liveness alerts (`errored`/`stalled`/`unreported_idle`), sub-steps, and evidence |
+| Native CLI hook ingest | `POST /api/v1/hooks/ingest` | Direct redacted CLI hook telemetry (`PreToolUse`/`PostToolUse`/`PostToolUseFailure`/`Stop`/`StopFailure`/`Notification`) |
 | Real-time SSE stream | `GET /api/v1/events/stream`, `GET /api/v1/events` | Live event stream (`Last-Event-ID`/`after_id` replay, `resync`, 20s keepalive) |
 | Static policy & sync | `GET/PUT /api/v1/policy/{roles\|baton\|programs}`, `GET /api/v1/sync/status`, `POST /api/v1/sync`, `POST /api/v1/check-public` | Policy validation/save, 4-tool drift preview/apply, public safety scan |
 | Issues & TODOs | `GET/POST /api/v1/issues`, `PATCH /api/v1/issues/{id}`, `POST /api/v1/issues/{id}/todos`, `PATCH/DELETE /api/v1/issues/{id}/todos/{todo_id}` | Issue and TODO lifecycle (auto-close issue when all TODOs finish) |
@@ -148,14 +149,22 @@ Use `omode-hub` REST API as the primary SSOT for all dynamic state (issues, TODO
 | Agents | `GET/POST/DELETE /api/v1/agents` (`?uri=...`), `GET /api/v1/agents/resolve?uri=...` | Register, query, and clean ghost agents |
 | Baton log | `GET/POST /api/v1/baton/log` | Failover and quota switch log |
 
-#### 2-2a. Tracking, Progress, and Real-Time SSE Contract (`#111`)
+#### 2-2a. Tracking, Progress, Hook Ingest, and Real-Time SSE Contract (`#111`, `#118`)
 
 - **Progress updates (`POST /api/v1/issues/{id}/todos/{n}/progress`)**:
-  - Update `state`, `phase`, `progress_note`, `steps` (upsert or toggle by `id`/`text`), `summary`, `evidence` (merge `branch`, `commit`, `tests`, `files_changed`, `url`), `last_heartbeat`, and `liveness` (`active`, `stalled`, `unreported_idle`, `waiting_human`, `queued`, `completed`).
+  - Update `state`, `phase`, `progress_note`, `steps` (upsert or toggle by `id`/`text`), `summary`, `evidence` (merge `branch`, `commit`, `tests`, `files_changed`, `url`), `last_heartbeat`, `source` (`hook`, `push`, `passive`; default `push`), and `liveness` (`active`, `errored`, `stalled`, `unreported_idle`, `waiting_human`, `queued`, `completed`).
+  - Enforce `hook > push > passive` telemetry precedence: `passive` polling never overwrites `push` or `hook` `progress_note`, ignores spinner noise, and never overrides fresh `hook` liveness within 300s.
   - Auto-close single-remaining-TODO issues when `state="done"` completes the last TODO.
+- **Native CLI hook ingest (`POST /api/v1/hooks/ingest`)**:
+  - Protected by D3 write auth (`Authorization: Bearer <token>` or `X-Omode-Token`) when `OMODE_HUB_TOKEN` is set.
+  - Accept native hook payloads from Grok, Codex, and Claude (`event`/`hook_event_name`, `cli`, `agent_uri`/`agent`, `runtime`, `session_id`, `issue_id`, `todo_id`, `tool_name`, `tool_input`, `subagent_type`, `error`, `message`, `notification_type`, `timestamp`).
+  - Supported canonical events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, `StopCancelled`, `Notification`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`. Reject unknown events with `400`.
+  - Redact secrets server-side (private keys, Bearer/Basic tokens, URL credentials, API keys, PATs, JWTs, secret env/flag values) before any SQLite write or SSE emit.
+  - Merge into matching active TODO (`issue_id`+`todo_id` or open `doing`/`ask` TODO assigned to the agent) and refresh matching `runtime_agents` row: `StopFailure` sets `liveness="errored"` and supersedes `progress_note`; `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`SessionStart` recover to `liveness="active"` and clear stale error evidence while they preserve explicit `push` notes; `Notification` sets `waiting_human`; `Stop`/`StopCancelled`/`SessionEnd` mark unfinished `doing` TODOs `unreported_idle`; subagent hooks (`subagent_type` set) never clobber parent liveness or `progress_note`.
+  - Log a redacted `hook.ingest` event and publish SSE `event: hook.ingest`.
 - **Reconciled tracking (`GET /api/v1/tracking?status=open|all&stale_sec=300`)**:
   - Group each issue into `working` (`doing` + `ask`), `remaining` (`todo`), and `done` buckets with counts.
-  - Reconcile live agent heartbeats to emit `stalled_todos`, `unreported_idle_todos`, and `untracked_agents`.
+  - Reconcile live agent heartbeats and error states to emit `errored_todos` (highest attention priority, `summary.errored_count`), `stalled_todos`, `unreported_idle_todos`, and `untracked_agents`.
 - **Real-time SSE (`GET /api/v1/events/stream`)**:
   - Stream all hub mutations as Server-Sent Events (`text/event-stream`) with monotonic integer `id:` and `event: <kind>`.
   - Resume after disconnect via `Last-Event-ID` header or `?after_id=<id>` query parameter (up to `?limit=500`, max `1000`).
@@ -229,7 +238,7 @@ Take over automatically when an agent hits rate limits, quota caps, or repeated 
 
 On every `spawn`, inject `roles/<role>.md` plus these 6 mandatory blocks into the initial prompt:
 
-1. **Session identity**: role (`root` / `worker`), self URI (`<tool>://<host>/<id>`), `parent` URI, issue & TODO IDs, close command (`omode todo done <issue> <todo>`).
+1. **Session identity and Questions-tab rule**: role (`root` / `worker`), self URI (`<tool>://<host>/<id>`), `parent` URI, issue & TODO IDs, close command (`omode todo done <issue> <todo>`), and the standing rule: never ask user decisions or approvals in terminal chat; ALWAYS register them in the Questions tab via `omode ask` (`--part`/`--opt`/`--rec`/`--doc`).
 2. **Built-in STE-Orwell writing rules**: embed the prompt injection block from `policy/ste-orwell.md` directly so every spawned agent writes compressed STE-Orwell English internally and human-language STE-Orwell to people with zero external skill dependency.
 3. **Parallel split (`merge-ci-flow`)**: split independent modules, crates, or UI/backend units across parallel workers: (a) commit shared contracts first, (b) run parallel workers on disjoint files in separate `git worktree` checkouts, (c) integrate hotspot files once in sequence at merge, and remove finished worktrees immediately.
 4. **Planner context preservation**: unless a task is one indivisible item, `planner` delegates deep research, edits, checks, and review to workers and reviewers.
