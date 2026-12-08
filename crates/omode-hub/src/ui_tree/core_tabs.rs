@@ -9,7 +9,8 @@ use crate::server::AppState;
 
 use super::{
     SelectOption, Tone, UiContext, UiNode, act_client, act_server, act_set, badge_node,
-    empty_card, hms_time, hstack, pct_encode_query, rel_time, short_agent, text_node, vstack,
+    empty_card, hms_time, hstack, pct_encode_query, rel_time, short_agent, short_doc_label,
+    text_node, vstack,
 };
 
 fn filter_chip(label: &str, pressed: bool, action: super::UiAction) -> UiNode {
@@ -188,10 +189,11 @@ pub(crate) async fn build_questions_tab(
                 if let Some(ref doc) = item.doc
                     && !doc.trim().is_empty()
                 {
+                    let doc_label = short_doc_label(doc);
                     meta_nodes.push(UiNode::Button {
                         key: None,
-                        label: format!("문서 {doc} ↗"),
-                        variant: Some("link".to_string()),
+                        label: format!("{doc_label} 열기 ↗"),
+                        variant: Some("chip".to_string()),
                         size: Some("sm".to_string()),
                         pressed: false,
                         disabled: false,
@@ -203,7 +205,7 @@ pub(crate) async fn build_questions_tab(
                             json!({
                                 "url": format!("/doc?p={}", pct_encode_query(doc)),
                                 "path": doc,
-                                "doc_id": doc
+                                "doc_id": doc_label
                             }),
                         ),
                     });

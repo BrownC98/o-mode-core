@@ -11,7 +11,7 @@ use crate::server::AppState;
 
 use super::{
     SelectOption, Tone, UiContext, UiNode, act_client, act_set, act_set_many, empty_card,
-    pct_encode_query, rel_time, short_agent, text_node,
+    pct_encode_query, rel_time, short_agent, short_doc_label, text_node,
 };
 
 struct ProjectMeta {
@@ -840,11 +840,12 @@ fn evidence_chip_nodes(t: &Todo, is_active: bool) -> Vec<UiNode> {
         .extra
         .get("doc")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
     {
+        let doc_label = short_doc_label(doc);
         chips.push(UiNode::Button {
             key: Some("ox_ev:doc".to_string()),
-            label: doc.to_string(),
+            label: format!("{doc_label} ↗"),
             variant: Some("chip".to_string()),
             size: Some("sm".to_string()),
             pressed: false,
@@ -857,7 +858,7 @@ fn evidence_chip_nodes(t: &Todo, is_active: bool) -> Vec<UiNode> {
                 json!({
                     "url": format!("/doc?p={}", pct_encode_query(doc)),
                     "path": doc,
-                    "doc_id": doc
+                    "doc_id": doc_label
                 }),
             ),
         });

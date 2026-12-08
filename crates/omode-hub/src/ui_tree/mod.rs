@@ -602,6 +602,55 @@ pub(crate) fn short_agent(raw: Option<&str>) -> String {
     s.to_string()
 }
 
+pub(crate) fn short_doc_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "문서".to_string();
+    }
+    let norm = trimmed.replace('\\', "/");
+    let base = norm
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed);
+    let stem = base
+        .strip_suffix(".html")
+        .or_else(|| base.strip_suffix(".HTML"))
+        .or_else(|| base.strip_suffix(".htm"))
+        .or_else(|| base.strip_suffix(".HTM"))
+        .or_else(|| base.strip_suffix(".md"))
+        .or_else(|| base.strip_suffix(".MD"))
+        .unwrap_or(base)
+        .trim();
+    if stem.is_empty() {
+        return "문서".to_string();
+    }
+    for prefix in ["MOCK-", "DEC-", "RPT-"] {
+        let plen = prefix.len();
+        if stem.len() > plen && stem.as_bytes()[..plen].eq_ignore_ascii_case(prefix.as_bytes()) {
+            let rest = &stem[plen..];
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                let after = &rest[digits_len..];
+                if after.is_empty()
+                    || after.starts_with('-')
+                    || after.starts_with('_')
+                    || after.starts_with('.')
+                {
+                    return format!("{prefix}{}", &rest[..digits_len]);
+                }
+            }
+        }
+    }
+    let mut chars = stem.chars();
+    let short: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
 pub(crate) fn pct_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -972,5 +1021,35 @@ mod tests {
         assert_eq!(short_agent(Some("PASEO://ws/a1")), "ws/a1");
         assert_eq!(short_agent(Some("   ")), "");
         assert_eq!(short_agent(None), "");
+    }
+
+    #[test]
+    fn short_doc_label_extracts_ids_and_handles_edge_cases() {
+        assert_eq!(
+            short_doc_label("C:/Users/<user>/docs/o-mode/mockups/MOCK-006-sidebar-4tabs-dev-ux.html"),
+            "MOCK-006"
+        );
+        assert_eq!(
+            short_doc_label(r"C:\Users\<user>\docs\o-mode\decisions\DEC-002-baton-mode.html"),
+            "DEC-002"
+        );
+        assert_eq!(
+            short_doc_label("/path/to/repo/docs/o-mode/reports/RPT-003-inquiry-approve.html"),
+            "RPT-003"
+        );
+        assert_eq!(short_doc_label("mock-012"), "MOCK-012");
+        assert_eq!(short_doc_label("dec-001.HTML"), "DEC-001");
+        assert_eq!(short_doc_label("rpt-7.md"), "RPT-7");
+        assert_eq!(
+            short_doc_label("/path/to/scratchpad/메시지-나무-설명.html"),
+            "메시지-나무-설명"
+        );
+        assert_eq!(
+            short_doc_label("/path/to/very-long-custom-document-name-without-id-prefix.html"),
+            "very-long-custom-documen…"
+        );
+        assert_eq!(short_doc_label("MOCK-123abc.html"), "MOCK-123abc");
+        assert_eq!(short_doc_label("   "), "문서");
+        assert_eq!(short_doc_label(".html"), "문서");
     }
 }

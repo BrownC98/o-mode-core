@@ -3768,4 +3768,201 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert!(list_s.contains("\"key\":\"ix_pj_loc\""), "project chip keeps location label (WSL)");
 }
 
+#[tokio::test]
+async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
+    fn collect_open_url_buttons<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        if let Some(obj) = v.as_object() {
+            if obj.get("type").and_then(Value::as_str) == Some("button")
+                && obj
+                    .get("action")
+                    .and_then(|a| a.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("open_url")
+            {
+                out.push(v);
+            }
+            for child in obj.values() {
+                collect_open_url_buttons(child, out);
+            }
+        } else if let Some(arr) = v.as_array() {
+            for item in arr {
+                collect_open_url_buttons(item, out);
+            }
+        }
+    }
+
+    let tok = "doc-chip-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    let mock_path = "C:/Users/<user>/docs/o-mode/mockups/MOCK-006-sidebar-4tabs-dev-ux.html";
+    let custom_path = "/path/to/scratchpad/메시지-나무-설명.html";
+
+    for (id, path, html) in [
+        ("MOCK-006", mock_path, "<!doctype html><html><body><h1>MOCK-006 OK</h1></body></html>"),
+        ("DOC-KR", custom_path, "<!doctype html><html><body><h1>KR DOC OK</h1></body></html>"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/docs/content",
+            Some(tok),
+            Some(json!({
+                "id": id,
+                "path": path,
+                "kind": "mockup",
+                "title": format!("Test {id}"),
+                "html_content": html
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Seed two open questions with full paths (standard ID + Korean custom filename)
+    for (text, doc) in [
+        ("MOCK-006 확인 요청", mock_path),
+        ("한국어 문서 확인 요청", custom_path),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/questions",
+            Some(tok),
+            Some(json!({
+                "text": text,
+                "from": "herdr://wsl/t159",
+                "issue": 137,
+                "todo": 1,
+                "doc": doc,
+                "opts": ["승인", "수정"],
+                "rec": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Seed issue + todos with evidence.doc full paths
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({
+            "id": 137,
+            "title": "o-mode-core doc chip bugfix",
+            "by": "herdr://wsl/t159"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    for (text, doc) in [
+        ("Standard mockup evidence", mock_path),
+        ("Korean doc evidence", custom_path),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/137/todos",
+            Some(tok),
+            Some(json!({
+                "text": text,
+                "state": "doing",
+                "agent": "herdr://wsl/t159",
+                "evidence": { "doc": doc }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // 1. Questions tab: chip buttons "{label} 열기 ↗", NOT link variant and NOT full path text
+    let (st, qs_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=questions&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut q_btns = Vec::new();
+    collect_open_url_buttons(&qs_tree["body"], &mut q_btns);
+    assert_eq!(q_btns.len(), 2, "expected 2 doc chip buttons on questions tab");
+
+    for (expected_label, expected_id, expected_path, expected_body_marker) in [
+        ("MOCK-006 열기 ↗", "MOCK-006", mock_path, "MOCK-006 OK"),
+        ("메시지-나무-설명 열기 ↗", "메시지-나무-설명", custom_path, "KR DOC OK"),
+    ] {
+        let btn = q_btns
+            .iter()
+            .find(|b| b["action"]["payload"]["path"].as_str() == Some(expected_path))
+            .unwrap_or_else(|| panic!("missing question doc button for {expected_path}"));
+        assert_eq!(btn["variant"].as_str(), Some("chip"));
+        assert_eq!(btn["size"].as_str(), Some("sm"));
+        assert_eq!(btn["tone"].as_str(), Some("info"));
+        assert_eq!(btn["label"].as_str(), Some(expected_label));
+        assert_eq!(btn["action"]["payload"]["doc_id"].as_str(), Some(expected_id));
+
+        // Verify /doc?p=... actually resolves with full path
+        let url = btn["action"]["payload"]["url"].as_str().unwrap();
+        assert!(url.starts_with("/doc?p="), "unexpected doc url: {url}");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "doc url must resolve: {url}");
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(expected_body_marker));
+    }
+
+    // 2. Issues tab: concise "{label} ↗" on ox_ev:doc chips with full path preserved
+    let iss_state = "%7B%22issue_density%22%3A%22full%22%2C%22issue_layout%22%3A%22list%22%7D";
+    let (st, iss_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={iss_state}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut i_btns = Vec::new();
+    collect_open_url_buttons(&iss_tree["body"], &mut i_btns);
+    assert_eq!(i_btns.len(), 2, "expected 2 ox_ev:doc chip buttons on issues tab");
+
+    for (expected_label, expected_id, expected_path) in [
+        ("MOCK-006 ↗", "MOCK-006", mock_path),
+        ("메시지-나무-설명 ↗", "메시지-나무-설명", custom_path),
+    ] {
+        let btn = i_btns
+            .iter()
+            .find(|b| b["action"]["payload"]["path"].as_str() == Some(expected_path))
+            .unwrap_or_else(|| panic!("missing issue evidence doc button for {expected_path}"));
+        assert_eq!(btn["key"].as_str(), Some("ox_ev:doc"));
+        assert_eq!(btn["variant"].as_str(), Some("chip"));
+        assert_eq!(btn["size"].as_str(), Some("sm"));
+        assert_eq!(btn["tone"].as_str(), Some("info"));
+        assert_eq!(btn["label"].as_str(), Some(expected_label));
+        assert_eq!(btn["action"]["payload"]["doc_id"].as_str(), Some(expected_id));
+        let url = btn["action"]["payload"]["url"].as_str().unwrap();
+        assert!(url.starts_with("/doc?p="));
+    }
+}
+
+
 
