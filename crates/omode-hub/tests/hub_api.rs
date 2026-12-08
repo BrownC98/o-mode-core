@@ -3054,3 +3054,284 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert!(cp_res["message"].as_str().unwrap().contains("0 findings"));
 }
 
+#[tokio::test]
+async fn hub_api_sdui_p1_security_auth_clear_keys_and_sync_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let policy_dir = repo_root.join("policy");
+    let roles_dir = repo_root.join("roles");
+    std::fs::create_dir_all(repo_root.join("crates")).unwrap();
+    let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    copy_dir_files(&real_root.join("policy"), &policy_dir);
+    copy_dir_files(&real_root.join("roles"), &roles_dir);
+
+    let herdr_dir = tmp.path().join("herdr");
+    let herdr_roles_dir = herdr_dir.join("roles");
+    std::fs::create_dir_all(&herdr_roles_dir).unwrap();
+    let backup_dir = tmp.path().join("backups");
+    let local_cfg_path = tmp.path().join("local.json");
+    let local_cfg = json!({
+        "backupDir": backup_dir.to_string_lossy(),
+        "targets": {
+            "herdr": {
+                "enabled": true,
+                "rolesDir": herdr_roles_dir.to_string_lossy(),
+                "programsJson": herdr_dir.join("programs.json").to_string_lossy(),
+                "batonJson": herdr_dir.join("baton.json").to_string_lossy()
+            }
+        }
+    });
+    std::fs::write(&local_cfg_path, serde_json::to_string_pretty(&local_cfg).unwrap()).unwrap();
+
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = HubDb::connect(data_dir.join("sdui_p1.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let tok = "p1-write-secret";
+    let app = build_router(
+        AppState::new(
+            db,
+            data_dir.display().to_string(),
+            Some(tok.into()),
+            policy_dir.clone(),
+        )
+        .with_roles_dir(Some(roles_dir))
+        .with_repo_root(Some(repo_root.clone()))
+        .with_local_config_path(Some(local_cfg_path)),
+    );
+
+    // P1 #1: check_public masks finding.match before cache/render AND gates results behind can_write
+    let synthetic_secret = ["gh", "p_", "SyntheticTokenValue1234567890abcdef"].concat();
+    let leak_file = repo_root.join("crates").join("leak_fixture.txt");
+    std::fs::write(&leak_file, format!("token = {synthetic_secret}\n")).unwrap();
+
+    let (st, cp_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "check_public", "tab": "security" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth_sec_json = serde_json::to_string(&cp_res["tree"]["body"]).unwrap();
+    assert!(auth_sec_json.contains("발견 1건"), "expected finding count for authenticated writer");
+    assert!(auth_sec_json.contains("***[redacted]"), "expected masked finding match");
+    assert!(
+        !auth_sec_json.contains(&synthetic_secret),
+        "raw secret must never be returned in SDUI tree"
+    );
+
+    // Unauthenticated D3=2 viewer must not see cached check_public findings at all
+    let (st, unauth_sec) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=security&viewport=wide",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let unauth_sec_json = serde_json::to_string(&unauth_sec["body"]).unwrap();
+    assert!(!unauth_sec_json.contains(&synthetic_secret));
+    assert!(!unauth_sec_json.contains("[redacted]"));
+    assert!(!unauth_sec_json.contains("발견 1건"));
+    std::fs::remove_file(&leak_file).unwrap();
+
+    // P1 #2 + #3: save_role returns clear_keys, sets banner_saved only for writers with write_gated dismiss
+    let (st, role_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_role",
+            "payload": { "key": "planner" },
+            "fields": {
+                "role_program:planner": "grok",
+                "role_model:planner": "gemini-4-neon",
+                "role_effort:planner": "high",
+                "role_duty:planner": "Updated planner duty"
+            },
+            "tab": "roles"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let role_clears: Vec<&str> = role_res["clear_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(role_clears.contains(&"role_program:planner"));
+    assert!(role_clears.contains(&"role_duty:planner"));
+    assert!(role_clears.contains(&"role_prompt:planner"));
+    let auth_banners = serde_json::to_string(&role_res["tree"]["banners"]).unwrap();
+    assert!(auth_banners.contains("\"key\":\"banner_saved\""));
+    assert!(auth_banners.contains("\"key\":\"btn_dismiss_saved\""));
+    assert!(auth_banners.contains("\"write_gated\":true"));
+
+    // Unauthenticated D3=2 viewer must NOT receive banner_saved / btn_dismiss_saved
+    let (st, unauth_roles) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=roles&viewport=wide",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let unauth_banners = serde_json::to_string(&unauth_roles["banners"]).unwrap();
+    assert!(!unauth_banners.contains("banner_saved"));
+    assert!(!unauth_banners.contains("btn_dismiss_saved"));
+
+    // P1 #3: save_baton, save_programs, save_intro return clear_keys
+    let (st, baton_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_baton",
+            "fields": { "baton_retry": "15", "baton_fbh": "2" },
+            "tab": "baton"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let baton_clears: Vec<&str> = baton_res["clear_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(baton_clears.contains(&"baton_retry"));
+    assert!(baton_clears.contains(&"baton_fbh"));
+    assert!(baton_clears.contains(&"baton_tpl"));
+
+    let (st, prog_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_programs",
+            "fields": {},
+            "tab": "programs"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        prog_res["clear_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("prog_cmd:"))
+    );
+
+    let (st, intro_get) = send_json(&app, Method::GET, "/api/v1/policy/intro", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let intro_text = intro_get["content"].as_str().unwrap().to_string();
+    let (st, intro_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_intro",
+            "fields": { "policy_intro_content": format!("{intro_text}\n# p1-sync-check\n") },
+            "tab": "security"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(intro_res["clear_keys"], json!(["policy_intro_content"]));
+
+    // P1 #4: sync_apply reaches 0 drift; subsequent policy edit invalidates last_sync_report
+    // so GET /api/v1/ui/tree?tab=sync runs SyncMode::Check and surfaces live drift immediately.
+    let (st, apply_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "sync_apply", "tab": "sync" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = apply_res;
+    // After apply, a fresh dry-run should report 0 changes
+    let (st, dry_after) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({ "action": "sync_dry_run", "tab": "sync" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let synced_hdr = serde_json::to_string(&dry_after["tree"]["header"]).unwrap();
+    assert!(synced_hdr.contains("4도구 동기화 일치"), "expected clean sync badge: {synced_hdr}");
+
+    // Mutate role prompt (synced to herdr rolesDir) -> must invalidate last_sync_report
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "save_role",
+            "payload": { "key": "planner" },
+            "fields": {
+                "role_prompt:planner": "# Planner prompt updated for drift test\n"
+            },
+            "tab": "roles"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Now open tab=sync without clicking dry-run -> must automatically run SyncMode::Check and report drift!
+    let (st, sync_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=sync&viewport=wide",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sync_hdr = serde_json::to_string(&sync_tree["header"]).unwrap();
+    assert!(
+        sync_hdr.contains("드리프트"),
+        "expected fresh drift count after policy edit invalidated last_sync_report, got: {sync_hdr}"
+    );
+
+    // P2 markers in console.html (open_url protocol allowlist, refresh clears localInputs, error re-render)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("parsed.protocol !== 'http:' && parsed.protocol !== 'https:'"));
+    assert!(html.contains("if (rawV !== '$value') S.localInputs.delete(k)"));
+    assert!(html.contains("S.localInputs.clear()"));
+}
+

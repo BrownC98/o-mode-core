@@ -14,8 +14,8 @@ use crate::server::{
 };
 
 use super::{
-    UiTreeResponse, auth_meta_for, build_ui_tree, normalize_runtime_opt, normalize_tab,
-    normalize_viewport,
+    UiTreeResponse, auth_meta_for, build_ui_tree, mask_finding_match, normalize_runtime_opt,
+    normalize_tab, normalize_viewport,
 };
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +150,14 @@ pub async fn post_ui_action(
                 obj.insert("rolePrompts".into(), json!({ key: prompt }));
             }
             save_policy_doc(&state, "roles", doc_val).await?;
+            clear_keys.extend([
+                format!("role_program:{key}"),
+                format!("role_effort:{key}"),
+                format!("role_model:{key}"),
+                format!("role_fallback:{key}"),
+                format!("role_duty:{key}"),
+                format!("role_prompt:{key}"),
+            ]);
             let notice = format!("역할 정책({key})을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.");
             state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
             notice
@@ -175,6 +183,11 @@ pub async fn post_ui_action(
             }
             let val = serde_json::to_value(&baton).map_err(HubError::Json)?;
             save_policy_doc(&state, "baton", val).await?;
+            clear_keys.extend([
+                "baton_retry".to_string(),
+                "baton_fbh".to_string(),
+                "baton_tpl".to_string(),
+            ]);
             let notice = "바통 정책을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
             state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
             notice
@@ -183,7 +196,9 @@ pub async fn post_ui_action(
             let mut progs: ProgramsPolicy =
                 serde_json::from_value(read_policy_json(&state, "programs")?)
                     .map_err(HubError::Json)?;
+            let mut prog_keys: Vec<String> = Vec::new();
             for (k, v) in progs.programs.iter_mut() {
+                prog_keys.push(format!("prog_cmd:{k}"));
                 if let Some(cmd_raw) = field_str(&req.fields, &format!("prog_cmd:{k}"))
                     && let Some(obj) = v.as_object_mut()
                 {
@@ -196,6 +211,7 @@ pub async fn post_ui_action(
             }
             let val = serde_json::to_value(&progs).map_err(HubError::Json)?;
             save_policy_doc(&state, "programs", val).await?;
+            clear_keys.extend(prog_keys);
             let notice = "프로그램 정책을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
             state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
             notice
@@ -249,18 +265,28 @@ pub async fn post_ui_action(
             let content = field_str(&req.fields, "policy_intro_content")
                 .ok_or_else(|| HubError::bad_request("missing_content", "Missing intro content"))?;
             save_policy_intro(&state, content).await?;
+            clear_keys.push("policy_intro_content".to_string());
             let notice = "부트 프롬프트(intro.md)를 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.".to_string();
             state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
             notice
         }
         "check_public" => {
-            let rep = execute_check_public(&state).await?;
+            let mut rep = execute_check_public(&state).await?;
             let ok = rep.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let cnt = rep
                 .get("findings")
                 .and_then(Value::as_array)
                 .map(Vec::len)
                 .unwrap_or(0);
+            if let Some(findings) = rep.get_mut("findings").and_then(Value::as_array_mut) {
+                for item in findings.iter_mut() {
+                    if let Some(obj) = item.as_object_mut()
+                        && let Some(raw_m) = obj.get("match").and_then(Value::as_str)
+                    {
+                        obj.insert("match".to_string(), Value::String(mask_finding_match(raw_m)));
+                    }
+                }
+            }
             state.ui_cache.write().await.last_check_public = Some(rep);
             if ok {
                 "공개 안전 검사 통과 (0 findings)".to_string()

@@ -738,6 +738,8 @@ pub(crate) async fn save_policy_intro(state: &AppState, content: &str) -> Result
         "data-overlay"
     };
 
+    state.ui_cache.write().await.last_sync_report = None;
+
     let ev = state
         .db
         .record_event(
@@ -963,6 +965,8 @@ pub(crate) async fn save_policy_doc(
             prompts_saved += 1;
         }
     }
+
+    state.ui_cache.write().await.last_sync_report = None;
 
     let ev = state
         .db
@@ -1212,6 +1216,8 @@ pub(crate) async fn execute_sync_restore(
         )
         .await;
 
+    state.ui_cache.write().await.last_sync_report = None;
+
     serde_json::to_value(report).map_err(HubError::Json)
 }
 
@@ -1269,6 +1275,8 @@ pub(crate) async fn update_local_config_targets(
         code: "local_config_write_failed",
         message: format!("Failed writing local.json: {e}"),
     })?;
+
+    state.ui_cache.write().await.last_sync_report = None;
 
     let (_, updated_cfg) = load_local_config(Some(&path.to_string_lossy()))
         .map_err(|e| HubError::bad_request("local_config_error", e.to_string()))?;

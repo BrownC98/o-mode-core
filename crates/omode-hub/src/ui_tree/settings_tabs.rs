@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 
 use crate::db::HubError;
 use crate::server::{
-    AppState, get_sync_backups_value, get_sync_status_value, read_grok_config_value,
-    read_policy_intro, read_policy_json, read_role_prompts, read_ste_orwell,
+    AppState, get_sync_backups_value, read_grok_config_value, read_policy_intro, read_policy_json,
+    read_role_prompts, read_ste_orwell,
 };
 
 use super::{
     KvItem, SelectOption, TableColumn, TableRow, Tone, UiContext, UiNode, act_client, act_server,
-    act_set, badge_node, empty_card, hms_time, hstack, text_node, vstack,
+    act_set, badge_node, empty_card, hms_time, hstack, mask_finding_match, text_node, vstack,
 };
 
 pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {
@@ -652,15 +652,19 @@ pub(crate) fn build_programs_tab(state: &AppState, ctx: &UiContext) -> Result<Ui
     Ok(vstack("md", vec![grok_card, progs_card]))
 }
 
-pub(crate) async fn build_sync_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {
-    let sync_st = get_sync_status_value(state, false).await?;
+pub(crate) fn build_sync_tab(
+    state: &AppState,
+    ctx: &UiContext,
+    sync_status: Option<&Value>,
+    cached_report: Option<&Value>,
+) -> Result<UiNode, HubError> {
+    let fallback_st = json!({ "available": false, "reason": "동기화 상태를 불러오지 못했습니다." });
+    let sync_st = sync_status.unwrap_or(&fallback_st);
     let backups = get_sync_backups_value(state)?;
     let avail = sync_st.get("available").and_then(Value::as_bool).unwrap_or(false);
     let reason = sync_st.get("reason").and_then(Value::as_str);
 
-    let cached_report = state.ui_cache.read().await.last_sync_report.clone();
     let report = cached_report
-        .as_ref()
         .or_else(|| sync_st.get("report").filter(|v| !v.is_null()));
 
     let mut nodes = Vec::new();
@@ -886,7 +890,11 @@ pub(crate) async fn build_security_tab(
 ) -> Result<UiNode, HubError> {
     let ste = read_ste_orwell(state).unwrap_or_else(|_| "불러오지 못했습니다.".into());
     let intro_res = read_policy_intro(state).ok();
-    let last_cp = state.ui_cache.read().await.last_check_public.clone();
+    let last_cp = if ctx.can_write {
+        state.ui_cache.read().await.last_check_public.clone()
+    } else {
+        None
+    };
 
     let ste_card = UiNode::Card {
         key: Some("sec_ste".into()),
@@ -1046,7 +1054,7 @@ pub(crate) async fn build_security_tab(
                         x.get("file").and_then(Value::as_str).unwrap_or("-"),
                         x.get("line").and_then(Value::as_i64).unwrap_or(0),
                         x.get("rule").and_then(Value::as_str).unwrap_or("-"),
-                        x.get("match").and_then(Value::as_str).unwrap_or("")
+                        mask_finding_match(x.get("match").and_then(Value::as_str).unwrap_or(""))
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1062,6 +1070,12 @@ pub(crate) async fn build_security_tab(
             });
         }
         out
+    } else if !ctx.can_write {
+        vec![text_node(
+            "쓰기 토큰 인증 후 공개 안전 검사 실행과 결과를 볼 수 있습니다.",
+            Some("muted"),
+            Some(Tone::Muted),
+        )]
     } else {
         vec![text_node(
             "검사를 누르면 비밀번호 · 경로 · IP · 금지어를 점검합니다.",

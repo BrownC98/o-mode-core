@@ -342,10 +342,14 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       for (const k of Object.keys(S.uiState)) {
         if (k.startsWith(action.clear_prefix)) delete S.uiState[k];
       }
+      for (const k of Array.from(S.localInputs.keys())) {
+        if (k.startsWith(action.clear_prefix)) S.localInputs.delete(k);
+      }
     }
     if (action.set) {
       for (const [k, rawV] of Object.entries(action.set)) {
         const v = rawV === '$value' ? valueOverride : rawV;
+        if (rawV !== '$value') S.localInputs.delete(k);
         if (k === 'tab') {
           S.tab = String(v || 'issues');
         } else {
@@ -372,13 +376,18 @@ html.embed .s-card { padding: 9px; gap: 7px; }
       } else if (action.name === 'open_url') {
         const rawUrl = p.url || (p.path ? `/doc?p=${encodeURIComponent(p.path)}` : '');
         if (!rawUrl) return;
-        const absUrl = new URL(rawUrl, location.origin).href;
-        if (EMBED || (window.parent && window.parent !== window)) {
-          postToParent({ type: 'omode:open-doc', path: String(p.path || p.doc_id || ''), url: absUrl });
-        } else {
-          window.open(absUrl, '_blank', 'noopener');
-        }
+        try {
+          const parsed = new URL(rawUrl, location.origin);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+          const absUrl = parsed.href;
+          if (EMBED || (window.parent && window.parent !== window)) {
+            postToParent({ type: 'omode:open-doc', path: String(p.path || p.doc_id || ''), url: absUrl });
+          } else {
+            window.open(absUrl, '_blank', 'noopener');
+          }
+        } catch (_) {}
       } else if (action.name === 'refresh') {
+        S.localInputs.clear();
         await fetchTree();
       } else if (action.name === 'set_token') {
         const raw = (S.localInputs.get(p.input_key || 'hub_token') || '').trim();
@@ -431,6 +440,10 @@ html.embed .s-card { padding: 9px; gap: 7px; }
         }
       } catch (err) {
         showToast(err.message || String(err), true);
+        if (S.tree) {
+          renderTree(S.tree);
+          setSseUi();
+        }
       }
     }
   }
@@ -780,13 +793,21 @@ html.embed .s-card { padding: 9px; gap: 7px; }
 
   async function tryUnlock(raw) {
     S.token = (raw || '').trim();
-    const res = await fetch('/api/v1/auth/status', { headers: headersJson() });
-    const a = await res.json().catch(() => ({}));
-    if (!a.authenticated) {
+    try {
+      const res = await fetch('/api/v1/auth/status', { headers: headersJson() });
+      const a = await res.json().catch(() => ({}));
+      if (!res.ok || !a.authenticated) {
+        S.token = '';
+        sessionStorage.removeItem('omode_hub_token');
+        $('#gate-err').textContent = '토큰이 일치하지 않습니다.';
+        showToast('토큰이 일치하지 않습니다.', true);
+        return;
+      }
+    } catch (_) {
       S.token = '';
       sessionStorage.removeItem('omode_hub_token');
-      $('#gate-err').textContent = '토큰이 일치하지 않습니다.';
-      showToast('토큰이 일치하지 않습니다.', true);
+      $('#gate-err').textContent = '허브에 연결할 수 없습니다.';
+      showToast('허브에 연결할 수 없습니다.', true);
       return;
     }
     sessionStorage.setItem('omode_hub_token', S.token);

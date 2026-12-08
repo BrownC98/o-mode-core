@@ -716,8 +716,9 @@ pub(crate) async fn build_ui_tree(
         ));
     }
 
-    let sync_status = get_sync_status_value(state, false).await.ok();
     let cached_sync = state.ui_cache.read().await.last_sync_report.clone();
+    let run_sync_check = ctx.tab == "sync" && cached_sync.is_none();
+    let sync_status = get_sync_status_value(state, run_sync_check).await.ok();
     let drift_report = cached_sync.as_ref().or_else(|| {
         sync_status.as_ref().and_then(|s| s.get("report")).filter(|v| !v.is_null())
     });
@@ -811,7 +812,9 @@ pub(crate) async fn build_ui_tree(
             )],
         });
     }
-    if let Some(msg) = state.ui_cache.read().await.last_saved_banner.clone() {
+    if auth.can_write
+        && let Some(msg) = state.ui_cache.read().await.last_saved_banner.clone()
+    {
         banners.push(UiNode::Card {
             key: Some("banner_saved".to_string()),
             title: Some(msg),
@@ -838,8 +841,8 @@ pub(crate) async fn build_ui_tree(
                     variant: Some("ghost".to_string()),
                     size: Some("sm".to_string()),
                     pressed: false,
-                    disabled: false,
-                    write_gated: false,
+                    disabled: !auth.can_write,
+                    write_gated: true,
                     badge: None,
                     tone: None,
                     action: act_server("dismiss_saved", Value::Null, vec![], None),
@@ -919,7 +922,12 @@ pub(crate) async fn build_ui_tree(
         "roles" => settings_tabs::build_roles_tab(state, &ctx)?,
         "baton" => settings_tabs::build_baton_tab(state, &ctx).await?,
         "programs" => settings_tabs::build_programs_tab(state, &ctx)?,
-        "sync" => settings_tabs::build_sync_tab(state, &ctx).await?,
+        "sync" => settings_tabs::build_sync_tab(
+            state,
+            &ctx,
+            sync_status.as_ref(),
+            cached_sync.as_ref(),
+        )?,
         "security" => settings_tabs::build_security_tab(state, &ctx).await?,
         _ => issues_tab::build_issues_tab(state, &ctx, &cross).await?,
     };
@@ -940,4 +948,18 @@ pub(crate) async fn build_ui_tree(
             time: now_iso(),
         },
     })
+}
+
+pub(crate) fn mask_finding_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with("[redacted]") {
+        return trimmed.to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 6 {
+        "[redacted]".to_string()
+    } else {
+        let prefix: String = chars[..3].iter().collect();
+        format!("{prefix}***[redacted]")
+    }
 }
