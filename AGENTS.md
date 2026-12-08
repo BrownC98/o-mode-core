@@ -14,6 +14,7 @@
 - `roles/*.md`: 역할별 기본 지침 본문(`lead`, `planner`, `designer`, `worker-easy`, `worker-mid`, `worker-high`, `reviewer`, `inquiry-resolver`).
 - `hub/`: Docker 허브 정의(`compose.yml`, `Dockerfile`).
 - `docs/BOOTSTRAP.md`: 새 개발 플랫폼 환경 구축 및 신규 어댑터 연동 런북.
+- `docs/PLUGIN-SPEC.md`: 개발환경 자동 감지 및 환경별 `o-mode` 플러그인 6대 필수 기능 구현 명세서.
 
 ## 2. 핵심 불변 정책
 
