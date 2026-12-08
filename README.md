@@ -9,7 +9,7 @@ Unified Single Source of Truth (SSOT) in Rust for o-mode static policy, cross-to
 에이전트에게 아래 한 줄을 복사해서 입력하세요.
 
 ```text
-https://github.com/BrownC98/o-mode-core 를 클론해 AGENTS.md·docs/BOOTSTRAP.md·docs/PLUGIN-SPEC.md 절차대로 이 머신에 o-mode 코어 구축부터 현재 개발환경에 맞는 o-mode 플러그인 구현·설치·연동까지 끝까지 완료해 줘: (1) OS·코딩 CLI·워크스페이스(Herdr·Paseo·Loom·Orca 또는 tmux·Zellij·WezTerm·VS Code·순수 CLI)를 자동 감지하고, (2) Rust release 빌드 후 ~/.local/bin/omode-core 설치와 OMODE_CORE_ROOT 설정, ~/.grok/config.toml에 [ui] permission_mode="always-approve"·follow_up_behavior="steer" 적용, ~/.o-mode/local.json 생성, hub/compose.yml로 Docker omode-hub 기동, omode-core sync --apply && --check(기존 Herdr .state가 있으면 migrate --apply && --verify)를 마친 뒤, (3) 이 개발환경에 o-mode 플러그인이 있으면 허브 브리지 연동·데몬 재기동까지 갱신하고, 없거나 기타 환경이면 docs/PLUGIN-SPEC.md 6대 필수 계약(에이전트 계층·허브 브리지+오프라인 폴백·MOCK/DEC/RPT 문서와 로컬 뷰어·바통 전환·merge-ci-flow 프롬프트 주입·라이브 준비 검증)대로 플러그인을 구현·설치해, (4) 허브 WAL·sync drift 0건·현재 세션 root 등록(hub cross-view)·테스트 이슈와 실제 워커 spawn/보고/정리 E2E·로컬 문서 뷰어 HTTP 200·check-public 0건을 모두 통과시키고 바로 o-mode로 개발을 시작할 명령·단축키·웹 URL을 정리해 보고해.
+https://github.com/BrownC98/o-mode-core 를 클론해 AGENTS.md·policy/ste-orwell.md·docs/BOOTSTRAP.md·docs/PLUGIN-SPEC.md 절차대로 이 머신에 o-mode 코어 구축부터 현재 개발환경에 맞는 o-mode 플러그인 구현·설치·연동까지 끝까지 완료해 줘: (1) OS·코딩 CLI·워크스페이스(Herdr·Paseo·Loom·Orca 또는 tmux·Zellij·WezTerm·VS Code·순수 CLI)를 자동 감지하고, (2) Rust release 빌드 후 ~/.local/bin/omode-core 설치와 OMODE_CORE_ROOT 설정, ~/.grok/config.toml에 [ui] permission_mode="always-approve"·follow_up_behavior="steer" 적용, ~/.o-mode/local.json 생성, hub/compose.yml로 Docker omode-hub 기동, omode-core sync --apply && --check(기존 Herdr .state가 있으면 migrate --apply && --verify)를 마친 뒤, (3) 이 개발환경에 o-mode 플러그인이 있으면 허브 브리지 연동·데몬 재기동까지 갱신하고, 없거나 기타 환경이면 docs/PLUGIN-SPEC.md 6대 필수 계약(에이전트 계층·허브 브리지+오프라인 폴백·MOCK/DEC/RPT 문서와 로컬 뷰어·바통 전환·policy/ste-orwell.md 내장 STE-Orwell 영어 규칙 및 merge-ci-flow 프롬프트 자동 주입·라이브 준비 검증, 외부 스킬 파일 불필요)대로 플러그인을 구현·설치해, (4) 허브 WAL·sync drift 0건·현재 세션 root 등록(hub cross-view)·테스트 이슈와 실제 워커 spawn/보고/정리 E2E·로컬 문서 뷰어 HTTP 200·check-public 0건을 모두 통과시키고 바로 o-mode로 개발을 시작할 명령·단축키·웹 URL을 정리해 보고해.
 ```
 
 ### 원격 허브 연결 (다른 머신에서 기존 `omode-hub` 공유)
@@ -25,12 +25,13 @@ docs/BOOTSTRAP.md 규칙대로 원격 omode-hub를 연결해 줘: 호스트는 O
 에이전트에게 아래 한 줄을 복사해서 입력하세요.
 
 ```text
-o-mode-core의 docs/PLUGIN-SPEC.md와 docs/BOOTSTRAP.md 7절 규약대로 새 도구 어댑터를 구현·연동해 줘: 표준 런타임 URI(<tool>://<host>/<id>)와 허브 REST 브리지(오프라인 로컬 폴백 포함), 6대 필수 플러그인 계약을 붙이고, crates/omode-common/src/models.rs·crates/omode-cli/src/sync.rs에 스킴·투영 타깃과 통합 테스트를 추가한 뒤 cargo test --workspace·cargo clippy --workspace --all-targets -- -D warnings·omode-core check-public 0건을 모두 통과시켜 보고해.
+o-mode-core의 docs/PLUGIN-SPEC.md·policy/ste-orwell.md와 docs/BOOTSTRAP.md 7절 규약대로 새 도구 어댑터를 구현·연동해 줘: 표준 런타임 URI(<tool>://<host>/<id>)와 허브 REST 브리지(오프라인 로컬 폴백 포함), 6대 필수 플러그인 계약(내장 STE-Orwell 규칙 프롬프트 주입 포함)을 붙이고, crates/omode-common/src/models.rs·crates/omode-cli/src/sync.rs에 스킴·투영 타깃과 통합 테스트를 추가한 뒤 cargo test --workspace·cargo clippy --workspace --all-targets -- -D warnings·omode-core check-public 0건을 모두 통과시켜 보고해.
 ```
 
 ## 문서 / Documentation
 
-- [`AGENTS.md`](AGENTS.md) — 에이전트·개발자 공용 개발 지침 (저장소 구조, 불변 정책, 병렬 협업, Public 보안 및 표준 검증 명령)
+- [`AGENTS.md`](AGENTS.md) — 에이전트·개발자 공용 개발 지침 (저장소 구조, 불변 정책, 내장 STE-Orwell 규칙, 병렬 협업, Public 보안 및 표준 검증 명령)
+- [`policy/ste-orwell.md`](policy/ste-orwell.md) — 외부 스킬 없이 `o-mode`에 내장하는 공용 STE-Orwell 작성 표준 및 플러그인 프롬프트 주입 블록
 - [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md) — 새 개발 플랫폼(macOS · Linux · Windows/WSL2)에서 코어 구축부터 플러그인 연동·E2E 준비 검증까지 완료하는 런북
 - [`docs/PLUGIN-SPEC.md`](docs/PLUGIN-SPEC.md) — 개발환경 자동 감지 매트릭스와 환경별 `o-mode` 플러그인 6대 필수 기능 계약 · 구현 명세서
 
@@ -39,7 +40,7 @@ o-mode-core의 docs/PLUGIN-SPEC.md와 docs/BOOTSTRAP.md 7절 규약대로 새 �
 Rust Cargo Workspace (단일 언어 코드베이스):
 
 1. **`crates/omode-common`** (`serde`, `serde_json`, `thiserror`, `chrono`, `regex`)
-   - 정적 정책 스키마(`policy/roles.json`, `policy/baton.json`, `policy/programs.json`, `roles/*.md`) 및 머신별 로컬 설정(`~/.o-mode/local.json`, 저장소 밖).
+   - 정적 정책 스키마(`policy/roles.json`, `policy/baton.json`, `policy/programs.json`, `policy/ste-orwell.md`, `roles/*.md`) 및 머신별 로컬 설정(`~/.o-mode/local.json`, 저장소 밖).
    - 불변 규칙 검증:
      - `cursor` CLI는 쓰지 않고 `grok`(Grok Build CLI)으로 치환한다.
      - Grok 모델은 `designer`만 `claude-opus-5-5` · `medium`, 그 밖의 모든 Grok 실행은 `gemini-4-neon` · `high`로 고정한다.
