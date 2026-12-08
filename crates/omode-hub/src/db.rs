@@ -55,7 +55,7 @@ const QUESTION_KNOWN: &[&str] = &[
 ];
 const DOC_KNOWN: &[&str] = &[
     "path", "id", "kind", "title", "state", "version", "open", "author", "owner", "project",
-    "checked", "created", "updated", "lastAnswer",
+    "checked", "created", "updated", "lastAnswer", "html_content", "htmlContent",
 ];
 const BATON_KNOWN: &[&str] = &[
     "at", "from", "to", "kind", "model", "effort", "reason", "file", "steps",
@@ -545,6 +545,13 @@ impl HubDb {
         Ok(())
     }
 
+    fn stream_payload_for(kind: &str, payload: Option<Value>) -> Option<Value> {
+        match kind {
+            "doc.answered" | "question.answered" => payload,
+            _ => None,
+        }
+    }
+
     async fn log_event_tx(
         tx: &mut Transaction<'_, Sqlite>,
         kind: &str,
@@ -554,6 +561,7 @@ impl HubDb {
         payload: Option<Value>,
     ) -> Result<StreamEvent, HubError> {
         let created_at = now_iso();
+        let payload_str = payload.as_ref().map(|v| v.to_string());
         let res = sqlx::query(
             "INSERT INTO events (kind, entity_type, entity_id, actor, payload_json, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -562,7 +570,7 @@ impl HubDb {
         .bind(entity_type)
         .bind(entity_id)
         .bind(actor)
-        .bind(payload.map(|v| v.to_string()))
+        .bind(payload_str)
         .bind(&created_at)
         .execute(&mut **tx)
         .await?;
@@ -571,6 +579,7 @@ impl HubDb {
             kind: kind.to_string(),
             entity_type: entity_type.map(str::to_string),
             entity_id: entity_id.map(str::to_string),
+            payload: Self::stream_payload_for(kind, payload),
             created_at,
         })
     }
@@ -622,7 +631,7 @@ impl HubDb {
     ) -> Result<Vec<StreamEvent>, HubError> {
         let safe_limit = limit.clamp(1, 1001);
         let rows = sqlx::query(
-            "SELECT id, kind, entity_type, entity_id, created_at
+            "SELECT id, kind, entity_type, entity_id, payload_json, created_at
              FROM events
              WHERE id > ?
              ORDER BY id ASC
@@ -634,12 +643,17 @@ impl HubDb {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| StreamEvent {
-                id: r.get("id"),
-                kind: r.get("kind"),
-                entity_type: r.get("entity_type"),
-                entity_id: r.get("entity_id"),
-                created_at: r.get("created_at"),
+            .map(|r| {
+                let kind: String = r.get("kind");
+                let payload = Self::stream_payload_for(&kind, parse_opt_json(r.get("payload_json")));
+                StreamEvent {
+                    id: r.get("id"),
+                    kind,
+                    entity_type: r.get("entity_type"),
+                    entity_id: r.get("entity_id"),
+                    payload,
+                    created_at: r.get("created_at"),
+                }
             })
             .collect())
     }
@@ -815,19 +829,21 @@ impl HubDb {
             }
         });
         let doc_id = val_str(obj, "id");
+        let html_content = val_str(obj, "html_content").or_else(|| val_str(obj, "htmlContent"));
         sqlx::query(
             "INSERT INTO docs (
                path, doc_id, kind, title, state, version, open_json,
                author, owner, project, checked_json, created_at, updated_at,
-               last_answer_json, extra_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               last_answer_json, extra_json, html_content
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET
                doc_id = excluded.doc_id, kind = excluded.kind, title = excluded.title,
                state = excluded.state, version = excluded.version, open_json = excluded.open_json,
                author = excluded.author, owner = excluded.owner, project = excluded.project,
                checked_json = excluded.checked_json, created_at = excluded.created_at,
                updated_at = excluded.updated_at, last_answer_json = excluded.last_answer_json,
-               extra_json = excluded.extra_json",
+               extra_json = excluded.extra_json,
+               html_content = COALESCE(excluded.html_content, docs.html_content)",
         )
         .bind(doc_path)
         .bind(&doc_id)
@@ -844,6 +860,7 @@ impl HubDb {
         .bind(&updated)
         .bind(val_json(obj, "lastAnswer"))
         .bind(pick_extra(obj, DOC_KNOWN))
+        .bind(html_content)
         .execute(&mut **tx)
         .await?;
 
@@ -2380,11 +2397,18 @@ impl HubDb {
         let obj = input.as_object().ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
         let force = obj.get("force").and_then(Value::as_bool).unwrap_or(false);
         let mut tx = self.begin_write().await?;
-        let (status,) = sqlx::query_as::<_, (String,)>("SELECT status FROM questions WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| HubError::not_found("question_not_found", format!("Question Q{id} not found")))?;
+        let row = sqlx::query(
+            "SELECT status, from_agent, issue_id, todo_n, doc FROM questions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| HubError::not_found("question_not_found", format!("Question Q{id} not found")))?;
+        let status: String = row.get("status");
+        let from_agent: Option<String> = row.get("from_agent");
+        let issue_id: Option<i64> = row.get("issue_id");
+        let todo_n: Option<i64> = row.get("todo_n");
+        let q_doc: Option<String> = row.get("doc");
         if status != "open" && !force {
             return Err(HubError::conflict("already_answered", format!("Question Q{id} is already answered")));
         }
@@ -2399,13 +2423,46 @@ impl HubDb {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let answer_text = answer
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                answer
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let answer_by = answer.get("by").and_then(Value::as_str).map(str::to_string);
+        let to_agent = answer
+            .get("to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| from_agent.clone());
         let ev = Self::log_event_tx(
             &mut tx,
-            "question.answer",
+            "question.answered",
             Some("question"),
             Some(&id.to_string()),
-            answer.get("by").and_then(Value::as_str),
-            Some(json!({ "choice": answer.get("choice") })),
+            answer_by.as_deref(),
+            Some(json!({
+                "id": id,
+                "choice": answer.get("choice"),
+                "label": answer.get("label"),
+                "text": answer_text,
+                "from": from_agent,
+                "to": to_agent,
+                "by": answer_by,
+                "issue": issue_id,
+                "todo": todo_n,
+                "doc": q_doc,
+            })),
         )
         .await?;
         tx.commit().await?;
@@ -2461,10 +2518,81 @@ impl HubDb {
         {
             return Ok(Some(r));
         }
-        Ok(sqlx::query("SELECT * FROM docs WHERE doc_id = ? ORDER BY updated_at DESC LIMIT 1")
-            .bind(id_or_path)
-            .fetch_optional(&mut **tx)
-            .await?)
+        Ok(sqlx::query(
+            "SELECT * FROM docs WHERE LOWER(doc_id) = LOWER(?) ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(id_or_path.trim())
+        .fetch_optional(&mut **tx)
+        .await?)
+    }
+
+    pub async fn get_doc_html(&self, id_or_path: &str) -> Result<Option<(Doc, Option<String>)>, HubError> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = Self::find_doc_row_tx(&mut tx, id_or_path).await? else {
+            return Ok(None);
+        };
+        let html: Option<String> = row.get("html_content");
+        let doc = Self::row_to_doc(&row);
+        tx.commit().await?;
+        Ok(Some((doc, html)))
+    }
+
+    pub async fn upsert_doc_content(&self, input: Value) -> Result<Doc, HubError> {
+        let obj = input
+            .as_object()
+            .ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
+        let html = val_str(obj, "html_content")
+            .or_else(|| val_str(obj, "htmlContent"))
+            .ok_or_else(|| HubError::bad_request("missing_html_content", "html_content is required"))?;
+        let raw_key = val_str(obj, "path")
+            .or_else(|| val_str(obj, "id"))
+            .or_else(|| val_str(obj, "doc_id"))
+            .ok_or_else(|| HubError::bad_request("missing_path", "Doc path or id is required"))?;
+        let mut tx = self.begin_write().await?;
+        let ts = now_iso();
+        let doc_path = if let Some(existing) = Self::find_doc_row_tx(&mut tx, &raw_key).await? {
+            let p: String = existing.get("path");
+            let mut merged = serde_json::to_value(Self::row_to_doc(&existing))?
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in obj {
+                merged.insert(k.clone(), v.clone());
+            }
+            merged.insert("path".into(), Value::String(p.clone()));
+            merged.insert("html_content".into(), Value::String(html));
+            merged.insert("updated".into(), Value::String(ts.clone()));
+            Self::upsert_doc_row_tx(&mut tx, &p, &merged, Some(&ts)).await?;
+            p
+        } else {
+            let p = normalize_doc_path(&raw_key);
+            if p.trim().is_empty() {
+                return Err(HubError::bad_request("missing_path", "Doc path cannot be empty"));
+            }
+            let mut merged = obj.clone();
+            merged.insert("path".into(), Value::String(p.clone()));
+            merged.insert("html_content".into(), Value::String(html));
+            merged.insert("updated".into(), Value::String(ts.clone()));
+            Self::upsert_doc_row_tx(&mut tx, &p, &merged, Some(&ts)).await?;
+            p
+        };
+        let row = sqlx::query("SELECT * FROM docs WHERE path = ?")
+            .bind(&doc_path)
+            .fetch_one(&mut *tx)
+            .await?;
+        let doc = Self::row_to_doc(&row);
+        let ev = Self::log_event_tx(
+            &mut tx,
+            "doc.upsert",
+            Some("doc"),
+            doc.id.as_deref().or(Some(&doc_path)),
+            doc.owner.as_deref().or(doc.author.as_deref()),
+            Some(json!({ "path": doc_path, "has_html": true })),
+        )
+        .await?;
+        tx.commit().await?;
+        self.publish_event(ev);
+        Ok(doc)
     }
 
     async fn list_docs_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<DocsList, HubError> {
@@ -2619,7 +2747,21 @@ impl HubDb {
             .bind(&doc_path)
             .execute(&mut *tx)
             .await?;
-        let ev = Self::log_event_tx(&mut tx, "doc.answer", Some("doc"), doc_id.as_deref().or(Some(&doc_path)), by.as_deref(), Some(json!({ "to": to }))).await?;
+        let ev = Self::log_event_tx(
+            &mut tx,
+            "doc.answered",
+            Some("doc"),
+            doc_id.as_deref().or(Some(&doc_path)),
+            by.as_deref(),
+            Some(json!({
+                "doc_id": doc_id,
+                "path": doc_path,
+                "to": to,
+                "text": inserted.text,
+                "by": by,
+            })),
+        )
+        .await?;
         tx.commit().await?;
         self.publish_event(ev);
         Ok(inserted)

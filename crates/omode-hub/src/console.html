@@ -11,7 +11,8 @@
   --line: #e2e5e9; --sel: #eceef1; --nav: #eceef2;
   --acc: #a4581a; --acc-h: #8c4914; --acc-t: #a4581a14;
   --working: #b3610f; --blocked: #c0392b; --done: #2b7149; --idle: #6b7079; --trunk: #8a9099;
-  --warn-bg: #fdf3e4; --warn-fg: #7a4a08; --bad-bg: #fbeceb; --bad-fg: #8f2a20; --ok-bg: #eaf4ee;
+  --info: #2a5f96; --warn: #9a6000;
+  --warn-bg: #fdf3e4; --warn-fg: #7a4a08; --bad-bg: #fbeceb; --bad-fg: #8f2a20; --ok-bg: #eaf4ee; --info-bg: #eaf2fa;
   --font: "Pretendard", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
   --mono: "JetBrains Mono", Consolas, "D2Coding", monospace;
 }
@@ -23,6 +24,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 .m, code { font-family: var(--mono); font-size: 12.5px; font-variant-ligatures: none; }
+[hidden] { display: none !important; }
 .mu { color: var(--mute); }
 .ic { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ic.sm { width: 13px; height: 13px; }
@@ -118,48 +120,182 @@ button.pill:hover { border-color: var(--acc); }
 .st.done { color: var(--done); background: var(--done); }
 .st.idle { color: var(--idle); }
 
-/* Issue cards (zero duplication) */
-.iss { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--line); min-width: 0; }
-.iss:first-child { border-top: 0; padding-top: 2px; }
-.iss-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; min-width: 0; }
-.iss-h .no { font: 700 12px var(--mono); color: var(--mute); flex: none; }
-.iss-h .ititle { flex: 1 1 200px; font-size: 14px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; word-break: keep-all; }
-.iss-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: 12px; color: var(--mute); }
-.iss-now { font-size: 12.5px; color: var(--fg); background: var(--bg); border-left: 3px solid var(--working); padding: 5px 9px; border-radius: 0 6px 6px 0; overflow-wrap: anywhere; }
-.iss-now b { color: var(--working); font-size: 11.5px; margin-right: 5px; }
+/* Issue view — MOCK-005 v3 cross-surface parity (D1=1 D2=2 D3=1 D4=1 D5=1 D6=1) */
+.ix-fleet { display: flex; flex-wrap: wrap; gap: 5px; }
+.ix-fleet button { flex: 1 1 82px; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 2px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--mute); font-size: 12px; white-space: nowrap; }
+.ix-fleet button b { color: var(--fg); font-size: 13px; }
+.ix-fleet button:hover { border-color: var(--acc); }
+.ix-fleet button[aria-pressed="true"] { background: var(--sel); border-color: var(--fg); color: var(--fg); font-weight: 700; }
+.ix-fleet .att.has { color: var(--bad-fg); border-color: #df9a94; background: var(--bad-bg); }
+.ix-fleet .att.has b { color: var(--bad-fg); }
+.ix-fleet .att.zero, .ix-fleet .att.zero b { color: var(--done); }
 
-.steps { display: flex; gap: 0; margin: 2px 0; }
-.steps li { flex: 1 1 0; min-width: 0; display: grid; justify-items: center; gap: 3px; position: relative; font-size: 11px; color: var(--mute); text-align: center; }
-.steps li::before { content: ""; position: absolute; top: 8px; left: calc(-50% + 9px); right: calc(50% + 9px); height: 2px; background: #c4c8ce; }
-.steps li:first-child::before { display: none; }
-.steps li.done::before, .steps li.doing::before { background: var(--done); }
-.steps .sdot { width: 17px; height: 17px; border-radius: 50%; border: 2px solid #c4c8ce; background: var(--card); display: grid; place-items: center; position: relative; z-index: 1; font-size: 10px; font-weight: 700; color: #fff; }
-.steps li.done .sdot { background: var(--done); border-color: var(--done); }
-.steps li.doing .sdot { border-color: var(--working); box-shadow: inset 0 0 0 3px var(--card), inset 0 0 0 8px var(--working); }
-.steps li.doing .lb { color: var(--working); font-weight: 700; }
-.steps li.done .lb { color: var(--fg); }
-.steps .lb { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.ix-list { display: grid; gap: 12px; min-width: 0; }
+.ix-grp { display: grid; gap: 6px; min-width: 0; }
+.ix-sec { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; background: none; border: 0; padding: 0; font-size: 12.5px; font-weight: 700; color: var(--mute); text-align: left; }
+.ix-sec .ln { flex: 1; height: 1px; background: var(--line); }
+.ix-sec .hint { font-weight: 500; font-size: 11.5px; color: var(--mute); }
+.ix-sec.att { color: var(--bad-fg); }
+.ix-sec.run { color: var(--working); }
+.ix-sec.done { color: var(--done); }
+.ix-sec.pj { color: var(--fg); }
+.ix-sq { width: 8px; height: 8px; border-radius: 2px; flex: none; display: inline-block; }
+.ix-gc { font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 999px; color: var(--bad-fg); background: var(--bad-bg); white-space: nowrap; }
+.ix-gn { font-weight: 500; font-size: 11.5px; color: var(--mute); white-space: nowrap; }
 
-.bk { display: grid; gap: 5px; min-width: 0; }
-.bk-h { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; }
-.bk-h.doing { color: var(--working); }
-.bk-h.todo { color: var(--mute); }
-.bk-h.done { color: var(--done); }
-.todos { display: grid; gap: 5px; }
-.todo { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 7px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); min-width: 0; }
-.todo.doing { border-color: #e6c49c; background: #fffaf3; }
+.ix-cards { display: grid; gap: 8px; min-width: 0; }
+.ix-wide .ix-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.ix-wide .ix-cards > .ix-card.open.has-par { grid-column: 1 / -1; }
+
+/* Web Kanban: project rows x status columns (D3=1) */
+.ix-swim { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; align-items: start; min-width: 0; }
+.ix-swim .sh { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; background: var(--sel); border: 1px solid var(--line); font-size: 12.5px; font-weight: 700; }
+.ix-swim .sh b { color: var(--fg); }
+.ix-swim .sh.att { color: var(--bad-fg); }
+.ix-swim .sh.run { color: var(--working); }
+.ix-swim .sh.done { color: var(--done); }
+.ix-swim .lh { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 2px 0 4px; border-bottom: 1px solid var(--line); font-size: 12.5px; font-weight: 700; }
+.ix-swim .cell { display: grid; gap: 7px; align-content: start; min-width: 0; min-height: 8px; }
+
+.ix-card { background: var(--card); border: 1px solid var(--line); border-radius: 9px; min-width: 0; overflow: hidden; }
+.ix-card.att.err, .ix-card.att.idl { border-color: #d9827b; background: #fff9f8; }
+.ix-card.att.stl { border-color: #deb46e; background: #fffcf5; }
+.ix-card.att.ask { border-color: #d9827b; background: #fff9f8; }
+.ix-card.closed { background: #fafbfc; }
+.ix-hd { display: grid; gap: 4px; width: 100%; padding: 9px 11px 7px; background: none; border: 0; text-align: left; color: var(--fg); min-width: 0; }
+.ix-hd:hover .ix-tt { text-decoration: underline; text-decoration-color: var(--mute); text-underline-offset: 3px; }
+.ix-l1 { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; }
+.ix-l1 .no { font: 700 11.5px var(--mono); color: var(--mute); }
+.ix-l1 .sp { flex: 1 1 0; }
+.ix-l1 .fa { font-size: 10px; color: var(--mute); width: 12px; text-align: center; flex: none; }
+.ix-pj { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 7px; border-radius: 5px; font-size: 11px; background: var(--sel); color: var(--fg); border: 1px solid var(--line); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ix-pj .lc { color: var(--mute); }
+.ix-par { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; color: var(--info); background: var(--info-bg); }
+.ix-par .bars { display: inline-flex; gap: 2px; align-items: center; }
+.ix-par .bars i { width: 2px; height: 9px; border-radius: 1px; background: currentColor; display: block; }
+.ix-stage { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--working); background: var(--warn-bg); max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ix-stage.ok { color: var(--done); background: var(--ok-bg); }
+.ix-stage.none { color: var(--mute); background: var(--sel); }
+.ix-stage.err, .ix-stage.idl, .ix-stage.ask { color: var(--bad-fg); background: var(--bad-bg); }
+.ix-stage.stl { color: var(--warn-fg); background: var(--warn-bg); }
+.ix-tt { font-size: 13.5px; font-weight: 700; line-height: 1.4; word-break: keep-all; overflow-wrap: anywhere; }
+
+/* Collapsed line 3 & parallel lanes */
+.ix-l3 { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 7px; padding: 0 11px 9px; font-size: 12px; color: var(--mute); min-width: 0; }
+.ix-l3 > b { font-weight: 700; }
+.ix-l3.err > b, .ix-l3.idl > b, .ix-l3.ask > b { color: var(--bad-fg); }
+.ix-l3.stl > b { color: var(--warn-fg); }
+.ix-l3 .ok { color: var(--done); font-weight: 600; }
+.ix-l3 code { font: 11.5px var(--mono); color: var(--fg); overflow-wrap: anywhere; }
+.ix-lanes { padding: 0 11px 9px; display: grid; gap: 4px; min-width: 0; }
+.ix-lanes li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; font-size: 12px; color: var(--mute); min-width: 0; }
+.ix-lanes .ag { font: 11px var(--mono); color: var(--fg); display: inline-flex; align-items: center; gap: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ix-lanes button.ag { background: none; border: 0; padding: 0; cursor: pointer; }
+.ix-lanes button.ag:hover { color: var(--acc); text-decoration: underline; }
+.ix-lanes li.att b { font-weight: 700; }
+.ix-lanes li.err b, .ix-lanes li.idl b, .ix-lanes li.ask b { color: var(--bad-fg); }
+.ix-lanes li.stl b { color: var(--warn-fg); }
+.ix-lanes .more { font-size: 11.5px; color: var(--mute); }
+.ix-act { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; color: var(--fg); font: 11.5px var(--mono); overflow-wrap: anywhere; }
+.ix-act b { font-weight: 700; color: var(--info); flex: none; white-space: nowrap; }
+.ix-wt { display: inline-flex; align-items: center; min-height: 19px; padding: 0 6px; border-radius: 4px; border: 1px dashed var(--dim); font: 11px var(--mono); color: var(--mute); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+
+/* Expanded card body + container query for parallel fork-join */
+.ix-bd { display: grid; gap: 8px; padding: 2px 11px 11px; min-width: 0; container-type: inline-size; }
+
+/* Dynamic agent-authored stage strip (D6=1) */
+.sg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; font-size: 11.5px; color: var(--mute); min-width: 0; padding: 2px 0; }
+.sg .p { color: var(--fg); white-space: nowrap; }
+.sg .p::before { content: "✓ "; color: var(--done); font-weight: 700; }
+.sg .sep { color: var(--dim); }
+.sg .c { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 7px; border-radius: 999px; font-weight: 700; white-space: nowrap; color: var(--working); background: var(--warn-bg); }
+.sg .c.err, .sg .c.idl, .sg .c.ask { color: var(--bad-fg); background: var(--bad-bg); }
+.sg .c.stl { color: var(--warn-fg); background: var(--warn-bg); }
+.sg .par { font-weight: 600; color: var(--mute); }
+.sg .nx { white-space: nowrap; }
+.sg .nxl { font-weight: 700; color: var(--mute); }
+.sg .more { font-style: normal; white-space: nowrap; }
+.sg .ix-ratio { margin-left: auto; font: 700 11.5px var(--mono); color: var(--fg); }
+
+/* Chronological timeline (D5=1): 완료 -> 작업 중 -> 아직 안 한 일 */
+.tl { display: grid; gap: 0; position: relative; min-width: 0; }
+.tl > li { position: relative; padding: 0 0 8px 20px; min-width: 0; }
+.tl > li:last-child { padding-bottom: 0; }
+.tl > li::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.tl > li:first-child::before { top: 10px; }
+.tl > li:last-child::before { bottom: calc(100% - 10px); }
+.tl > li:only-child::before { display: none; }
+.tl .nd { position: absolute; left: 0; top: 3px; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--dim); background: var(--card); display: grid; place-items: center; font-size: 9px; font-weight: 700; color: #fff; }
+.tl .nd.done { background: var(--done); border-color: var(--done); }
+.tl .nd.act { border-color: var(--working); background: var(--warn-bg); }
+.tl .nd.todo { border-color: var(--dim); background: var(--card); }
+.tl .nd.hd { width: 10px; height: 10px; left: 2px; top: 6px; border: 0; background: var(--line); }
+.tl-h { display: flex; align-items: center; gap: 6px; width: 100%; background: none; border: 0; padding: 2px 0; font-size: 12px; font-weight: 700; color: var(--mute); text-align: left; min-height: 22px; min-width: 0; }
+.tl-h.done { color: var(--done); }
+.tl-h.act { color: var(--working); }
+.tl-h .tl-lb { flex: none; white-space: nowrap; }
+.tl-h .hint { flex: 1 1 0; font-weight: 500; font-size: 11.5px; color: var(--mute); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-d { display: grid; gap: 3px; min-width: 0; }
+.tl-d .r1 { display: flex; flex-wrap: wrap; gap: 3px 7px; align-items: baseline; min-width: 0; }
+.tl-d .tx { font-size: 12.5px; color: var(--fg); line-height: 1.45; text-decoration: none; overflow-wrap: anywhere; }
+.tl-d .sm { font-size: 12px; color: var(--mute); line-height: 1.45; overflow-wrap: anywhere; }
+.tl-d .meta2 { font: 11px var(--mono); color: var(--mute); }
+
+/* Fork-join parallel block (D5=1) */
+.tl-pb { display: grid; gap: 6px; padding: 8px; border-radius: 8px; background: #fff9f0; border: 1px solid #ead1b2; min-width: 0; }
+.tl-par { display: grid; gap: 7px; position: relative; padding-left: 14px; min-width: 0; }
+.tl-par::before { content: ""; position: absolute; left: 0; top: -4px; bottom: 14px; width: 2px; border-radius: 1px; background: #d99b56; }
+.tl-par > .todo { position: relative; }
+.tl-par > .todo::before { content: ""; position: absolute; left: -15px; top: 14px; width: 14px; height: 2px; background: #d99b56; }
+@container (min-width: 520px) {
+  .tl-par { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); padding-left: 0; }
+  .tl-par::before, .tl-par > .todo::before { display: none; }
+}
+
+.todo { display: grid; gap: 5px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); min-width: 0; }
+.todo.doing { border-color: #e6c49c; background: #fffdf9; }
 .todo.ask { border-color: var(--blocked); background: var(--bad-bg); }
 .todo.errored { border-color: var(--blocked); background: var(--bad-bg); }
-.todo.errored .iss-now { border-left-color: var(--blocked); }
-.todo.errored .iss-now b { color: var(--bad-fg); }
+.todo.stl { border-color: #deb46e; background: var(--warn-bg); }
+.todo.idl { border-color: var(--blocked); background: var(--bad-bg); }
 .todo.done { background: var(--bg); }
+.todo-hd { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.todo-bd { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.todo-bd.doing { color: var(--working); background: var(--warn-bg); }
+.todo-bd.ask, .todo-bd.errored, .todo-bd.idl { color: var(--bad-fg); background: var(--bad-bg); }
+.todo-bd.stl { color: var(--warn-fg); background: var(--warn-bg); }
+.todo-bd.todo { color: var(--mute); background: var(--sel); }
+.todo-bd.done { color: var(--done); background: var(--ok-bg); }
 .todo .tx { font-size: 13px; line-height: 1.45; color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
-.todo .tmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-top: 4px; font-size: 11.5px; color: var(--mute); }
-.todo .tnote { margin-top: 3px; font-size: 12px; color: var(--mute); overflow-wrap: anywhere; }
-.todo .tsum { margin-top: 3px; font-size: 12px; color: var(--done); font-weight: 600; overflow-wrap: anywhere; }
-.ev-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
-.ev-chip { font: 11px var(--mono); padding: 1px 6px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--fg); }
+.todo .tx.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.todo .lk { justify-self: start; background: none; border: 0; padding: 0; color: var(--acc); font-size: 11.5px; text-decoration: underline; text-underline-offset: 2px; }
+.todo-live { display: grid; gap: 5px; padding: 7px 8px; border-radius: 6px; background: var(--bg); min-width: 0; }
+.todo-lr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-width: 0; }
+.todo-warn { font-size: 12px; color: var(--warn-fg); overflow-wrap: anywhere; }
+.todo-warn.bad { color: var(--bad-fg); font-weight: 600; }
+.todo-stp { justify-self: start; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font-size: 11.5px; white-space: nowrap; }
+.todo-stp:hover { border-color: var(--acc); }
+.todo-stp .mb { width: 40px; height: 4px; border-radius: 2px; background: var(--sel); overflow: hidden; }
+.todo-stp .mb i { display: block; height: 100%; background: var(--done); }
+.todo-sl { display: grid; gap: 2px; font-size: 12px; padding-left: 2px; }
+.todo-sl li { display: flex; gap: 6px; align-items: baseline; }
+.todo-sl .i { width: 12px; flex: none; text-align: center; }
+.todo-sl .d .i { color: var(--done); }
+.todo-sl .c { color: var(--working); font-weight: 600; }
+.todo-sl .r { color: var(--mute); }
+.todo .tsum { font-size: 12px; color: var(--done); font-weight: 600; overflow-wrap: anywhere; }
+.ev-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.ev-chip { font: 11px var(--mono); padding: 1px 6px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--fg); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-chip.pass { color: var(--done); border-color: #a9d1b8; background: var(--ok-bg); }
+.ev-chip.doc { color: var(--info); border-color: #b7cfe6; background: var(--info-bg); }
+button.ev-chip.doc { cursor: pointer; }
+button.ev-chip.doc:hover { border-color: var(--info); }
 .achip { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; min-height: 20px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); font: 11.5px var(--mono); color: var(--fg); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.achip:hover { border-color: var(--acc); color: var(--acc); }
+.ix-empty { display: grid; gap: 8px; justify-items: center; padding: 20px 10px; text-align: center; color: var(--mute); font-size: 12.5px; }
+.ix-empty b { color: var(--fg); font-size: 13px; }
+.only-wide { display: inline-flex; }
+@media (max-width: 1023px) { .only-wide { display: none !important; } }
 
 /* Rows & Tables */
 .rows { display: grid; min-width: 0; }
@@ -230,6 +366,26 @@ tbody tr.sel td { background: #a4581a12; }
   .nav .grp, .nav .foot { display: none; }
   .nav button { width: auto; flex: 0 1 auto; }
 }
+@media (max-width: 600px) {
+  .main { padding: 12px 10px 28px; }
+  .panel { padding: 10px 10px; }
+  .top { padding: 8px 10px; }
+  .ix-fleet button { flex: 1 1 74px; padding: 2px 5px; font-size: 11.5px; }
+}
+
+/* Embed mode (?embed=1&runtime=<tool>) for 320-400px sidebar iframes */
+html.embed .top, html.embed .nav, html.embed .vh, html.embed .only-wide { display: none !important; }
+html.embed .app { grid-template-rows: auto 1fr; }
+html.embed .body { grid-template-columns: minmax(0, 1fr); }
+html.embed .main { padding: 8px 8px 20px; gap: 10px; }
+html.embed .view { gap: 10px; }
+html.embed .dash, html.embed .split { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+html.embed .panel { padding: 9px 9px; gap: 8px; }
+html.embed .ix-fleet button { flex: 1 1 68px; padding: 2px 5px; font-size: 11.5px; }
+html.embed .agent-row { grid-template-columns: 10px minmax(0, 1fr) 52px; }
+html.embed .agent-row > .sub:nth-child(3) { display: none; }
+html.embed .doc-row { grid-template-columns: 44px minmax(0, 1fr) auto; }
+html.embed .doc-row > .m { display: none; }
 </style>
 </head>
 <body>
@@ -308,34 +464,40 @@ tbody tr.sel td { background: #a4581a12; }
           <button type="button" class="btn sm" id="btn-refresh">새로고침</button>
         </div>
 
+        <section class="panel" id="issues-panel">
+          <header>
+            <h3>이슈 · TODO</h3>
+            <span class="cnt" id="issue-cnt">0</span>
+            <span class="sp"></span>
+            <span class="seg" role="group" aria-label="이슈 범위">
+              <button type="button" data-istatus="open" aria-pressed="true">열린 이슈</button>
+              <button type="button" data-istatus="all" aria-pressed="false">전체</button>
+            </span>
+            <span class="seg" role="group" aria-label="카드 밀도">
+              <button type="button" data-idens="compact" aria-pressed="true">간략</button>
+              <button type="button" data-idens="full" aria-pressed="false">자세히</button>
+            </span>
+            <span class="seg" role="group" aria-label="보기 방식">
+              <button type="button" class="only-wide" data-ilay="board" aria-pressed="true">칸반</button>
+              <button type="button" data-ilay="list" aria-pressed="false">목록</button>
+              <button type="button" data-ilay="agent" aria-pressed="false">에이전트별</button>
+            </span>
+          </header>
+          <div class="ix-fleet" id="issue-fleet" role="group" aria-label="이슈 요약 · 거르기"></div>
+          <div class="tb">
+            <label class="search"><input type="search" id="issue-q" placeholder="이슈 · TODO · 단계 · 에이전트 · 프로젝트 찾기" aria-label="이슈 찾기"></label>
+            <select class="sel" id="issue-sort" aria-label="이슈 정렬">
+              <option value="proj">프로젝트별</option>
+              <option value="attn">확인 필요 우선</option>
+              <option value="act">최근 활동순</option>
+              <option value="no">번호순</option>
+            </select>
+          </div>
+          <div id="issues-box"></div>
+        </section>
+
         <div class="dash">
           <div class="col">
-            <section class="panel">
-              <header>
-                <h3>이슈 · TODO</h3>
-                <span class="cnt" id="issue-cnt">0</span>
-                <span class="sp"></span>
-                <span class="seg" role="group" aria-label="이슈 범위">
-                  <button type="button" data-istatus="open" aria-pressed="true">열린 이슈</button>
-                  <button type="button" data-istatus="all" aria-pressed="false">전체</button>
-                </span>
-                <span class="seg" role="group" aria-label="보기 방식">
-                  <button type="button" data-iview="status" aria-pressed="true">상태별</button>
-                  <button type="button" data-iview="agent" aria-pressed="false">에이전트별</button>
-                </span>
-              </header>
-              <div class="tb">
-                <label class="search"><input type="search" id="issue-q" placeholder="이슈 · TODO · 에이전트 찾기" aria-label="이슈 찾기"></label>
-                <select class="sel" id="issue-sort" aria-label="이슈 정렬">
-                  <option value="attn">확인 필요 우선</option>
-                  <option value="act">최근 활동순</option>
-                  <option value="no">번호순</option>
-                </select>
-                <div class="chips" id="issue-chips"></div>
-              </div>
-              <div id="issues-box"></div>
-            </section>
-
             <section class="panel">
               <header>
                 <h3>에이전트 · 4도구 전체</h3>
@@ -354,6 +516,27 @@ tbody tr.sel td { background: #a4581a12; }
                 </div>
               </div>
               <div class="rows" id="agents-box"></div>
+            </section>
+
+            <section class="panel">
+              <header>
+                <h3>실시간 감사 기록</h3>
+                <span class="cnt" id="ev-cnt">0</span>
+                <span class="sp"></span>
+                <label class="sw"><input type="checkbox" id="ev-live" checked> 실시간</label>
+              </header>
+              <div class="tb">
+                <label class="search"><input type="search" id="ev-search" placeholder="종류 · 대상 찾기" aria-label="감사 기록 찾기"></label>
+                <div class="chips" id="ev-chips">
+                  <button type="button" class="chip" data-ef="" aria-pressed="true">전체</button>
+                  <button type="button" class="chip" data-ef="agent" aria-pressed="false">에이전트</button>
+                  <button type="button" class="chip" data-ef="todo" aria-pressed="false">TODO</button>
+                  <button type="button" class="chip" data-ef="hook" aria-pressed="false">훅</button>
+                  <button type="button" class="chip" data-ef="question" aria-pressed="false">질문</button>
+                  <button type="button" class="chip" data-ef="policy" aria-pressed="false">정책 · 동기화</button>
+                </div>
+              </div>
+              <div class="rows ev-list" id="ev-box"></div>
             </section>
           </div>
 
@@ -389,27 +572,6 @@ tbody tr.sel td { background: #a4581a12; }
                 </div>
               </div>
               <div class="rows" id="docs-box"></div>
-            </section>
-
-            <section class="panel">
-              <header>
-                <h3>실시간 감사 기록</h3>
-                <span class="cnt" id="ev-cnt">0</span>
-                <span class="sp"></span>
-                <label class="sw"><input type="checkbox" id="ev-live" checked> 실시간</label>
-              </header>
-              <div class="tb">
-                <label class="search"><input type="search" id="ev-search" placeholder="종류 · 대상 찾기" aria-label="감사 기록 찾기"></label>
-                <div class="chips" id="ev-chips">
-                  <button type="button" class="chip" data-ef="" aria-pressed="true">전체</button>
-                  <button type="button" class="chip" data-ef="agent" aria-pressed="false">에이전트</button>
-                  <button type="button" class="chip" data-ef="todo" aria-pressed="false">TODO</button>
-                  <button type="button" class="chip" data-ef="hook" aria-pressed="false">훅</button>
-                  <button type="button" class="chip" data-ef="question" aria-pressed="false">질문</button>
-                  <button type="button" class="chip" data-ef="policy" aria-pressed="false">정책 · 동기화</button>
-                </div>
-              </div>
-              <div class="rows ev-list" id="ev-box"></div>
             </section>
           </div>
         </div>
@@ -569,6 +731,36 @@ tbody tr.sel td { background: #a4581a12; }
     return Number.isNaN(dt.getTime()) ? '--:--:--' : dt.toTimeString().slice(0, 8);
   };
 
+  const QP = new URLSearchParams(location.search);
+  const EMBED = QP.get('embed') === '1' || QP.get('embed') === 'true';
+  const INIT_RT = (QP.get('runtime') || '').trim().toLowerCase();
+  const VALID_RTS = ['herdr', 'paseo', 'loom', 'orca'];
+  if (EMBED) document.documentElement.classList.add('embed');
+
+  function postToParent(msg) {
+    try {
+      if (EMBED || (window.parent && window.parent !== window)) {
+        window.parent.postMessage(msg, '*');
+      }
+    } catch (_) {}
+  }
+
+  function focusAgent(uri) {
+    if (!uri) return;
+    postToParent({ type: 'omode:focus-agent', uri: String(uri) });
+  }
+
+  function openDoc(path, docId) {
+    const p = String(path || docId || '').trim();
+    if (!p) return;
+    const url = new URL(`/doc?p=${encodeURIComponent(p)}`, location.origin).href;
+    if (EMBED || (window.parent && window.parent !== window)) {
+      postToParent({ type: 'omode:open-doc', path: p, url });
+    } else {
+      window.open(url, '_blank', 'noopener');
+    }
+  }
+
   const S = {
     view: 'dash',
     token: sessionStorage.getItem('omode_hub_token') || '',
@@ -590,9 +782,17 @@ tbody tr.sel td { background: #a4581a12; }
     backups: null,
     steText: '',
     issueStatus: 'open',
-    issueView: 'status',
-    issueBucket: '',
-    agentRt: '',
+    issueFleet: 'all',
+    issueSort: 'proj',
+    issueDensity: 'compact',
+    issueLayout: EMBED ? 'list' : 'board',
+    issueOpen: {},
+    issueCurOpen: {},
+    issueSecOpen: {},
+    issueDoneOpen: {},
+    issueStepsOpen: {},
+    issueTextFull: {},
+    agentRt: VALID_RTS.includes(INIT_RT) ? INIT_RT : '',
     qFilter: 'open',
     docFilter: '',
     evFilter: '',
@@ -702,212 +902,701 @@ tbody tr.sel td { background: #a4581a12; }
     }
   }
 
+  const PROJ_FIXED = { 'o-mode-core': '#3b8c96', Herdr: '#a4581a', Paseo: '#7c56a8', Loom: '#3a7a5c', Orca: '#2a5f96', 'o-mode': '#a4581a', '기타': '#6b7079' };
+  const PROJ_PALETTE = ['#2a5f96', '#3b8c96', '#7c56a8', '#3a7a5c', '#a4581a', '#8c5a2b', '#4d6b9a', '#6d5c96'];
+  function projColor(name) {
+    if (PROJ_FIXED[name]) return PROJ_FIXED[name];
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
+    return PROJ_PALETTE[Math.abs(h) % PROJ_PALETTE.length];
+  }
+
+  function cleanProjSegment(rawPath) {
+    if (!rawPath) return '';
+    const norm = String(rawPath).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (/herdr-app\/mods\/o-mode/i.test(norm) || /\/herdr(-app)?$/i.test(norm)) return 'Herdr';
+    if (/\/o-mode-core$/i.test(norm)) return 'o-mode-core';
+    if (/paseo/i.test(norm)) return 'Paseo';
+    if (/\/loom$/i.test(norm)) return 'Loom';
+    if (/\/orca$/i.test(norm)) return 'Orca';
+    if (/^([a-z]:)?\/(Users|home)\/[^/]+$/i.test(norm)) return '';
+    if (/\/worktrees\/[^/]+$/i.test(norm)) return '';
+    const seg = norm.split('/').filter(Boolean).pop() || '';
+    if (!seg || seg === '~' || seg.length > 32) return '';
+    return seg;
+  }
+
+  function inferTitleProject(title) {
+    const t = String(title || '').trim();
+    if (!t) return '';
+    const br = t.match(/^\[([a-zA-Z0-9._-]{2,28})\]/);
+    if (br) return br[1];
+    if (/\bo-mode-core\b|\bomode-hub\b|\bomode-cli\b/i.test(t)) return 'o-mode-core';
+    if (/^Herdr\b/i.test(t)) return 'Herdr';
+    if (/^Paseo\b/i.test(t)) return 'Paseo';
+    if (/^Loom\b/i.test(t)) return 'Loom';
+    if (/^Orca\b/i.test(t)) return 'Orca';
+    if (/^o-mode\b/i.test(t)) return 'o-mode';
+    const pref = t.match(/^([a-zA-Z][a-zA-Z0-9._-]{2,24})(?=\s|:|\/)/);
+    if (pref) {
+      const w = pref[1];
+      if (!/^(API|PDF|SQL|HTTP|SSE|JSON|HTML|CSS|UI|UX|CLI|MCP|WSL|WIN|E2E|MOCK|DEC|RPT|FIX|ADD|TEST|WIP|TODO|BUG|FEAT)$/i.test(w)) {
+        return w;
+      }
+    }
+    if (/\bHerdr\b/i.test(t)) return 'Herdr';
+    if (/\bPaseo\b/i.test(t)) return 'Paseo';
+    if (/\bo-mode\b/i.test(t)) return 'o-mode';
+    return '';
+  }
+
   function inferRuntimeProject(iss) {
     const uris = [];
+    const allTodos = [...(iss.working || []), ...(iss.remaining || []), ...(iss.done || [])];
+    allTodos.forEach((t) => { if (t.agent) uris.push(t.agent); });
     if (iss.by) uris.push(iss.by);
-    [...(iss.working || []), ...(iss.remaining || []), ...(iss.done || [])].forEach((t) => {
-      if (t.agent) uris.push(t.agent);
-    });
     const rtSet = new Set();
-    const projSet = new Set();
+    const projList = [];
+    const addProj = (p) => { if (p && !projList.includes(p)) projList.push(p); };
+    let hasWsl = false;
+    let hasWin = false;
+    if (iss.project) addProj(cleanProjSegment(iss.project) || String(iss.project).trim());
+    if (iss.space && !/^sp[0-9a-f]{16,}$/i.test(String(iss.space))) addProj(String(iss.space).trim());
+
     const agents = Object.values((S.cross && S.cross.agents_by_runtime) || {}).flat();
     uris.forEach((u) => {
-      const m = String(u).match(/^(herdr|paseo|loom|orca):\/\//i);
+      const s = String(u);
+      const m = s.match(/^(herdr|paseo|loom|orca):\/\//i);
       if (m) rtSet.add(m[1].toLowerCase());
-      const ag = agents.find((a) => a.uri === u || a.address === u);
+      if (/(^|\/\/)wsl\//i.test(s)) hasWsl = true;
+      else if (/^(herdr:\/\/)?t[0-9a-z]+$/i.test(s)) hasWin = true;
+      const ag = agents.find((a) => a.uri === s || a.address === s || `herdr://${a.address}` === s);
       if (ag) {
         if (ag.runtime) rtSet.add(ag.runtime);
+        if (ag.meta && typeof ag.meta.where === 'string') {
+          const w0 = ag.meta.where.split('/')[0].trim();
+          if (w0 && w0 !== '~' && w0.length <= 28) addProj(w0);
+        }
         if (ag.project) {
-          const seg = String(ag.project).replace(/\\/g, '/').split('/').filter(Boolean).pop();
-          if (seg && seg.length <= 28) projSet.add(seg);
+          const p = cleanProjSegment(ag.project);
+          if (p) addProj(p);
+          if (String(ag.project).startsWith('/')) hasWsl = true;
+          else if (/^[a-zA-Z]:\\/.test(String(ag.project))) hasWin = true;
         }
       }
     });
-    return { runtimes: Array.from(rtSet), project: Array.from(projSet)[0] || '' };
+    if (!projList.length) {
+      const tp = inferTitleProject(iss.title);
+      if (tp) addProj(tp);
+    }
+    if (!projList.length) projList.push('기타');
+    const loc = hasWsl && hasWin ? 'WSL + Windows' : hasWsl ? 'WSL' : hasWin ? 'Windows' : (Array.from(rtSet)[0] || '');
+    return { runtimes: Array.from(rtSet), projects: projList, project: projList[0], loc };
   }
 
-  function needsMockupStage(iss) {
-    const hay = [iss.title, ...(iss.working || []).map((t) => t.text), ...(iss.remaining || []).map((t) => t.text), ...(iss.done || []).map((t) => t.text)].join(' ');
-    return /목업|\bMOCK\b|\bUI\b|\bUX\b|디자인|콘솔|화면/i.test(hay);
-  }
+  const LIV_MAP = {
+    active: ['실행 중', 'ok'],
+    errored: ['오류', 'bad'],
+    stalled: ['지연', 'warn'],
+    unreported_idle: ['미보고 유휴', 'bad'],
+    waiting_human: ['확인 필요', 'bad'],
+    queued: ['대기', ''],
+    completed: ['완료', 'ok'],
+  };
 
-  function computeStage(iss, hasMock) {
-    const labels = hasMock ? ['접수', '목업', '구현', '검증', '완료'] : ['접수', '구현', '검증', '완료'];
-    if (iss.status === 'closed') return { labels, idx: labels.length };
-    const phases = (iss.working || []).map((t) => (t.phase || '').toLowerCase());
-    if (phases.some((p) => /review|verify|test|qa|e2e/.test(p))) return { labels, idx: labels.length - 2 };
-    if (hasMock && phases.some((p) => /design|mock|plan/.test(p))) return { labels, idx: 1 };
-    if (iss.working_count > 0) return { labels, idx: hasMock ? 2 : 1 };
-    if (iss.done_count > 0 && iss.remaining_count === 0) return { labels, idx: labels.length };
-    return { labels, idx: 0 };
-  }
-
-  function renderTodoCard(t, bucket) {
-    const isErr = t.liveness === 'errored';
+  function todoUrgency(t, alertMap) {
+    if (t.state === 'done') return 20;
+    if (t.state !== 'doing' && t.state !== 'ask') return 15;
+    const al = alertMap && alertMap.get(t.n);
+    const isErr = t.liveness === 'errored' || (al && al.kind === 'errored') || !!(t.evidence && (t.evidence.error_reason || t.evidence.error));
+    if (isErr) return 0;
     const isAsk = t.state === 'ask' || t.liveness === 'waiting_human';
-    const cls = bucket === 'done' ? 'done' : isErr ? 'errored' : isAsk ? 'ask' : bucket === 'working' ? 'doing' : 'todo';
-    const icon = bucket === 'done' ? '✓' : isErr ? '✕' : isAsk ? '!' : bucket === 'working' ? '◐' : '○';
-    const iconCol = bucket === 'done' ? 'var(--done)' : (isErr || isAsk) ? 'var(--blocked)' : bucket === 'working' ? 'var(--working)' : 'var(--trunk)';
-    const livMap = { active: ['실행 중', 'ok'], errored: ['오류', 'bad'], stalled: ['지연', 'warn'], unreported_idle: ['미보고 유휴', 'bad'], waiting_human: ['확인 필요', 'bad'], queued: ['대기', ''], completed: ['완료', 'ok'] };
-    const liv = t.liveness && livMap[t.liveness];
-    let evHtml = '';
-    if (t.evidence && typeof t.evidence === 'object') {
-      const chips = [];
-      if (t.evidence.branch) chips.push(`branch:${t.evidence.branch}`);
-      if (t.evidence.commit) chips.push(`commit:${String(t.evidence.commit).slice(0, 9)}`);
-      if (t.evidence.tests) chips.push(`tests:${t.evidence.tests}`);
-      if (t.evidence.files_changed != null) chips.push(`files:${t.evidence.files_changed}`);
-      if (t.evidence.last_tool) chips.push(`tool:${t.evidence.last_tool}`);
-      if (t.evidence.error_reason) chips.push(`error:${String(t.evidence.error_reason).slice(0, 60)}`);
-      if (chips.length) evHtml = `<div class="ev-chips">${chips.map((c) => `<span class="ev-chip">${esc(c)}</span>`).join('')}</div>`;
+    if (isAsk) return 1;
+    const isIdle = t.liveness === 'unreported_idle' || (al && al.kind === 'unreported_idle');
+    if (isIdle) return 2;
+    const isStl = t.liveness === 'stalled' || (al && al.kind === 'stalled');
+    if (isStl) return 3;
+    return 9;
+  }
+
+  function todoLiveInfo(t, alertMap) {
+    const r = todoUrgency(t, alertMap);
+    const ts = t.last_heartbeat || t.updated;
+    if (r === 0) return { k: 'err', r, label: `⚠ 오류 · ${rel(ts)}` };
+    if (r === 1) return { k: 'ask', r, label: `? 답 기다림 · ${rel(ts)}` };
+    if (r === 2) return { k: 'idl', r, label: '⚠ 미보고 종료' };
+    if (r === 3) return { k: 'stl', r, label: `⚠ 정체 · ${rel(ts)}` };
+    if (t.state === 'doing') return { k: 'act', r, label: `● 실행 중 · ${rel(ts)}` };
+    return null;
+  }
+
+  function shortAgent(a) {
+    if (!a) return '';
+    return String(a).replace(/^(herdr|paseo|loom|orca):\/\//i, '');
+  }
+
+  function parseLastTool(t) {
+    const ev = t.evidence;
+    if (ev && ev.last_tool) {
+      if (typeof ev.last_tool === 'object') {
+        const nm = ev.last_tool.name || '';
+        const tg = ev.last_tool.target || '';
+        const rs = ev.last_tool.result || '';
+        return { verb: nm, target: tg, res: rs };
+      }
+      const s = String(ev.last_tool).trim();
+      if (s) {
+        const m = s.match(/^([A-Za-z0-9_-]+)\s+(.+)$/);
+        if (m) return { verb: m[1], target: m[2].slice(0, 72), res: '' };
+        return { verb: '', target: s.slice(0, 72), res: '' };
+      }
     }
-    let stepsHtml = '';
-    if (Array.isArray(t.steps) && t.steps.length) {
-      const doneN = t.steps.filter((s) => s.done).length;
-      stepsHtml = `<div class="tnote">세부 단계 ${doneN}/${t.steps.length}: ${t.steps.map((s) => `${s.done ? '☑' : '☐'} ${esc(s.text)}`).join(' · ')}</div>`;
+    if (t.progress_note) return { verb: '', target: String(t.progress_note).slice(0, 84), res: '' };
+    return null;
+  }
+
+  function renderToolHtml(t) {
+    const lt = parseLastTool(t);
+    if (!lt) return '';
+    return `<span class="ix-act">${lt.verb ? `<b>${esc(lt.verb)}</b>` : ''}${esc(lt.target)}</span>${lt.res ? `<span class="mu">${esc(lt.res)}</span>` : ''}`;
+  }
+
+  function renderWorktreeChip(t) {
+    const ev = t.evidence;
+    if (!ev || typeof ev !== 'object') return '';
+    let label = '';
+    if (ev.worktree) {
+      label = String(ev.worktree).replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop() || '';
+    } else if (ev.branch && (ev.branch !== 'main' || (ev.files_changed || 0) > 0)) {
+      label = String(ev.branch);
     }
-    return `<div class="todo ${cls}">
-      <span style="color:${iconCol};font-weight:700;text-align:center">${icon}</span>
-      <div style="min-width:0">
-        <div class="tx"><span class="m mu">#${t.n}</span> ${esc(t.text)}</div>
-        ${t.progress_note && bucket !== 'done' ? `<div class="iss-now"><b>지금</b>${esc(t.progress_note)}</div>` : ''}
-        ${t.summary ? `<div class="tsum">결과: ${esc(t.summary)}</div>` : ''}
-        ${stepsHtml}
-        ${evHtml}
-        <div class="tmeta">
-          ${t.agent ? `<span class="achip">${esc(t.agent)}</span>` : '<span class="mu">미배정</span>'}
-          ${t.phase ? `<span class="tag">${esc(t.phase)}</span>` : ''}
-          ${liv && bucket === 'working' ? `<span class="tag ${liv[1]}">${liv[0]}</span>` : ''}
-          <span>${rel(t.last_heartbeat || t.updated)}</span>
-        </div>
+    if (!label && (ev.files_changed || 0) > 0) label = `+${ev.files_changed}파일`;
+    else if (label && (ev.files_changed || 0) > 0) label = `${label} · +${ev.files_changed}파일`;
+    return label ? `<span class="ix-wt" title="작업 폴더 · 바뀐 파일 수">${esc(label)}</span>` : '';
+  }
+
+  function renderEvidenceChips(t) {
+    const ev = t.evidence;
+    if (!ev || typeof ev !== 'object') return '';
+    const chips = [];
+    if (ev.commit) chips.push({ cls: '', text: `commit ${String(ev.commit).slice(0, 9)}` });
+    if (ev.tests) {
+      const ok = /\b(pass|passed|ok)\b|통과|0 failed/i.test(String(ev.tests));
+      chips.push({ cls: ok ? 'pass' : '', text: String(ev.tests).slice(0, 68) });
+    }
+    if (ev.branch && ev.branch !== 'main') chips.push({ cls: '', text: `branch:${ev.branch}` });
+    if (ev.files_changed != null && ev.files_changed > 0) chips.push({ cls: '', text: `files:+${ev.files_changed}` });
+    if (ev.doc) chips.push({ cls: 'doc', text: String(ev.doc), doc: String(ev.doc) });
+    if (ev.url) chips.push({ cls: 'doc', text: String(ev.url).slice(0, 48) });
+    if (ev.error_reason) chips.push({ cls: '', text: `error:${String(ev.error_reason).slice(0, 60)}` });
+    return chips.length
+      ? `<div class="ev-chips">${chips.map((c) => c.doc
+        ? `<button type="button" class="ev-chip ${c.cls}" data-open-doc="${esc(c.doc)}">${esc(c.text)}</button>`
+        : `<span class="ev-chip ${c.cls}">${esc(c.text)}</span>`).join('')}</div>`
+      : '';
+  }
+
+  function sortDonesChrono(iss) {
+    return (iss.done || []).slice().sort((a, b) => {
+      const da = Date.parse(a.updated || a.last_heartbeat || 0) || 0;
+      const db = Date.parse(b.updated || b.last_heartbeat || 0) || 0;
+      return da - db || a.n - b.n;
+    });
+  }
+
+  function sortActivesUrgency(iss, alertMap) {
+    return (iss.working || []).slice().sort((a, b) => {
+      const d = todoUrgency(a, alertMap) - todoUrgency(b, alertMap);
+      if (d !== 0) return d;
+      const da = Date.parse(a.last_heartbeat || a.updated || 0) || 0;
+      const db = Date.parse(b.last_heartbeat || b.updated || 0) || 0;
+      return db - da || a.n - b.n;
+    });
+  }
+
+  function sortRemainingOrder(iss) {
+    return (iss.remaining || []).slice().sort((a, b) => a.n - b.n);
+  }
+
+  function issueAttention(iss, alertMap) {
+    if (iss.status === 'closed') return null;
+    let best = null;
+    (iss.working || []).forEach((t) => {
+      const info = todoLiveInfo(t, alertMap);
+      if (info && info.r < 9 && (!best || info.r < best.r)) best = { t, info, r: info.r };
+    });
+    if (!best && iss.ask_count > 0) {
+      best = { t: (iss.working || [])[0] || null, info: { k: 'ask', r: 1, label: '? 답 기다림' }, r: 1 };
+    }
+    return best;
+  }
+
+  function issueBucketKey(iss, alertMap) {
+    if (iss.status === 'closed') return 'done';
+    return issueAttention(iss, alertMap) ? 'att' : 'run';
+  }
+
+  function uniqStrings(arr) {
+    const out = [];
+    arr.forEach((v) => {
+      const s = String(v || '').trim();
+      if (s && !out.includes(s)) out.push(s);
+    });
+    return out;
+  }
+
+  // D6=1: Agent-authored dynamic stage strip derived from todo phases (or explicit steps fallback). Never hardcoded.
+  function computeDynamicStages(iss, alertMap) {
+    const D = sortDonesChrono(iss);
+    const A = sortActivesUrgency(iss, alertMap);
+    const T = sortRemainingOrder(iss);
+    const total = D.length + A.length + T.length;
+    const att = issueAttention(iss, alertMap);
+
+    const pastRaw = [];
+    D.forEach((t) => { if (t.phase) pastRaw.push(t.phase); });
+    A.forEach((t) => {
+      const hist = t.phase_history || t.phaseHistory || (t.extra && t.extra.phase_history);
+      if (Array.isArray(hist)) hist.forEach((h) => pastRaw.push(h));
+    });
+    const cur = uniqStrings(A.map((t) => t.phase));
+    const past = uniqStrings(pastRaw).filter((x) => !cur.includes(x));
+    const next = uniqStrings(T.map((t) => t.phase)).filter((x) => !cur.includes(x) && !past.includes(x));
+
+    if (past.length + cur.length + next.length > 0) {
+      return { past, cur, next, has: true, k: att ? att.info.k : '', d: D.length, N: total };
+    }
+
+    // Fallback: if no TODO has phase, derive from explicit multi-step sub-steps when present
+    const sPast = [];
+    const sCur = [];
+    const sNext = [];
+    A.forEach((t) => {
+      if (!Array.isArray(t.steps) || t.steps.length < 2) return;
+      let pickedCur = false;
+      t.steps.forEach((st) => {
+        if (st.done) sPast.push(st.text);
+        else if (!pickedCur) { sCur.push(st.text); pickedCur = true; }
+        else sNext.push(st.text);
+      });
+    });
+    const p2 = uniqStrings(sPast);
+    const c2 = uniqStrings(sCur).filter((x) => !p2.includes(x));
+    const n2 = uniqStrings(sNext).filter((x) => !p2.includes(x) && !c2.includes(x));
+    return { past: p2, cur: c2, next: n2, has: (p2.length + c2.length + n2.length) > 0, k: att ? att.info.k : '', d: D.length, N: total };
+  }
+
+  function renderStageStrip(iss, alertMap) {
+    const s = computeDynamicStages(iss, alertMap);
+    if (!s.has) return '';
+    let h = '<div class="sg" aria-label="지나온 단계, 지금 단계, 다음 단계">';
+    let P = s.past;
+    if (P.length > 3) {
+      h += `<i class="more">… ${P.length - 2}단계 끝냄</i><span class="sep" aria-hidden="true">›</span>`;
+      P = P.slice(-2);
+    }
+    P.forEach((p) => { h += `<span class="p">${esc(p)}</span><span class="sep" aria-hidden="true">›</span>`; });
+    s.cur.forEach((c, idx) => {
+      const kCls = idx === 0 ? s.k : '';
+      const glyph = idx === 0 ? (s.k === 'ask' ? '? ' : s.k ? '! ' : '● ') : '● ';
+      h += `${idx ? '<span class="par">∥</span>' : ''}<span class="c ${kCls}">${glyph}${esc(c)}</span>`;
+    });
+    if (s.next.length) {
+      const N = s.next.slice(0, 2);
+      h += `<span class="nx"><span class="nxl">다음</span> ${N.map(esc).join(' › ')}${s.next.length > 2 ? ` +${s.next.length - 2}` : ''}</span>`;
+    }
+    h += `<span class="ix-ratio" title="끝낸 TODO / 전체 TODO">${s.d}/${s.N}</span></div>`;
+    return h;
+  }
+
+  function renderStageChip(iss, alertMap) {
+    const s = computeDynamicStages(iss, alertMap);
+    const att = issueAttention(iss, alertMap);
+    if (iss.status === 'closed') return `<span class="ix-stage ok">✓ 완료 <b>${s.d}/${s.N}</b></span>`;
+    if (!s.cur.length) return `<span class="ix-stage ${att ? att.info.k : 'none'}">TODO <b>${s.d}/${s.N}</b></span>`;
+    return `<span class="ix-stage ${att ? att.info.k : ''}">${esc(s.cur[0])}${s.cur.length > 1 ? ` 외 ${s.cur.length - 1}` : ''} <b>${s.d}/${s.N}</b></span>`;
+  }
+
+  function renderParBadge(n) {
+    if (n < 2) return '';
+    return `<span class="ix-par" title="이 이슈에서 동시에 작업 중인 TODO 수"><span class="bars" aria-hidden="true"><i></i><i></i></span>병렬 ${n}</span>`;
+  }
+
+  function renderTodoSteps(t, key, isDoing) {
+    if (!Array.isArray(t.steps) || !t.steps.length) return '';
+    const doneN = t.steps.filter((s) => s.done).length;
+    const total = t.steps.length;
+    const open = S.issueStepsOpen[key] !== undefined ? S.issueStepsOpen[key] : isDoing;
+    let h = `<button type="button" class="todo-stp" data-istep="${esc(key)}" aria-expanded="${open}">${open ? '▾ ' : '▸ '}${doneN}/${total} 하위 단계<span class="mb" aria-hidden="true"><i style="width:${Math.round((doneN / total) * 100)}%"></i></span></button>`;
+    if (open) {
+      let curMarked = false;
+      h += `<ol class="todo-sl">${t.steps.map((s) => {
+        const cls = s.done ? 'd' : (!curMarked && isDoing ? ((curMarked = true), 'c') : 'r');
+        const glyph = cls === 'd' ? '✓' : cls === 'c' ? '◐' : '○';
+        return `<li class="${cls}"><span class="i" aria-hidden="true">${glyph}</span><span>${esc(s.text)}${cls === 'c' ? ' (지금)' : ''}</span></li>`;
+      }).join('')}</ol>`;
+    }
+    return h;
+  }
+
+  function renderTodoCard(t, bucket, issId, alertMap, isParallel) {
+    const live = todoLiveInfo(t, alertMap);
+    const al = alertMap && alertMap.get(t.n);
+    const isErr = (live && live.k === 'err') || t.liveness === 'errored';
+    const isAsk = (live && live.k === 'ask') || t.state === 'ask' || t.liveness === 'waiting_human';
+    const isIdl = live && live.k === 'idl';
+    const isStl = live && live.k === 'stl';
+    const cls = bucket === 'done' ? 'done' : isErr ? 'errored' : isAsk ? 'ask' : isIdl ? 'idl' : isStl ? 'stl' : bucket === 'working' ? 'doing' : 'todo';
+    const bdText = bucket === 'done' ? '☑ 완료' : isErr ? '✕ 오류' : isAsk ? '? 답 필요' : isIdl ? '⚠ 미보고' : isStl ? '⚠ 정체' : bucket === 'working' ? '◐ 작업 중' : '☐ 아직 안 함';
+    const liv = t.liveness && LIV_MAP[t.liveness];
+    const key = `${issId}:${t.n}`;
+    const longText = String(t.text || '').length > 92;
+    const isFull = !!S.issueTextFull[key];
+    const dotCls = bucket === 'done' ? 'done' : (isErr || isIdl) ? 'errored' : isAsk ? 'blocked' : bucket === 'working' ? 'working' : 'idle';
+    const warnReason = (t.evidence && (t.evidence.error_reason || t.evidence.error)) || (al && al.reason) || '';
+
+    return `<article class="todo ${cls}">
+      <div class="todo-hd">
+        <span class="todo-bd ${cls}">${bdText}</span>
+        <span class="m mu">#${t.n}</span>
+        ${isParallel && t.phase ? `<span class="tag acc">${esc(t.phase)}</span>` : ''}
+        ${t.agent ? `<button type="button" class="achip" data-focus-agent="${esc(t.agent)}" title="에이전트 포커스"><span class="st ${dotCls}"></span>${esc(shortAgent(t.agent))}</button>` : '<span class="mu" style="font-size:11.5px">담당 없음</span>'}
+        ${liv && bucket === 'working' ? `<span class="tag ${liv[1]}">${liv[0]}</span>` : ''}
+        <span class="mu" style="margin-left:auto;font-size:11px">${rel(t.last_heartbeat || t.updated)}</span>
       </div>
-    </div>`;
+      <div class="tx${longText && !isFull ? ' clamp' : ''}">${esc(t.text)}</div>
+      ${longText ? `<button type="button" class="lk" data-ifull="${esc(key)}" aria-expanded="${isFull}">${isFull ? '접기' : '전체 보기'}</button>` : ''}
+      ${bucket === 'working' ? `<div class="todo-live">
+        <div class="todo-lr">
+          ${live ? `<span class="tag ${live.k === 'act' ? 'ok' : live.k === 'stl' ? 'warn' : 'bad'}">${esc(live.label)}</span>` : ''}
+          ${renderToolHtml(t)}
+          ${renderWorktreeChip(t)}
+        </div>
+        ${isErr && warnReason ? `<div class="todo-warn bad">오류: ${esc(warnReason)}</div>` : ''}
+        ${isIdl ? `<div class="todo-warn bad">${esc(warnReason || '보고 없이 종료되었습니다.')}</div>` : ''}
+        ${isStl ? `<div class="todo-warn">${esc(warnReason || '오랫동안 새 소식이 없습니다.')}</div>` : ''}
+        ${renderTodoSteps(t, key, true)}
+      </div>` : ''}
+      ${t.summary ? `<div class="tsum">결과: ${esc(t.summary)}</div>` : ''}
+      ${renderEvidenceChips(t)}
+    </article>`;
+  }
+
+  function renderCollapsedLine(iss, alertMap) {
+    const D = sortDonesChrono(iss);
+    const A = sortActivesUrgency(iss, alertMap);
+    if (iss.status === 'closed') {
+      const last = D[D.length - 1];
+      const evHtml = last ? renderEvidenceChips(last) : '';
+      return `<div class="ix-l3"><span class="ok">☑ 모두 끝남</span><span>${rel(iss.closed || iss.updated)}</span>${evHtml}</div>`;
+    }
+    if (A.length >= 2) {
+      const rows = A.slice(0, 3).map((t) => {
+        const lv = todoLiveInfo(t, alertMap);
+        const k = lv ? lv.k : 'act';
+        const isAtt = k !== 'act';
+        const dotCls = (k === 'err' || k === 'idl') ? 'errored' : k === 'ask' ? 'blocked' : 'working';
+        return `<li class="${isAtt ? `att ${k}` : ''}">
+          ${t.agent
+            ? `<button type="button" class="ag" data-focus-agent="${esc(t.agent)}" title="에이전트 포커스"><span class="st ${dotCls}"></span>${esc(shortAgent(t.agent))}</button>`
+            : `<span class="ag"><span class="st ${dotCls}"></span>미배정</span>`}
+          ${isAtt ? `<b>${esc(lv.label)}</b>` : ''}
+          ${renderToolHtml(t)}
+          ${!isAtt ? `<span>${rel(t.last_heartbeat || t.updated)}</span>` : ''}
+          ${renderWorktreeChip(t)}
+        </li>`;
+      }).join('');
+      return `<ul class="ix-lanes" aria-label="동시에 작업 중인 TODO ${A.length}개">${rows}${A.length > 3 ? `<li class="more">외 ${A.length - 3}개 작업 중</li>` : ''}</ul>`;
+    }
+    const att = issueAttention(iss, alertMap);
+    if (att && att.t) {
+      return `<div class="ix-l3 ${att.info.k}"><b>${esc(att.info.label)}</b>${renderToolHtml(att.t)}<span>· ${esc(shortAgent(att.t.agent) || '미배정')}</span></div>`;
+    }
+    const first = A[0];
+    if (!first) return '<div class="ix-l3"><span>대기 · 작업 중인 TODO가 없습니다</span></div>';
+    return `<div class="ix-l3">${renderToolHtml(first)}<span>${rel(first.last_heartbeat || first.updated)} · ${esc(shortAgent(first.agent) || '미배정')}</span>${renderWorktreeChip(first)}</div>`;
+  }
+
+  // D5=1: Chronological timeline (완료 -> 작업 중 -> 아직 안 한 일) + top fold pill (>3 done) + fork-join parallel block (>=2 doing)
+  function renderIssueTimeline(iss, alertMap) {
+    const D = sortDonesChrono(iss);
+    const A = sortActivesUrgency(iss, alertMap);
+    const T = sortRemainingOrder(iss);
+    const parts = [];
+
+    const doneRow = (t) => `<li>
+      <span class="nd done" aria-hidden="true">✓</span>
+      <div class="tl-d">
+        <div class="r1"><span class="m mu">#${t.n}</span><span class="tx">${esc(t.text)}</span></div>
+        ${t.summary ? `<p class="sm">${esc(t.summary)}</p>` : ''}
+        <div class="r1">${renderEvidenceChips(t)}<span class="meta2">${esc(shortAgent(t.agent) || '미배정')} · ${rel(t.updated || t.last_heartbeat)}</span></div>
+      </div>
+    </li>`;
+
+    if (D.length) {
+      if (D.length > 3) {
+        const older = D.slice(0, -1);
+        const op = !!S.issueDoneOpen[iss.id];
+        const firstHint = older[0] && (older[0].phase || older[0].text || '');
+        parts.push(`<li>
+          <span class="nd hd" aria-hidden="true"></span>
+          <button type="button" class="tl-h done" data-idone="${iss.id}" aria-expanded="${op}">
+            <span class="tl-lb"><span aria-hidden="true">${op ? '▾ ' : '▸ '}</span>✓ ${older.length}건 완료</span>
+            <span class="hint">${op ? '접기' : `펼치기 · 처음: ${esc(firstHint.slice(0, 40))}`}</span>
+          </button>
+        </li>`);
+        if (op) older.forEach((t) => parts.push(doneRow(t)));
+        parts.push(doneRow(D[D.length - 1]));
+      } else {
+        D.forEach((t) => parts.push(doneRow(t)));
+      }
+    }
+
+    if (A.length) {
+      const doingCount = A.filter((t) => t.state === 'doing').length;
+      const askCount = A.length - doingCount;
+      if (A.length >= 2) {
+        parts.push(`<li>
+          <span class="nd act" aria-hidden="true"></span>
+          <div class="tl-pb">
+            <div class="tl-h act">${renderParBadge(A.length)}병렬 실행 · ${doingCount} 작업 중${askCount ? ` · ${askCount} 답 필요` : ''}</div>
+            <div class="tl-par">${A.map((t) => renderTodoCard(t, 'working', iss.id, alertMap, true)).join('')}</div>
+          </div>
+        </li>`);
+      } else {
+        parts.push(`<li>
+          <span class="nd act" aria-hidden="true"></span>
+          <div class="tl-h act">작업 중</div>
+          ${renderTodoCard(A[0], 'working', iss.id, alertMap, false)}
+        </li>`);
+      }
+    }
+
+    if (T.length) {
+      parts.push(`<li><span class="nd hd" aria-hidden="true"></span><div class="tl-h">아직 안 한 일 <span>${T.length}</span></div></li>`);
+      T.forEach((t) => {
+        parts.push(`<li>
+          <span class="nd todo" aria-hidden="true"></span>
+          <div class="tl-d">
+            <div class="r1"><span class="m mu">#${t.n}</span><span class="tx">${esc(t.text)}</span>${t.phase ? `<span class="tag">${esc(t.phase)}</span>` : ''}</div>
+            <div class="r1"><span class="meta2">${esc(shortAgent(t.agent) || '담당 없음')}</span><span class="sm">${esc(t.progress_note || '아직 시작하지 않았습니다')}</span></div>
+          </div>
+        </li>`);
+      });
+    }
+
+    return parts.length ? `<ol class="tl">${parts.join('')}</ol>` : '<div class="empty">등록된 TODO가 없습니다.</div>';
+  }
+
+  function isIssueExpanded(iss, att) {
+    if (S.issueOpen[iss.id] !== undefined) return S.issueOpen[iss.id];
+    if (iss.status === 'closed') return false;
+    if (S.issueDensity === 'full') return true;
+    return !!att;
+  }
+
+  function renderIssueCard(iss, meta, alertMap, groupProj) {
+    const att = issueAttention(iss, alertMap);
+    const open = isIssueExpanded(iss, att);
+    S.issueCurOpen[iss.id] = open;
+    const dotCls = iss.status === 'closed' ? 'done' : att ? ((att.info.k === 'err' || att.info.k === 'idl') ? 'errored' : att.info.k === 'ask' ? 'blocked' : 'working') : 'working';
+    const extraProjs = meta.projects.filter((p) => p !== groupProj);
+    const pjParts = extraProjs.map((p) => `<i class="ix-sq" style="background:${projColor(p)}" aria-hidden="true"></i>${esc(p)}`).join(' + ');
+    const pjPill = (pjParts || meta.loc)
+      ? `<span class="ix-pj">${pjParts}${pjParts && meta.loc ? ' <span class="lc">·</span> ' : ''}${meta.loc ? `<span class="lc">${esc(meta.loc)}</span>` : ''}</span>`
+      : '';
+    const activeParallel = (iss.working || []).length >= 2;
+    const doingCount = (iss.working || []).filter((t) => t.state === 'doing').length;
+
+    return `<section class="ix-card${att ? ` att ${att.info.k}` : ''}${iss.status === 'closed' ? ' closed' : ''}${open ? ' open' : ''}${activeParallel ? ' has-par' : ''}" aria-label="#${iss.id} 이슈">
+      <button type="button" class="ix-hd" data-ifold="${iss.id}" aria-expanded="${open}" title="${open ? '눌러서 접기' : '눌러서 펼치기'}">
+        <span class="ix-l1">
+          <span class="st ${dotCls}" aria-hidden="true"></span>
+          <span class="no">#${iss.id}</span>
+          ${pjPill}
+          ${renderParBadge(doingCount)}
+          <span class="sp"></span>
+          ${open ? '' : renderStageChip(iss, alertMap)}
+          <span class="fa" aria-hidden="true">${open ? '▾' : '▸'}</span>
+        </span>
+        <span class="ix-tt">${esc(iss.title)}</span>
+      </button>
+      ${open ? `<div class="ix-bd">${renderStageStrip(iss, alertMap)}${renderIssueTimeline(iss, alertMap)}</div>` : renderCollapsedLine(iss, alertMap)}
+    </section>`;
+  }
+
+  function isWideViewport() {
+    return !EMBED && window.innerWidth >= 1024;
   }
 
   function renderIssues() {
     const tr = S.tracking;
     const box = $('#issues-box');
+    const fleetBox = $('#issue-fleet');
     if (!tr || !Array.isArray(tr.issues)) {
+      fleetBox.innerHTML = '';
       box.innerHTML = '<div class="empty">이슈 데이터를 불러오는 중…</div>';
       return;
     }
+
     const erroredSet = new Set((tr.errored_todos || []).map((a) => a.issue_id));
     const stalledSet = new Set((tr.stalled_todos || []).map((a) => a.issue_id));
     const idleSet = new Set((tr.unreported_idle_todos || []).map((a) => a.issue_id));
+    const alertsByIssue = new Map();
+    const pushAlert = (arr) => (arr || []).forEach((a) => {
+      if (!alertsByIssue.has(a.issue_id)) alertsByIssue.set(a.issue_id, new Map());
+      alertsByIssue.get(a.issue_id).set(a.todo_n, a);
+    });
+    pushAlert(tr.errored_todos);
+    pushAlert(tr.unreported_idle_todos);
+    pushAlert(tr.stalled_todos);
+
+    const wide = isWideViewport();
+    const effLay = (S.issueLayout === 'board' && !wide) ? 'list' : S.issueLayout;
+    $$('[data-ilay]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.ilay === effLay ? 'true' : 'false'));
+    $$('[data-idens]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.idens === S.issueDensity ? 'true' : 'false'));
+    if ($('#issue-sort').value !== S.issueSort) $('#issue-sort').value = S.issueSort;
+
     const q = ($('#issue-q').value || '').trim().toLowerCase();
-    const sort = $('#issue-sort').value;
+    const enriched = tr.issues.map((iss) => {
+      const meta = inferRuntimeProject(iss);
+      const alertMap = alertsByIssue.get(iss.id) || null;
+      const att = issueAttention(iss, alertMap);
+      const hasErr = erroredSet.has(iss.id) || (att && att.info.k === 'err');
+      const bk = iss.status === 'closed' ? 'done' : (att || hasErr || stalledSet.has(iss.id) || idleSet.has(iss.id)) ? 'att' : 'run';
+      const urg = iss.status === 'closed' ? 20 : att ? att.r : hasErr ? 0 : idleSet.has(iss.id) ? 2 : stalledSet.has(iss.id) ? 3 : 9;
+      return { iss, meta, alertMap, att, bk, urg };
+    });
 
-    const sum = tr.summary || {};
-    const chips = [
-      ['', '전체', (sum.working_count || 0) + (sum.remaining_count || 0) + (sum.done_count || 0)],
-      ['working', '작업 중', sum.working_count || 0],
-      ['remaining', '남은 일', sum.remaining_count || 0],
-      ['done', '완료', sum.done_count || 0],
-    ];
-    $('#issue-chips').innerHTML = chips.map(([k, lb, n]) =>
-      `<button type="button" class="chip" data-ib="${k}" aria-pressed="${S.issueBucket === k}">${lb}<span class="k">${n}</span></button>`
-    ).join('');
-
-    let list = tr.issues.filter((iss) => {
-      if (S.issueBucket === 'working' && iss.working_count === 0) return false;
-      if (S.issueBucket === 'remaining' && iss.remaining_count === 0) return false;
-      if (S.issueBucket === 'done' && iss.done_count === 0) return false;
+    const vis = enriched.filter(({ iss, meta }) => {
       if (!q) return true;
       const hay = [
-        `#${iss.id}`, iss.title, iss.by || '',
-        ...(iss.working || []).map((t) => `${t.text} ${t.agent || ''} ${t.progress_note || ''}`),
-        ...(iss.remaining || []).map((t) => `${t.text} ${t.agent || ''}`),
-        ...(iss.done || []).map((t) => `${t.text} ${t.agent || ''} ${t.summary || ''}`),
+        `#${iss.id}`, iss.title, iss.by || '', meta.projects.join(' '), meta.loc, meta.runtimes.join(' '),
+        ...(iss.working || []).map((t) => `${t.text} ${t.agent || ''} ${t.phase || ''} ${t.progress_note || ''}`),
+        ...(iss.remaining || []).map((t) => `${t.text} ${t.agent || ''} ${t.phase || ''}`),
+        ...(iss.done || []).map((t) => `${t.text} ${t.agent || ''} ${t.phase || ''} ${t.summary || ''}`),
       ].join(' ').toLowerCase();
       return hay.includes(q);
     });
 
-    const attnScore = (iss) => {
-      if (erroredSet.has(iss.id)) return 0;
-      if (iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id)) return 1;
-      if (iss.working_count > 0 || iss.status === 'open') return 2;
-      return 3;
-    };
-    list.sort((a, b) => {
-      if (sort === 'attn') {
-        const d = attnScore(a) - attnScore(b);
-        if (d !== 0) return d;
-        return Date.parse(b.updated || 0) - Date.parse(a.updated || 0);
-      }
-      if (sort === 'no') return b.id - a.id;
-      return Date.parse(b.updated || 0) - Date.parse(a.updated || 0);
-    });
+    const counts = { att: 0, run: 0, done: 0 };
+    vis.forEach((x) => { counts[x.bk]++; });
+    const fb = (k, label, n, cls) => `<button type="button"${cls ? ` class="${cls}"` : ''} data-ifleet="${k}" aria-pressed="${S.issueFleet === k}">${label} <b>${n}</b></button>`;
+    fleetBox.innerHTML =
+      fb('all', '전체', vis.length, '') +
+      fb('att', counts.att ? '확인 필요' : '✓ 확인 필요', counts.att, `att ${counts.att ? 'has' : 'zero'}`) +
+      fb('run', '진행 중', counts.run, '') +
+      fb('done', '완료', counts.done, '');
 
-    $('#issue-cnt').textContent = `${list.length}건`;
-    if (!list.length) {
-      box.innerHTML = '<div class="empty">조건에 맞는 이슈가 없습니다.</div>';
+    const shown = vis.filter((x) => S.issueFleet === 'all' || x.bk === S.issueFleet);
+    $('#issue-cnt').textContent = `${shown.length}건`;
+
+    const cmpIssue = (mode) => (a, b) => {
+      if (mode === 'no') return b.iss.id - a.iss.id;
+      if (mode === 'act') return (Date.parse(b.iss.updated || 0) || 0) - (Date.parse(a.iss.updated || 0) || 0);
+      const d = a.urg - b.urg;
+      if (d !== 0) return d;
+      return (Date.parse(b.iss.updated || 0) || 0) - (Date.parse(a.iss.updated || 0) || 0);
+    };
+
+    if (!vis.length) {
+      box.innerHTML = `<div class="ix-empty"><b>조건에 맞는 이슈가 없습니다</b><span>검색어를 바꾸거나 지워 보세요.</span><button type="button" class="btn sm" data-iclr="1">검색 · 거르기 지우기</button></div>`;
+      return;
+    }
+    if (!shown.length) {
+      box.innerHTML = S.issueFleet === 'att'
+        ? `<div class="ix-empty"><b>✓ 지금 확인할 이슈가 없습니다</b><span>오류 · 정체 · 답 필요 · 미보고 종료가 생기면 프로젝트 묶음 맨 위에 표시됩니다.</span><button type="button" class="btn sm" data-ifleet="all">전체 이슈 보기</button></div>`
+        : `<div class="ix-empty"><b>이 상태에 해당하는 이슈가 없습니다</b><button type="button" class="btn sm" data-ifleet="all">전체 이슈 보기</button></div>`;
       return;
     }
 
-    if (S.issueView === 'agent') {
+    if (effLay === 'agent') {
       const map = new Map();
-      list.forEach((iss) => {
+      shown.forEach(({ iss, alertMap }) => {
         [['working', iss.working], ['remaining', iss.remaining], ['done', iss.done]].forEach(([bk, arr]) => {
-          if (S.issueBucket && S.issueBucket !== bk) return;
           (arr || []).forEach((t) => {
-            const key = t.agent || '미배정';
+            const key = shortAgent(t.agent) || '미배정';
             if (!map.has(key)) map.set(key, []);
-            map.get(key).push({ iss, t, bk });
+            map.get(key).push({ iss, t, bk, alertMap });
           });
         });
       });
-      box.innerHTML = Array.from(map.entries()).map(([ag, items]) => `
-        <div class="iss">
-          <div class="iss-h"><span class="achip">${esc(ag)}</span><span class="mu">${items.length}건</span></div>
-          <div class="todos">${items.map(({ iss, t, bk }) => renderTodoCard({ ...t, text: `[#${iss.id}] ${t.text}` }, bk)).join('')}</div>
+      box.innerHTML = `<div class="ix-list">${Array.from(map.entries()).map(([ag, items]) => `
+        <div class="ix-grp">
+          <div class="ix-sec pj"><span class="achip">${esc(ag)}</span><span class="ix-gn">${items.length}건</span><span class="ln"></span></div>
+          <div class="ix-cards">${items.map(({ iss, t, bk, alertMap }) => renderTodoCard({ ...t, text: `[#${iss.id}] ${t.text}` }, bk, iss.id, alertMap, false)).join('')}</div>
         </div>
-      `).join('');
+      `).join('')}</div>`;
       return;
     }
 
-    box.innerHTML = list.map((iss) => {
-      const hasErr = erroredSet.has(iss.id);
-      const needsAttn = hasErr || iss.ask_count > 0 || stalledSet.has(iss.id) || idleSet.has(iss.id);
-      const stTag = iss.status === 'closed'
-        ? '<span class="tag ok">완료</span>'
-        : hasErr
-          ? '<span class="tag bad">오류</span>'
-          : needsAttn
-            ? '<span class="tag bad">확인 필요</span>'
-            : '<span class="tag warn">진행 중</span>';
-      const meta = inferRuntimeProject(iss);
-      const hasMock = needsMockupStage(iss);
-      const stage = computeStage(iss, hasMock);
-      const stepHtml = `<ol class="steps">${stage.labels.map((lb, i) => {
-        const cls = i < stage.idx ? 'done' : i === stage.idx && stage.idx < stage.labels.length ? 'doing' : '';
-        return `<li class="${cls}"><span class="sdot">${cls === 'done' ? '✓' : ''}</span><span class="lb">${lb}</span></li>`;
-      }).join('')}</ol>`;
+    const buildProjectGroups = (items) => {
+      const map = new Map();
+      items.forEach((item) => {
+        const p = item.meta.project;
+        if (!map.has(p)) map.set(p, []);
+        map.get(p).push(item);
+      });
+      return Array.from(map.entries()).map(([p, list]) => {
+        list.sort(cmpIssue('attn'));
+        const minUrg = Math.min(...list.map((x) => x.urg));
+        const maxUpd = Math.max(...list.map((x) => Date.parse(x.iss.updated || 0) || 0));
+        return { p, list, minUrg, maxUpd };
+      }).sort((a, b) => a.minUrg - b.minUrg || b.maxUpd - a.maxUpd || a.p.localeCompare(b.p));
+    };
 
-      const buckets = [
-        ['working', '작업 중', 'doing', iss.working || []],
-        ['remaining', '남은 일', 'todo', iss.remaining || []],
-        ['done', '완료', 'done', iss.done || []],
-      ].filter(([k, , , arr]) => arr.length > 0 && (!S.issueBucket || S.issueBucket === k));
+    const SEC = [['att', '확인 필요', '오류 · 정체 · 답 필요'], ['run', '진행 중', ''], ['done', '완료', '']];
 
-      const bucketsHtml = buckets.map(([k, title, cls, arr]) => `
-        <div class="bk">
-          <div class="bk-h ${cls}">${title} <span class="m mu">${arr.length}</span></div>
-          <div class="todos">${arr.map((t) => renderTodoCard(t, k)).join('')}</div>
-        </div>
-      `).join('');
+    if (effLay === 'board') {
+      const groups = buildProjectGroups(shown);
+      const colCnt = { att: 0, run: 0, done: 0 };
+      shown.forEach((x) => { colCnt[x.bk]++; });
+      let h = `<div class="ix-swim" role="table" aria-label="프로젝트 줄 × 상태 칸 칸반">`;
+      h += SEC.map(([k, lb]) => `<div class="sh ${k}" role="columnheader">${lb} <b>${colCnt[k]}</b></div>`).join('');
+      groups.forEach((g) => {
+        const attN = g.list.filter((x) => x.bk === 'att').length;
+        h += `<div class="lh" role="rowheader"><i class="ix-sq" style="background:${projColor(g.p)}" aria-hidden="true"></i>${esc(g.p)}${attN ? `<span class="ix-gc">확인 필요 ${attN}</span>` : ''}<span class="ix-gn">${g.list.length}건</span></div>`;
+        SEC.forEach(([k, lb]) => {
+          const cellItems = g.list.filter((x) => x.bk === k);
+          h += `<div class="cell" role="cell" aria-label="${esc(g.p)} · ${lb} ${cellItems.length}건">${cellItems.map((x) => renderIssueCard(x.iss, x.meta, x.alertMap, g.p)).join('')}</div>`;
+        });
+      });
+      h += '</div>';
+      box.innerHTML = h;
+      return;
+    }
 
-      return `<article class="iss">
-        <div class="iss-h">
-          <span class="no">#${iss.id}</span>
-          ${stTag}
-          ${meta.runtimes.map((r) => `<span class="tag rt">${esc(r)}</span>`).join('')}
-          ${meta.project ? `<span class="tag">${esc(meta.project)}</span>` : ''}
-          <span class="ititle">${esc(iss.title)}</span>
-        </div>
-        ${stepHtml}
-        ${bucketsHtml}
-      </article>`;
-    }).join('');
+    const wrapCls = `ix-list${wide ? ' ix-wide' : ''}`;
+    const renderGroup = (key, cls, labelHtml, hint, items, gp) => {
+      const op = S.issueSecOpen[key] !== false;
+      const attN = items.filter((x) => x.bk === 'att').length;
+      return `<div class="ix-grp">
+        <button type="button" class="ix-sec ${cls}" data-isec="${esc(key)}" aria-expanded="${op}">
+          <span aria-hidden="true">${op ? '▾' : '▸'}</span>${labelHtml}
+          ${hint ? `<span class="hint">${esc(hint)}</span>` : ''}
+          ${gp && attN ? `<span class="ix-gc">확인 필요 ${attN}</span>` : ''}
+          <span class="ix-gn">${items.length}건</span>
+          <span class="ln"></span>
+          ${op ? '' : '<span class="hint">펼치기</span>'}
+        </button>
+        ${op ? `<div class="ix-cards">${items.map((x) => renderIssueCard(x.iss, x.meta, x.alertMap, gp)).join('')}</div>` : ''}
+      </div>`;
+    };
+
+    if (S.issueSort === 'proj') {
+      const groups = buildProjectGroups(shown);
+      box.innerHTML = `<div class="${wrapCls}">${groups.map((g) =>
+        renderGroup(`p:${g.p}`, 'pj', `<i class="ix-sq" style="background:${projColor(g.p)}" aria-hidden="true"></i>${esc(g.p)}`, '', g.list, g.p)
+      ).join('')}</div>`;
+    } else if (S.issueSort === 'attn') {
+      box.innerHTML = `<div class="${wrapCls}">${SEC.map(([k, lb, hint]) => {
+        const items = shown.filter((x) => x.bk === k).sort(cmpIssue('attn'));
+        return items.length ? renderGroup(`s:${k}`, k, esc(lb), hint, items, '') : '';
+      }).join('')}</div>`;
+    } else {
+      const sorted = shown.slice().sort(cmpIssue(S.issueSort));
+      box.innerHTML = `<div class="${wrapCls}"><div class="ix-cards">${sorted.map((x) => renderIssueCard(x.iss, x.meta, x.alertMap, '')).join('')}</div></div>`;
+    }
   }
 
   function renderAgents() {
@@ -1015,12 +1704,13 @@ tbody tr.sel td { background: #a4581a12; }
       const k = kindMap[(d.kind || '').toLowerCase()] || (d.kind || 'DOC').toUpperCase();
       const st = d.state || 'draft';
       const stCls = /final|approved|확정|승인/i.test(st) ? 'ok' : /review|open|검토/i.test(st) ? 'warn' : '';
-      return `<div class="row doc-row">
+      const docRef = d.path || d.id || '';
+      return `<button type="button" class="row doc-row" data-open-doc="${esc(docRef)}" data-open-doc-id="${esc(d.id || '')}" title="${esc(d.title || d.path)}">
         <span class="tag" style="justify-content:center;background:var(--fg);color:#fff">${esc(k)}</span>
         <span class="m mu t">${esc(d.id || '-')}</span>
-        <span class="t" title="${esc(d.title || d.path)}">${esc(d.title || d.path)}</span>
+        <span class="t">${esc(d.title || d.path)}</span>
         <span class="tag ${stCls}">${esc(st)}</span>
-      </div>`;
+      </button>`;
     }).join('');
   }
 
@@ -1356,7 +2046,7 @@ tbody tr.sel td { background: #a4581a12; }
         }
       } catch (_) {}
     };
-    ['issue.upsert', 'todo.upsert', 'todo.delete', 'todo.progress', 'hook.ingest', 'question.create', 'question.answer', 'doc.upsert', 'doc.answer', 'agent.upsert', 'agent.delete', 'agent.handoff', 'policy.update', 'sync.check', 'sync.dry_run', 'sync.apply', 'sync.restore', 'check_public.run', 'local_config.update'].forEach((k) => es.addEventListener(k, onEv));
+    ['issue.upsert', 'todo.upsert', 'todo.delete', 'todo.progress', 'hook.ingest', 'question.create', 'question.answer', 'question.answered', 'doc.upsert', 'doc.answer', 'doc.answered', 'agent.upsert', 'agent.delete', 'agent.handoff', 'policy.update', 'sync.check', 'sync.dry_run', 'sync.apply', 'sync.restore', 'check_public.run', 'local_config.update'].forEach((k) => es.addEventListener(k, onEv));
     es.addEventListener('resync', () => { loadCore(); loadSettings(); });
   }
 
@@ -1390,15 +2080,68 @@ tbody tr.sel td { background: #a4581a12; }
       loadCore();
       return;
     }
-    const ivBtn = e.target.closest('[data-iview]');
-    if (ivBtn) {
-      S.issueView = ivBtn.dataset.iview;
-      $$('[data-iview]').forEach((b) => b.setAttribute('aria-pressed', b === ivBtn ? 'true' : 'false'));
+    const idens = e.target.closest('[data-idens]');
+    if (idens) {
+      S.issueDensity = idens.dataset.idens;
+      S.issueOpen = {};
       renderIssues();
       return;
     }
-    const ib = e.target.closest('[data-ib]');
-    if (ib) { S.issueBucket = ib.dataset.ib; renderIssues(); return; }
+    const ilay = e.target.closest('[data-ilay]');
+    if (ilay) {
+      S.issueLayout = ilay.dataset.ilay;
+      renderIssues();
+      return;
+    }
+    const ifleet = e.target.closest('[data-ifleet]');
+    if (ifleet) {
+      const v = ifleet.dataset.ifleet;
+      S.issueFleet = (S.issueFleet === v && v !== 'all') ? 'all' : v;
+      renderIssues();
+      return;
+    }
+    const ifold = e.target.closest('[data-ifold]');
+    if (ifold) {
+      const id = Number(ifold.dataset.ifold);
+      S.issueOpen[id] = !S.issueCurOpen[id];
+      renderIssues();
+      return;
+    }
+    const isec = e.target.closest('[data-isec]');
+    if (isec) {
+      const k = isec.dataset.isec;
+      S.issueSecOpen[k] = S.issueSecOpen[k] === false ? true : false;
+      renderIssues();
+      return;
+    }
+    const idone = e.target.closest('[data-idone]');
+    if (idone) {
+      const id = Number(idone.dataset.idone);
+      S.issueDoneOpen[id] = !S.issueDoneOpen[id];
+      renderIssues();
+      return;
+    }
+    const istep = e.target.closest('[data-istep]');
+    if (istep) {
+      const k = istep.dataset.istep;
+      S.issueStepsOpen[k] = istep.getAttribute('aria-expanded') !== 'true';
+      renderIssues();
+      return;
+    }
+    const ifull = e.target.closest('[data-ifull]');
+    if (ifull) {
+      const k = ifull.dataset.ifull;
+      S.issueTextFull[k] = !S.issueTextFull[k];
+      renderIssues();
+      return;
+    }
+    const iclr = e.target.closest('[data-iclr]');
+    if (iclr) {
+      S.issueFleet = 'all';
+      $('#issue-q').value = '';
+      renderIssues();
+      return;
+    }
     const rt = e.target.closest('[data-rt]');
     if (rt) {
       S.agentRt = rt.dataset.rt;
@@ -1409,8 +2152,19 @@ tbody tr.sel td { background: #a4581a12; }
     const ag = e.target.closest('[data-ag]');
     if (ag) {
       const u = ag.dataset.ag;
+      focusAgent(u);
       if (S.expandedAgents.has(u)) S.expandedAgents.delete(u); else S.expandedAgents.add(u);
       renderAgents();
+      return;
+    }
+    const fAg = e.target.closest('[data-focus-agent]');
+    if (fAg) {
+      focusAgent(fAg.dataset.focusAgent);
+      return;
+    }
+    const oDoc = e.target.closest('[data-open-doc]');
+    if (oDoc) {
+      openDoc(oDoc.dataset.openDoc, oDoc.dataset.openDocId);
       return;
     }
     const qf = e.target.closest('[data-qf]');
@@ -1481,7 +2235,12 @@ tbody tr.sel td { background: #a4581a12; }
   });
 
   $('#issue-q').addEventListener('input', renderIssues);
-  $('#issue-sort').addEventListener('change', renderIssues);
+  $('#issue-sort').addEventListener('change', (e) => { S.issueSort = e.target.value; renderIssues(); });
+  let lastWide = isWideViewport();
+  window.addEventListener('resize', () => {
+    const w = isWideViewport();
+    if (w !== lastWide) { lastWide = w; renderIssues(); }
+  });
   $('#agent-q').addEventListener('input', renderAgents);
   $('#q-search').addEventListener('input', renderQuestions);
   $('#doc-search').addEventListener('input', renderDocs);
@@ -1660,6 +2419,10 @@ tbody tr.sel td { background: #a4581a12; }
   setInterval(() => {
     if (S.sseState !== 'live') loadCore();
   }, 30000);
+
+  if (S.agentRt) {
+    $$('#agent-chips .chip').forEach((b) => b.setAttribute('aria-pressed', b.dataset.rt === S.agentRt ? 'true' : 'false'));
+  }
 
   (async () => {
     await loadCore();

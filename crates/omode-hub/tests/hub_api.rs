@@ -63,7 +63,7 @@ async fn hub_api_full_crud_wal_and_events() {
     assert_eq!(health["db"], "ok");
     assert_eq!(health["journal_mode"], "wal");
     assert_eq!(health["foreign_keys"], true);
-    assert_eq!(health["schema_version"], 2);
+    assert_eq!(health["schema_version"], 3);
 
     // Policy endpoint
     let (st, roles) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
@@ -1003,7 +1003,7 @@ async fn hub_api_migration_v1_to_v2_preserves_existing_todos_and_extra_tracking(
 
     let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(health["schema_version"], 2);
+    assert_eq!(health["schema_version"], 3);
 
     let (st, issue) = send_json(&app, Method::GET, "/api/v1/issues/10", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2008,6 +2008,23 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
     assert!(body.contains("errored: ['오류', 'bad']"));
     assert!(body.contains("erroredSet"));
     assert!(body.contains("'hook.ingest'"));
+
+    // MOCK-005 v3 cross-surface parity markers (D1=1, D2=2, D3=1, D4=1, D5=1, D6=1)
+    assert!(body.contains("data-idens=\"compact\""));
+    assert!(body.contains("data-idens=\"full\""));
+    assert!(body.contains("issueSort: 'proj'"));
+    assert!(body.contains("data-ilay=\"board\""));
+    assert!(body.contains("data-ilay=\"list\""));
+    assert!(body.contains(".ix-swim"));
+    assert!(body.contains("renderEvidenceChips"));
+    assert!(body.contains("renderIssueTimeline"));
+    assert!(body.contains("D.length > 3"));
+    assert!(body.contains("병렬 실행"));
+    assert!(body.contains(".tl-par"));
+    assert!(body.contains("computeDynamicStages"));
+    assert!(body.contains("renderStageStrip"));
+    assert!(!body.contains("needsMockupStage"));
+    assert!(!body.contains("computeStage("));
 }
 
 #[tokio::test]
@@ -2257,3 +2274,264 @@ async fn hub_api_hooks_ingest_auth_redaction_precedence_and_sse() {
     assert_eq!(unm["agent_updated"], false);
     assert!(unm["event_id"].as_i64().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn hub_api_q83_embed_doc_viewer_and_answer_sse() {
+    let (_tmp, app) = test_app(Some("q83-write-token")).await;
+
+    // 1. GET /console?embed=1&runtime=paseo returns 200 without X-Frame-Options and includes embed + postMessage hooks
+    let embed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console?embed=1&runtime=paseo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_resp.status(), StatusCode::OK);
+    assert!(
+        embed_resp.headers().get("x-frame-options").is_none(),
+        "embed console must not set X-Frame-Options"
+    );
+    let embed_html = String::from_utf8(
+        axum::body::to_bytes(embed_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(embed_html.contains("html.embed .top"));
+    assert!(embed_html.contains("omode:focus-agent"));
+    assert!(embed_html.contains("omode:open-doc"));
+    assert!(embed_html.contains("'doc.answered'"));
+    assert!(embed_html.contains("'question.answered'"));
+
+    // 2. PUT /api/v1/docs stores html_content; GET /api/v1/docs omits html_content bloat
+    let doc_html_v1 = "<!doctype html><html><body><div class=\"dn\"><div class=\"dn-send\"></div><span class=\"dn-msg\"></span></div><h1>Mock v1</h1></body></html>";
+    let (st, put_doc) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some("q83-write-token"),
+        Some(json!({
+            "path": "/path/to/MOCK-099.html",
+            "id": "MOCK-099",
+            "kind": "mockup",
+            "title": "Embed & Doc Viewer Mock",
+            "owner": "herdr://wsl/t101",
+            "state": "review",
+            "html_content": doc_html_v1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(put_doc["id"], "MOCK-099");
+
+    let (st, docs_list) = send_json(&app, Method::GET, "/api/v1/docs", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let items = docs_list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].get("html_content").is_none(),
+        "GET /api/v1/docs should not serialize html_content"
+    );
+
+    // Metadata-only POST /api/v1/docs preserves stored html_content
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs",
+        Some("q83-write-token"),
+        Some(json!({
+            "path": "/path/to/MOCK-099.html",
+            "state": "final"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. GET /doc?p=<path> and GET /doc?p=<id> serve HTML with injected script and no X-Frame-Options
+    for uri in [
+        "/doc?p=%2Fpath%2Fto%2FMOCK-099.html",
+        "/doc?p=MOCK-099",
+        "/doc?p=mock-099",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+        assert!(resp.headers().get("x-frame-options").is_none());
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Mock v1"), "uri={uri}");
+        assert!(html.contains("window.OMODE_DOC="));
+        assert!(html.contains("window.OMODE_DOC_ID=\"MOCK-099\""));
+        assert!(html.contains("/api/v1/docs/answer"));
+        assert!(html.contains("에이전트에게 보내기"));
+    }
+
+    // PUT /api/v1/docs/content updates HTML content
+    let doc_html_v2 = "<!doctype html><html><body><div class=\"dn\"><div class=\"dn-send\"></div><span class=\"dn-msg\"></span></div><h1>Mock v2</h1></body></html>";
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs/content",
+        Some("q83-write-token"),
+        Some(json!({
+            "doc_id": "MOCK-099",
+            "html_content": doc_html_v2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let resp_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/doc?p=MOCK-099")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_v2.status(), StatusCode::OK);
+    let html_v2 = String::from_utf8(
+        axum::body::to_bytes(resp_v2.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_v2.contains("Mock v2"));
+
+    // Missing doc returns 404
+    let resp_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/doc?p=NO-SUCH-DOC")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+
+    // 4. POST /api/v1/docs/answer enforces D3 write auth
+    let (st_unauth, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        None,
+        Some(json!({ "path": "/path/to/MOCK-099.html", "text": "D1=1 D2=2" })),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // Create a question to also verify question.answered SSE payload
+    let (st, q_created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some("q83-write-token"),
+        Some(json!({
+            "text": "Proceed with single UI?",
+            "from": "herdr://wsl/t101",
+            "issue": 110,
+            "todo": 5,
+            "opts": ["Yes", "No"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_created["id"].as_i64().unwrap();
+
+    // Open SSE stream before posting doc.answered and question.answered
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_task = tokio::spawn(read_sse_until(
+        sse_resp.into_body(),
+        |buf| buf.contains("event: doc.answered") && buf.contains("event: question.answered"),
+        2000,
+    ));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // 5. POST /api/v1/docs/answer with Bearer token -> 201 + SSE doc.answered
+    let (st, doc_ans) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/answer",
+        Some("q83-write-token"),
+        Some(json!({
+            "path": "/path/to/MOCK-099.html",
+            "doc_id": "MOCK-099",
+            "text": "D1=1 D2=2 확정",
+            "by": "doc-viewer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(doc_ans["ok"], true);
+    assert_eq!(doc_ans["to"], "herdr://wsl/t101");
+    assert_eq!(doc_ans["doc_id"], "MOCK-099");
+
+    // 6. POST /api/v1/questions/{id}/answer -> 200 + SSE question.answered with text/from/to
+    let (st, q_ans) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid}/answer"),
+        Some("q83-write-token"),
+        Some(json!({
+            "choice": 1,
+            "label": "Yes",
+            "text": "Ship single UI now",
+            "by": "console"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q_ans["status"], "answered");
+
+    let sse_text = sse_task.await.unwrap();
+    assert!(sse_text.contains("event: doc.answered"), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"to\":\"herdr://wsl/t101\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"text\":\"D1=1 D2=2 확정\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"doc_id\":\"MOCK-099\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"path\":\"/path/to/MOCK-099.html\""), "SSE: {sse_text}");
+
+    assert!(sse_text.contains("event: question.answered"), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"text\":\"Ship single UI now\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"from\":\"herdr://wsl/t101\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"to\":\"herdr://wsl/t101\""), "SSE: {sse_text}");
+    assert!(sse_text.contains("\"by\":\"console\""), "SSE: {sse_text}");
+}
+

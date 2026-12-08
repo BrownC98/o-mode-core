@@ -404,6 +404,163 @@ fn parse_event_cursor(raw: &str) -> Result<i64, HubError> {
         })
 }
 
+#[derive(Deserialize)]
+struct DocViewerQuery {
+    p: Option<String>,
+    id: Option<String>,
+    token: Option<String>,
+}
+
+const DOC_VIEWER_INJECT_SCRIPT: &str = r#"<script data-omode-hub-doc="1">
+(function(){
+  function askText(){ var ev=new CustomEvent('o-mode:answer-text',{detail:{text:''}}); document.dispatchEvent(ev); return ev.detail.text; }
+  function getToken(){
+    try {
+      var u=new URLSearchParams(location.search).get('token');
+      if(u) return u.trim();
+      return (sessionStorage.getItem('omode_hub_token')||'').trim();
+    } catch(_){ return ''; }
+  }
+  function add(){
+    var send=document.querySelector('.dn .dn-send'); if(!send) return false;
+    if(send.querySelector('.omode-send')) return true;
+    var b=document.createElement('button');
+    b.type='button'; b.className='omode-send'; b.textContent='에이전트에게 보내기';
+    function sync(){
+      var has=!!askText();
+      b.disabled=!has;
+      b.title=has?'이 답을 문서를 맡은 에이전트에게 보냅니다':'고를 답이 없습니다 — 옵션을 고르거나 추가 지시를 쓰세요';
+    }
+    sync();
+    document.addEventListener('change',function(){ setTimeout(sync,0); });
+    document.addEventListener('input',function(){ setTimeout(sync,0); });
+    document.addEventListener('click',function(e){ if(e.target!==b) setTimeout(sync,0); });
+    send.appendChild(b);
+    var msg=document.querySelector('.dn .dn-msg');
+    b.addEventListener('click',function(){
+      var text=askText();
+      if(!text){ if(msg) msg.textContent='먼저 고르거나 의견을 쓰세요'; return; }
+      b.disabled=true;
+      var headers={'content-type':'application/json'};
+      var tok=getToken();
+      if(tok) headers['authorization']='Bearer '+tok;
+      fetch('/api/v1/docs/answer',{method:'POST',headers:headers,body:JSON.stringify({path:window.OMODE_DOC,doc_id:window.OMODE_DOC_ID,text:text,by:'doc-viewer'})})
+        .then(function(r){ return r.json().catch(function(){return {};}).then(function(j){ return {ok:r.ok,status:r.status,j:j}; }); })
+        .then(function(res){
+          if(res.ok){
+            document.dispatchEvent(new CustomEvent('o-mode:answer-sent'));
+            if(msg) msg.textContent='보냈습니다 → '+(res.j.to||window.OMODE_DOC_ID||'에이전트');
+          } else if(res.status===401){
+            if(msg) msg.textContent='인증 필요: 콘솔에서 OMODE_HUB_TOKEN 잠금 해제 후 다시 보내세요';
+          } else {
+            if(msg) msg.textContent='보내기 실패: '+(res.j.message||res.j.error||('HTTP '+res.status));
+          }
+          b.disabled=!askText();
+        })
+        .catch(function(e){ if(msg) msg.textContent='보내기 실패: '+e; b.disabled=!askText(); });
+    });
+    return true;
+  }
+  function start(){
+    if(add()) return;
+    var n=0,t=setInterval(function(){ if(add()||++n>40) clearInterval(t); },100);
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',function(){setTimeout(start,0);}); else setTimeout(start,0);
+})();
+</script>"#;
+
+fn safe_js_json(val: &Value) -> String {
+    serde_json::to_string(val)
+        .unwrap_or_else(|_| "null".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+fn inject_doc_viewer_script(html: &str, doc_path: &str, doc_id: Option<&str>) -> String {
+    let vars = format!(
+        "<script>window.OMODE_DOC={};window.OMODE_DOC_ID={};</script>\n{}",
+        safe_js_json(&Value::String(doc_path.to_string())),
+        safe_js_json(&doc_id.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null)),
+        DOC_VIEWER_INJECT_SCRIPT,
+    );
+    let lower = html.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + vars.len() + 2);
+        out.push_str(&html[..pos]);
+        out.push_str(&vars);
+        out.push_str(&html[pos..]);
+        out
+    } else {
+        format!("{html}\n{vars}")
+    }
+}
+
+async fn serve_doc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DocViewerQuery>,
+) -> Result<Response, AppError> {
+    if state.require_read_auth
+        && let Some(expected) = state.effective_token()
+    {
+        let query_ok = q
+            .token
+            .as_deref()
+            .is_some_and(|t| token_matches(t, expected));
+        if !query_ok && !is_authorized(&headers, expected) {
+            return Ok((
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Html("<!doctype html><html lang=\"ko\"><meta charset=\"utf-8\"><body><h3>인증이 필요합니다</h3><p>OMODE_HUB_TOKEN이 필요합니다.</p></body></html>".to_string()),
+            )
+                .into_response());
+        }
+    }
+    let key = q
+        .p
+        .as_deref()
+        .or(q.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::bad_request("missing_doc_param", "Query parameter ?p=<path-or-id> is required"))?;
+    let Some((doc, html_opt)) = state.db.get_doc_html(key).await? else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            [
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Html("<!doctype html><html lang=\"ko\"><meta charset=\"utf-8\"><body><h3>문서를 찾을 수 없습니다</h3><p>요청한 문서가 허브에 등록되지 않았습니다.</p></body></html>".to_string()),
+        )
+            .into_response());
+    };
+    let Some(html) = html_opt.filter(|s| !s.trim().is_empty()) else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            [
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Html("<!doctype html><html lang=\"ko\"><meta charset=\"utf-8\"><body><h3>저장된 문서 HTML이 없습니다</h3><p>PUT /api/v1/docs/content 로 HTML 본문을 먼저 업로드하세요.</p></body></html>".to_string()),
+        )
+            .into_response());
+    };
+    let rendered = inject_doc_viewer_script(&html, &doc.path, doc.id.as_deref());
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(rendered),
+    )
+        .into_response())
+}
+
 async fn root_redirect() -> Redirect {
     Redirect::temporary("/console")
 }
@@ -1236,6 +1393,46 @@ async fn upsert_doc(
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
+async fn put_doc_content(
+    State(state): State<AppState>,
+    Json(input): Json<Value>,
+) -> Result<impl IntoResponse, AppError> {
+    let doc = state.db.upsert_doc_content(input).await?;
+    Ok((StatusCode::OK, Json(doc)))
+}
+
+async fn post_doc_answer_body(
+    State(state): State<AppState>,
+    Json(input): Json<Value>,
+) -> Result<impl IntoResponse, AppError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| HubError::bad_request("invalid_payload", "Expected JSON object"))?;
+    let key = obj
+        .get("path")
+        .or_else(|| obj.get("doc_id"))
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::bad_request("missing_doc", "Doc path or id is required"))?
+        .to_string();
+    let ans = state.db.add_doc_answer(&key, input).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "id": ans.id,
+            "doc_path": ans.doc_path,
+            "doc_id": ans.doc_id,
+            "to": ans.to,
+            "text": ans.text,
+            "by": ans.by,
+            "at": ans.at,
+        })),
+    ))
+}
+
 async fn get_doc(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1597,7 +1794,9 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
         .route("/api/v1/questions", get(list_questions).post(create_question))
         .route("/api/v1/questions/{id}", get(get_question))
         .route("/api/v1/questions/{id}/answer", post(answer_question))
-        .route("/api/v1/docs", get(list_docs).post(upsert_doc))
+        .route("/api/v1/docs", get(list_docs).post(upsert_doc).put(upsert_doc))
+        .route("/api/v1/docs/content", put(put_doc_content).post(put_doc_content))
+        .route("/api/v1/docs/answer", post(post_doc_answer_body))
         .route("/api/v1/docs/{id}", get(get_doc))
         .route(
             "/api/v1/docs/{id}/answers",
@@ -1627,6 +1826,7 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
     let rest = Router::new()
         .route("/", get(root_redirect))
         .route("/console", get(serve_console))
+        .route("/doc", get(serve_doc))
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/status", get(auth_status))
         .merge(protected)
