@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, FixedOffset, Utc};
-use omode_common::{CrossViewResponse, Doc, RuntimeAgent};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use omode_common::{
+    CrossViewResponse, Doc, IssueTracking, Question, RuntimeAgent, Todo, TodoLiveness,
+    TrackingOverview,
+};
 use serde_json::{Map, Value, json};
 
 use crate::db::HubError;
 use crate::server::AppState;
 
 use super::{
-    SelectOption, Tone, UiContext, UiNode, act_client, act_server, act_set, badge_node,
+    Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, badge_node,
     empty_card, hms_time, hstack, pct_encode_query, rel_time, short_agent, short_doc_label,
     text_node, vstack,
 };
@@ -28,24 +31,86 @@ fn filter_chip(label: &str, pressed: bool, action: super::UiAction) -> UiNode {
     }
 }
 
-fn filter_chip_badged(
-    label: &str,
-    badge: Option<String>,
-    tone: Option<Tone>,
-    pressed: bool,
-    action: super::UiAction,
-) -> UiNode {
-    UiNode::Button {
-        key: None,
-        label: label.to_string(),
-        variant: Some("chip".to_string()),
-        size: Some("sm".to_string()),
-        pressed,
-        disabled: false,
-        write_gated: false,
-        badge,
+fn keyed_text(key: impl Into<String>, text: impl Into<String>, tone: Option<Tone>) -> UiNode {
+    UiNode::Text {
+        key: Some(key.into()),
+        text: text.into(),
+        variant: Some("body".to_string()),
         tone,
-        action,
+        bold: false,
+        clamp: None,
+        pre: false,
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let out: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
+fn ts_ms(iso: Option<&str>) -> i64 {
+    iso.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
+}
+
+fn age_secs(iso: Option<&str>) -> i64 {
+    iso.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0)
+}
+
+fn fmt_dur_short(secs: i64) -> String {
+    if secs < 45 {
+        "방금".to_string()
+    } else if secs < 3600 {
+        format!("{}분", (secs / 60).max(1))
+    } else if secs < 86400 {
+        format!("{}시간", secs / 3600)
+    } else {
+        format!("{}일", secs / 86400)
+    }
+}
+
+fn kst_offset() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("valid UTC+9 offset")
+}
+
+fn kst_date_group(iso: &str, today_kst: chrono::NaiveDate) -> String {
+    let Ok(dt) = DateTime::parse_from_rfc3339(iso) else {
+        return "날짜 없음".to_string();
+    };
+    let d = dt.with_timezone(&kst_offset()).date_naive();
+    let delta = (today_kst - d).num_days();
+    if delta == 0 {
+        "오늘".to_string()
+    } else if delta == 1 {
+        "어제".to_string()
+    } else {
+        format!("{}월 {}일", d.month(), d.day())
+    }
+}
+
+fn kst_mm_dd(iso: &str) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(iso).ok()?;
+    let k = dt.with_timezone(&kst_offset());
+    Some(format!("{:02}-{:02}", k.month(), k.day()))
+}
+
+fn kst_time_or_date(iso: &str, today_kst: chrono::NaiveDate) -> String {
+    let Ok(dt) = DateTime::parse_from_rfc3339(iso) else {
+        return "-".to_string();
+    };
+    let k = dt.with_timezone(&kst_offset());
+    if k.date_naive() == today_kst {
+        format!("{:02}:{:02}", k.hour(), k.minute())
+    } else {
+        format!("{:02}-{:02}", k.month(), k.day())
     }
 }
 
@@ -69,385 +134,339 @@ fn extract_opt_labels(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) async fn build_questions_tab(
-    state: &AppState,
-    ctx: &UiContext,
-) -> Result<UiNode, HubError> {
-    let q_filter = ctx.str_val("q_filter", "open");
-    let q_issue = ctx.str_val("q_issue", "");
+fn is_bare_choice_label(s: &str) -> bool {
+    let trimmed = s.trim();
+    if let Some(num) = trimmed.strip_suffix('번') {
+        return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
+    if let Some(txt) = ans
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && ans.get("choice").and_then(Value::as_i64).is_none()
+    {
+        return if txt.starts_with("기타") {
+            txt.to_string()
+        } else {
+            format!("기타 — {txt}")
+        };
+    }
+    if let Some(lbl) = ans
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_bare_choice_label(s))
+    {
+        return lbl.to_string();
+    }
+    if let Some(c) = ans.get("choice").and_then(Value::as_i64)
+        && let Ok(idx) = usize::try_from(c - 1)
+        && let Some(opt_lbl) = opts.get(idx)
+    {
+        return opt_lbl.clone();
+    }
+    if let Some(lbl) = ans
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return lbl.to_string();
+    }
+    if let Some(c) = ans.get("choice").and_then(Value::as_i64) {
+        return format!("{c}번");
+    }
+    if let Some(s) = ans.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    String::new()
+}
+
+fn doc_link_btn(key: &str, doc: &str) -> UiNode {
+    let doc_label = short_doc_label(doc);
+    UiNode::Button {
+        key: Some(key.to_string()),
+        label: format!("{doc_label} ↗"),
+        variant: Some("chip".to_string()),
+        size: Some("sm".to_string()),
+        pressed: false,
+        disabled: false,
+        write_gated: false,
+        badge: None,
+        tone: Some(Tone::Info),
+        action: act_client(
+            "open_url",
+            json!({
+                "url": format!("/doc?p={}", pct_encode_query(doc)),
+                "path": doc,
+                "doc_id": doc_label
+            }),
+        ),
+    }
+}
+
+// =========================================================================
+// 질문 tab — MOCK-006 v3 (Claude Code multi-part batch + decision log)
+// =========================================================================
+
+pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
+    let q_filter_raw = ctx.str_val("q_filter", "open");
+    let is_log = q_filter_raw == "log" || q_filter_raw == "answered";
     let q_search = ctx.str_val("q_search", "");
     let q_low = q_search.trim().to_ascii_lowercase();
 
-    let all = state.db.list_questions(None).await?.items;
-    let open_total = all.iter().filter(|q| q.status == "open").count();
-    let answered_total = all.iter().filter(|q| q.status != "open").count();
+    let mut open_list: Vec<&Question> = all.iter().filter(|q| q.status == "open").collect();
+    // Oldest-first waiting queue per MOCK-006 v3
+    open_list.sort_by(|a, b| {
+        ts_ms(Some(&a.created))
+            .cmp(&ts_ms(Some(&b.created)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
-    let status_pool: Vec<_> = all
+    let mut answered_list: Vec<&Question> = all.iter().filter(|q| q.status != "open").collect();
+    // Newest-first decision log
+    answered_list.sort_by(|a, b| {
+        ts_ms(b.answered.as_deref().or(Some(&b.created)))
+            .cmp(&ts_ms(a.answered.as_deref().or(Some(&a.created))))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    // Count expanded decision log rows for accurate badge
+    let log_total: usize = answered_list
         .iter()
-        .filter(|item| match q_filter.as_str() {
-            "open" => item.status == "open",
-            "answered" => item.status != "open",
-            _ => true,
+        .map(|q| {
+            q.answer
+                .as_ref()
+                .and_then(|a| a.get("parts"))
+                .and_then(Value::as_object)
+                .map(|m| m.len().max(1))
+                .unwrap_or(1)
         })
-        .collect();
+        .sum();
 
-    let distinct_issues: BTreeSet<i64> = status_pool.iter().filter_map(|q| q.issue).collect();
-
-    let filtered: Vec<_> = status_pool
-        .into_iter()
-        .filter(|item| {
-            if !q_issue.is_empty() && item.issue.map(|n| n.to_string()).as_deref() != Some(q_issue.as_str()) {
-                return false;
-            }
-            if q_low.is_empty() {
-                return true;
-            }
-            let hay = format!(
-                "Q{} #{} {} {}",
-                item.id,
-                item.issue.map(|n| n.to_string()).unwrap_or_default(),
-                item.text,
-                item.from.as_deref().unwrap_or("")
-            )
-            .to_ascii_lowercase();
-            hay.contains(&q_low)
-        })
-        .collect();
-
-    let mut row1_chips = vec![
-        filter_chip_badged(
-            "답 기다림",
-            (open_total > 0).then(|| open_total.to_string()),
-            (open_total > 0).then_some(Tone::Warn),
-            q_filter == "open",
-            act_set("q_filter", json!("open")),
-        ),
-        filter_chip_badged(
-            "보낸 답",
-            (answered_total > 0).then(|| answered_total.to_string()),
-            None,
-            q_filter == "answered",
-            act_set("q_filter", json!("answered")),
-        ),
-    ];
-    if distinct_issues.len() >= 2 {
-        row1_chips.push(filter_chip(
-            "이슈 전체",
-            q_issue.is_empty(),
-            act_set("q_issue", json!("")),
-        ));
-        for iss_id in &distinct_issues {
-            let s = iss_id.to_string();
-            row1_chips.push(filter_chip(
-                &format!("#{iss_id}"),
-                q_issue == s,
-                act_set("q_issue", json!(s)),
-            ));
-        }
-    }
-
-    let toolbar = vstack(
-        "xs",
-        vec![
-            hstack("xs", true, row1_chips),
-            UiNode::Input {
-                key: "q_search".to_string(),
-                label: None,
-                value: q_search,
-                placeholder: Some("질문 · 번호 · 발신자 찾기".to_string()),
-                input_type: Some("search".to_string()),
-                mono: false,
+    let seg = UiNode::Stack {
+        key: Some("m6_qseg".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: false,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![
+            UiNode::Button {
+                key: Some("m6_qseg:open".to_string()),
+                label: format!("대기 {}", open_list.len()),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed: !is_log,
                 disabled: false,
-                on_change: Some(act_set("q_search", json!("$value"))),
-                on_submit: None,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("q_filter", json!("open")),
+            },
+            UiNode::Button {
+                key: Some("m6_qseg:log".to_string()),
+                label: format!("결정 기록 {log_total}"),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed: is_log,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("q_filter", json!("log")),
             },
         ],
-    );
-
-    let cards: Vec<UiNode> = if filtered.is_empty() {
-        let msg = if q_filter == "open" && open_total == 0 {
-            "답을 기다리는 질문이 없습니다."
-        } else {
-            "표시할 질문이 없습니다."
-        };
-        vec![empty_card(msg, None, None)]
-    } else {
-        filtered
-            .into_iter()
-            .take(30)
-            .map(|item| {
-                let is_open = item.status == "open";
-                let mut meta_nodes =
-                    vec![badge_node(format!("Q{}", item.id), Some(Tone::Accent), true)];
-                if let Some(iss) = item.issue {
-                    let lbl = match item.todo {
-                        Some(td) => format!("#{iss} · T{td}"),
-                        None => format!("#{iss}"),
-                    };
-                    meta_nodes.push(badge_node(lbl, None, true));
-                }
-                if let Some(ref doc) = item.doc
-                    && !doc.trim().is_empty()
-                {
-                    let doc_label = short_doc_label(doc);
-                    meta_nodes.push(UiNode::Button {
-                        key: None,
-                        label: format!("{doc_label} 열기 ↗"),
-                        variant: Some("chip".to_string()),
-                        size: Some("sm".to_string()),
-                        pressed: false,
-                        disabled: false,
-                        write_gated: false,
-                        badge: None,
-                        tone: Some(Tone::Info),
-                        action: act_client(
-                            "open_url",
-                            json!({
-                                "url": format!("/doc?p={}", pct_encode_query(doc)),
-                                "path": doc,
-                                "doc_id": doc_label
-                            }),
-                        ),
-                    });
-                }
-                if let Some(ref from_uri) = item.from
-                    && !from_uri.trim().is_empty()
-                {
-                    meta_nodes.push(UiNode::Button {
-                        key: None,
-                        label: short_agent(Some(from_uri)),
-                        variant: Some("chip".to_string()),
-                        size: Some("sm".to_string()),
-                        pressed: false,
-                        disabled: false,
-                        write_gated: false,
-                        badge: None,
-                        tone: Some(Tone::Info),
-                        action: act_client("focus_agent", json!({ "uri": from_uri })),
-                    });
-                }
-                meta_nodes.push(text_node(
-                    rel_time(Some(&item.created)),
-                    Some("muted"),
-                    Some(Tone::Muted),
-                ));
-
-                let mut children = vec![
-                    hstack("xs", true, meta_nodes),
-                    UiNode::Text {
-                        key: None,
-                        text: item.text.clone(),
-                        variant: Some("heading".to_string()),
-                        tone: None,
-                        bold: true,
-                        clamp: None,
-                        pre: false,
-                    },
-                ];
-
-                if is_open {
-                    let parts_arr = item
-                        .parts
-                        .as_ref()
-                        .and_then(Value::as_array)
-                        .filter(|a| !a.is_empty());
-
-                    let txt_key = format!("q_txt_{}", item.id);
-                    let mut collect_keys = vec![txt_key.clone()];
-                    let action_payload = if let Some(parts) = parts_arr {
-                        let mut parts_payload = Map::new();
-                        for (idx, part) in parts.iter().enumerate() {
-                            let pid = part
-                                .get("id")
-                                .or_else(|| part.get("key"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("p{}", idx + 1));
-                            let p_text = part
-                                .get("text")
-                                .or_else(|| part.get("title"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let p_opts = extract_opt_labels(part.get("opts"));
-                            let p_rec = part.get("rec").and_then(Value::as_i64);
-                            let p_choice_key = format!("qpart:{}:{pid}", item.id);
-                            let p_chosen = ctx
-                                .i64_val(&p_choice_key)
-                                .or(p_rec)
-                                .or_else(|| (!p_opts.is_empty()).then_some(1));
-                            if let Some(c) = p_chosen {
-                                parts_payload.insert(pid.clone(), json!(c));
-                            }
-                            let mut part_children = vec![hstack(
-                                "xs",
-                                true,
-                                vec![
-                                    badge_node(pid.clone(), Some(Tone::Muted), true),
-                                    text_node(p_text, Some("body"), None),
-                                ],
-                            )];
-                            if !p_opts.is_empty() {
-                                let opt_btns: Vec<UiNode> = p_opts
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(oi, lbl)| {
-                                        let n = (oi + 1) as i64;
-                                        UiNode::Button {
-                                            key: None,
-                                            label: format!("{n}. {lbl}"),
-                                            variant: Some("chip".to_string()),
-                                            size: Some("sm".to_string()),
-                                            pressed: p_chosen == Some(n),
-                                            disabled: false,
-                                            write_gated: false,
-                                            badge: (p_rec == Some(n)).then(|| "권장".to_string()),
-                                            tone: (p_rec == Some(n)).then_some(Tone::Accent),
-                                            action: act_set(&p_choice_key, json!(n)),
-                                        }
-                                    })
-                                    .collect();
-                                part_children.push(hstack("xs", true, opt_btns));
-                            }
-                            let p_txt_key = format!("q_ptxt_{}_{pid}", item.id);
-                            collect_keys.push(p_txt_key.clone());
-                            part_children.push(UiNode::Input {
-                                key: p_txt_key,
-                                label: None,
-                                value: String::new(),
-                                placeholder: Some(format!("{pid} 직접 입력 (선택)")),
-                                input_type: Some("text".to_string()),
-                                mono: false,
-                                disabled: !ctx.can_write,
-                                on_change: None,
-                                on_submit: None,
-                            });
-                            children.push(UiNode::Stack {
-                                key: None,
-                                dir: "v".to_string(),
-                                gap: Some("xs".to_string()),
-                                wrap: false,
-                                align: None,
-                                justify: None,
-                                pad: Some("sm".to_string()),
-                                tone: Some(Tone::Muted),
-                                indent: None,
-                                children: part_children,
-                            });
-                        }
-                        json!({ "id": item.id, "parts": Value::Object(parts_payload) })
-                    } else {
-                        let opts = extract_opt_labels(item.opts.as_ref());
-                        let choice_key = format!("qchoice:{}", item.id);
-                        let chosen = ctx
-                            .i64_val(&choice_key)
-                            .or(item.rec)
-                            .or_else(|| (!opts.is_empty()).then_some(1));
-                        if !opts.is_empty() {
-                            let opt_btns: Vec<UiNode> = opts
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, lbl)| {
-                                    let n = (idx + 1) as i64;
-                                    UiNode::Button {
-                                        key: None,
-                                        label: format!("{n}. {lbl}"),
-                                        variant: Some("chip".to_string()),
-                                        size: Some("md".to_string()),
-                                        pressed: chosen == Some(n),
-                                        disabled: false,
-                                        write_gated: false,
-                                        badge: (item.rec == Some(n)).then(|| "권장".to_string()),
-                                        tone: (item.rec == Some(n)).then_some(Tone::Accent),
-                                        action: act_set(&choice_key, json!(n)),
-                                    }
-                                })
-                                .collect();
-                            children.push(vstack("xs", opt_btns));
-                        }
-                        json!({ "id": item.id, "choice": chosen })
-                    };
-
-                    children.push(UiNode::Textarea {
-                        key: txt_key,
-                        label: None,
-                        value: String::new(),
-                        placeholder: Some("직접 입력하거나 추가 메모를 적으세요".to_string()),
-                        rows: Some(2),
-                        mono: false,
-                        disabled: !ctx.can_write,
-                    });
-
-                    let mut action_row = vec![UiNode::Button {
-                        key: Some(format!("qsend:{}", item.id)),
-                        label: "답 보내기".to_string(),
-                        variant: Some("primary".to_string()),
-                        size: Some("sm".to_string()),
-                        pressed: false,
-                        disabled: !ctx.can_write,
-                        write_gated: true,
-                        badge: None,
-                        tone: None,
-                        action: act_server("answer_question", action_payload, collect_keys, None),
-                    }];
-                    if let Some(ref from_uri) = item.from
-                        && !from_uri.trim().is_empty()
-                    {
-                        action_row.push(UiNode::Button {
-                            key: None,
-                            label: "터미널 보기".to_string(),
-                            variant: Some("ghost".to_string()),
-                            size: Some("sm".to_string()),
-                            pressed: false,
-                            disabled: false,
-                            write_gated: false,
-                            badge: None,
-                            tone: Some(Tone::Info),
-                            action: act_client("focus_agent", json!({ "uri": from_uri })),
-                        });
-                    }
-                    children.push(hstack("sm", true, action_row));
-                } else {
-                    let ans_text = item
-                        .answer
-                        .as_ref()
-                        .map(|a| {
-                            a.get("label")
-                                .or_else(|| a.get("text"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .or_else(|| {
-                                    a.get("choice").and_then(Value::as_i64).map(|c| format!("{c}번"))
-                                })
-                                .unwrap_or_else(|| a.to_string())
-                        })
-                        .unwrap_or_default();
-                    let answered_at = item
-                        .answered
-                        .as_deref()
-                        .map(|ts| format!(" · {}", rel_time(Some(ts))))
-                        .unwrap_or_default();
-                    children.push(text_node(
-                        format!("답변 완료: {ans_text}{answered_at}"),
-                        Some("muted"),
-                        Some(Tone::Ok),
-                    ));
-                }
-
-                UiNode::Card {
-                    key: Some(format!("qcard:{}", item.id)),
-                    title: None,
-                    subtitle: None,
-                    badge: None,
-                    badge_tone: None,
-                    tone: if is_open { None } else { Some(Tone::Muted) },
-                    header_extra: vec![],
-                    children,
-                }
-            })
-            .collect()
     };
 
-    Ok(UiNode::Stack {
+    let body_nodes: Vec<UiNode> = if !is_log {
+        if open_list.is_empty() {
+            vec![keyed_text(
+                "m6_empty",
+                "기다리는 질문이 없습니다.",
+                Some(Tone::Muted),
+            )]
+        } else {
+            open_list
+                .into_iter()
+                .take(30)
+                .map(|item| render_open_question_card(ctx, item))
+                .collect()
+        }
+    } else {
+        let today_kst = Utc::now().with_timezone(&kst_offset()).date_naive();
+        let search_input = UiNode::Input {
+            key: "q_search".to_string(),
+            label: None,
+            value: q_search,
+            placeholder: Some("고른 안 · 문서 ID · 이슈 찾기".to_string()),
+            input_type: Some("search".to_string()),
+            mono: false,
+            disabled: false,
+            on_change: Some(act_set("q_search", json!("$value"))),
+            on_submit: None,
+        };
+
+        struct LogRow<'a> {
+            qid: i64,
+            idx: usize,
+            chosen: String,
+            meta_txt: String,
+            doc: Option<&'a str>,
+            ts: &'a str,
+            hay: String,
+        }
+
+        let mut rows: Vec<LogRow<'_>> = Vec::new();
+        for q in &answered_list {
+            let ts = q.answered.as_deref().unwrap_or(&q.created);
+            let time_s = kst_time_or_date(ts, today_kst);
+            let doc_str = q.doc.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let id_prefix = doc_str
+                .map(short_doc_label)
+                .unwrap_or_else(|| format!("Q{}", q.id));
+            let iss_bit = q.issue.map(|n| format!(" · #{n}")).unwrap_or_default();
+
+            let ans_parts = q
+                .answer
+                .as_ref()
+                .and_then(|a| a.get("parts"))
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty());
+
+            if let Some(parts_map) = ans_parts {
+                // Build ordered part list from q.parts when present
+                let mut part_order: Vec<(String, Vec<String>)> = Vec::new();
+                if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
+                    for (i, p) in p_arr.iter().enumerate() {
+                        let pid = p
+                            .get("id")
+                            .or_else(|| p.get("key"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("p{}", i + 1));
+                        part_order.push((pid, extract_opt_labels(p.get("opts"))));
+                    }
+                }
+                for pid in parts_map.keys() {
+                    if !part_order.iter().any(|(k, _)| k == pid) {
+                        part_order.push((pid.clone(), vec![]));
+                    }
+                }
+                for (idx, (pid, opts)) in part_order.into_iter().enumerate() {
+                    let Some(p_ans) = parts_map.get(&pid) else {
+                        continue;
+                    };
+                    let chosen = resolve_choice_label(p_ans, &opts);
+                    if chosen.is_empty() {
+                        continue;
+                    }
+                    let meta_txt = format!("{id_prefix} {pid}{iss_bit} · {time_s}");
+                    let hay = format!("{chosen} {meta_txt} Q{} {}", q.id, q.text).to_ascii_lowercase();
+                    rows.push(LogRow {
+                        qid: q.id,
+                        idx,
+                        chosen,
+                        meta_txt,
+                        doc: doc_str,
+                        ts,
+                        hay,
+                    });
+                }
+            } else {
+                let opts = extract_opt_labels(q.opts.as_ref());
+                let chosen = q
+                    .answer
+                    .as_ref()
+                    .map(|a| resolve_choice_label(a, &opts))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "답변 완료".to_string());
+                let meta_txt = format!("{id_prefix}{iss_bit} · {time_s}");
+                let hay = format!("{chosen} {meta_txt} Q{} {}", q.id, q.text).to_ascii_lowercase();
+                rows.push(LogRow {
+                    qid: q.id,
+                    idx: 0,
+                    chosen,
+                    meta_txt,
+                    doc: doc_str,
+                    ts,
+                    hay,
+                });
+            }
+        }
+
+        let filtered_rows: Vec<LogRow<'_>> = rows
+            .into_iter()
+            .filter(|r| q_low.is_empty() || r.hay.contains(&q_low))
+            .take(80)
+            .collect();
+
+        let mut out = vec![search_input];
+        if filtered_rows.is_empty() {
+            out.push(keyed_text(
+                "m6_empty",
+                if q_low.is_empty() {
+                    "결정 기록이 아직 없습니다."
+                } else {
+                    "검색과 맞는 결정 기록이 없습니다."
+                },
+                Some(Tone::Muted),
+            ));
+        } else {
+            let mut cur_grp: Option<String> = None;
+            for r in filtered_rows {
+                let grp = kst_date_group(r.ts, today_kst);
+                if cur_grp.as_deref() != Some(grp.as_str()) {
+                    out.push(keyed_text("m6_sh:log", grp.clone(), Some(Tone::Muted)));
+                    cur_grp = Some(grp);
+                }
+                let mut mt_children = vec![keyed_text("m6_lr_meta", r.meta_txt, Some(Tone::Muted))];
+                if let Some(d) = r.doc {
+                    mt_children.push(doc_link_btn("m6_lr_doc", d));
+                }
+                out.push(UiNode::Stack {
+                    key: Some(format!("m6_lr:{}:{}", r.qid, r.idx)),
+                    dir: "v".to_string(),
+                    gap: Some("xs".to_string()),
+                    wrap: false,
+                    align: None,
+                    justify: None,
+                    pad: None,
+                    tone: None,
+                    indent: None,
+                    children: vec![
+                        keyed_text("m6_lr_ch", r.chosen, Some(Tone::Ok)),
+                        UiNode::Stack {
+                            key: Some("m6_lr_mt".to_string()),
+                            dir: "h".to_string(),
+                            gap: Some("xs".to_string()),
+                            wrap: false,
+                            align: Some("center".to_string()),
+                            justify: Some("between".to_string()),
+                            pad: None,
+                            tone: None,
+                            indent: None,
+                            children: mt_children,
+                        },
+                    ],
+                });
+            }
+        }
+        out
+    };
+
+    let mut children = vec![seg];
+    children.extend(body_nodes);
+
+    UiNode::Stack {
         key: Some("panel_questions".to_string()),
         dir: "v".to_string(),
         gap: Some("sm".to_string()),
@@ -457,81 +476,520 @@ pub(crate) async fn build_questions_tab(
         pad: None,
         tone: None,
         indent: None,
-        children: vec![toolbar, vstack("sm", cards)],
-    })
+        children,
+    }
+}
+
+fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
+    let qid = item.id;
+    let wait_s = age_secs(Some(&item.created));
+    let wait_label = fmt_dur_short(wait_s);
+    let wait_tone = if wait_s >= 600 { Tone::Bad } else { Tone::Warn };
+
+    let mut sub_bits: Vec<String> = Vec::new();
+    if let Some(iss) = item.issue {
+        sub_bits.push(format!("#{iss}"));
+    }
+    if let Some(ref from_uri) = item.from {
+        let s = short_agent(Some(from_uri));
+        if !s.is_empty() {
+            sub_bits.push(s);
+        }
+    }
+    let subtitle = (!sub_bits.is_empty()).then(|| sub_bits.join(" · "));
+
+    let doc_opt = item.doc.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let parts_arr = item
+        .parts
+        .as_ref()
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+
+    let mut header_extra = Vec::new();
+    let mut children = Vec::new();
+
+    if let Some(parts) = parts_arr {
+        // Multi-part Claude-Code-style tabbed batch submit
+        struct PartSpec {
+            pid: String,
+            text: String,
+            opts: Vec<String>,
+            rec: Option<i64>,
+            picked_int: Option<i64>,
+            own_text: Option<String>,
+            is_done: bool,
+        }
+
+        let mut specs: Vec<PartSpec> = Vec::with_capacity(parts.len());
+        for (idx, part) in parts.iter().enumerate() {
+            let pid = part
+                .get("id")
+                .or_else(|| part.get("key"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("D{}", idx + 1));
+            let p_text = part
+                .get("text")
+                .or_else(|| part.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let p_opts = extract_opt_labels(part.get("opts"));
+            let p_rec = part.get("rec").and_then(Value::as_i64);
+
+            let pick_key = format!("qpick:{qid}:{pid}");
+            let own_key = format!("qown:{qid}:{pid}");
+            let picked_val = ctx.ui_state.get(&pick_key);
+            let picked_int = picked_val.and_then(Value::as_i64);
+            let picked_own = picked_val.and_then(Value::as_str) == Some("own");
+            let own_text = if picked_own {
+                ctx.ui_state
+                    .get(&own_key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let is_done = picked_int.is_some() || own_text.is_some();
+            specs.push(PartSpec {
+                pid,
+                text: p_text,
+                opts: p_opts,
+                rec: p_rec,
+                picked_int,
+                own_text,
+                is_done,
+            });
+        }
+
+        let done_cnt = specs.iter().filter(|s| s.is_done).count();
+        let all_done = done_cnt == specs.len();
+        let tab_key = format!("qtab:{qid}");
+        let active_tab = ctx
+            .ui_state
+            .get(&tab_key)
+            .and_then(Value::as_str)
+            .filter(|t| *t == "__submit" || specs.iter().any(|s| s.pid == *t))
+            .map(str::to_string)
+            .unwrap_or_else(|| specs[0].pid.clone());
+
+        // Tab bar: ☐ D1 · ☐ D2 · ➤ 제출 [+ doc link]
+        let mut qtabs_children: Vec<UiNode> = specs
+            .iter()
+            .map(|sp| UiNode::Button {
+                key: Some(format!(
+                    "m6_qtab:{qid}:{}:{}",
+                    sp.pid,
+                    if sp.is_done { "done" } else { "todo" }
+                )),
+                label: sp.pid.clone(),
+                variant: Some("chip".to_string()),
+                size: Some("sm".to_string()),
+                pressed: active_tab == sp.pid,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: sp.is_done.then_some(Tone::Ok),
+                action: act_set(&tab_key, json!(sp.pid)),
+            })
+            .collect();
+        qtabs_children.push(UiNode::Button {
+            key: Some(format!(
+                "m6_qtab_sub:{qid}:{}",
+                if all_done { "ready" } else { "wait" }
+            )),
+            label: "제출".to_string(),
+            variant: Some("chip".to_string()),
+            size: Some("sm".to_string()),
+            pressed: active_tab == "__submit",
+            disabled: false,
+            write_gated: false,
+            badge: None,
+            tone: all_done.then_some(Tone::Ok),
+            action: act_set(&tab_key, json!("__submit")),
+        });
+        if let Some(d) = doc_opt {
+            qtabs_children.push(doc_link_btn(&format!("m6_qdoc:{qid}"), d));
+        }
+
+        children.push(UiNode::Stack {
+            key: Some(format!("m6_qtabs:{qid}")),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: true,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: qtabs_children,
+        });
+
+        if active_tab == "__submit" {
+            // Review & single batch submit tab
+            let mut parts_payload = Map::new();
+            let mut part_texts_payload = Map::new();
+            let mut kv_items = Vec::new();
+            for sp in &specs {
+                let summary = if let Some(ref ot) = sp.own_text {
+                    part_texts_payload.insert(sp.pid.clone(), json!(ot));
+                    if ot.starts_with("기타") {
+                        ot.clone()
+                    } else {
+                        format!("기타 — {ot}")
+                    }
+                } else if let Some(c) = sp.picked_int {
+                    parts_payload.insert(sp.pid.clone(), json!(c));
+                    usize::try_from(c - 1)
+                        .ok()
+                        .and_then(|i| sp.opts.get(i).cloned())
+                        .unwrap_or_else(|| format!("{c}번"))
+                } else {
+                    String::new()
+                };
+                let ok = !summary.is_empty();
+                kv_items.push(super::KvItem {
+                    label: sp.pid.clone(),
+                    value: keyed_text(
+                        if ok { "m6_rv_v:ok" } else { "m6_rv_v:miss" },
+                        if ok { summary } else { "아직 안 고름".to_string() },
+                        Some(if ok { Tone::Default } else { Tone::Warn }),
+                    ),
+                });
+            }
+            children.push(UiNode::Kv {
+                key: Some(format!("m6_rv:{qid}")),
+                items: kv_items,
+            });
+            let hint_txt = if all_done {
+                "모두 골랐습니다 · 한 번에 보냅니다".to_string()
+            } else {
+                format!("{done_cnt} / {} 고름", specs.len())
+            };
+            children.push(UiNode::Stack {
+                key: Some("m6_qa".to_string()),
+                dir: "h".to_string(),
+                gap: Some("sm".to_string()),
+                wrap: false,
+                align: Some("center".to_string()),
+                justify: Some("between".to_string()),
+                pad: None,
+                tone: None,
+                indent: None,
+                children: vec![
+                    keyed_text("m6_qa_hint", hint_txt, Some(Tone::Muted)),
+                    UiNode::Button {
+                        key: Some(format!("m6_qsend:{qid}")),
+                        label: "제출".to_string(),
+                        variant: Some("primary".to_string()),
+                        size: Some("sm".to_string()),
+                        pressed: false,
+                        disabled: !ctx.can_write || !all_done,
+                        write_gated: true,
+                        badge: None,
+                        tone: None,
+                        action: act_server(
+                            "answer_question",
+                            json!({
+                                "id": qid,
+                                "parts": Value::Object(parts_payload),
+                                "part_texts": Value::Object(part_texts_payload)
+                            }),
+                            vec![],
+                            None,
+                        ),
+                    },
+                ],
+            });
+        } else if let Some((cur_idx, sp)) = specs.iter().enumerate().find(|(_, s)| s.pid == active_tab) {
+            let prompt = if !sp.text.trim().is_empty() {
+                sp.text.clone()
+            } else {
+                item.text.clone()
+            };
+            children.push(keyed_text("m6_qt", prompt, None));
+
+            // Next unanswered part after picking this one (or __submit if all done)
+            let next_tab = specs
+                .iter()
+                .enumerate()
+                .skip(cur_idx + 1)
+                .find(|(_, s)| !s.is_done)
+                .or_else(|| specs.iter().enumerate().take(cur_idx).find(|(_, s)| !s.is_done))
+                .map(|(_, s)| s.pid.clone())
+                .unwrap_or_else(|| "__submit".to_string());
+
+            let pick_key = format!("qpick:{qid}:{}", sp.pid);
+            let own_val_key = format!("qown:{qid}:{}", sp.pid);
+            let own_open_key = format!("qown_open:{qid}:{}", sp.pid);
+            let own_open = ctx.bool_val(&own_open_key, false);
+
+            let mut opt_btns: Vec<UiNode> = sp
+                .opts
+                .iter()
+                .enumerate()
+                .map(|(oi, lbl)| {
+                    let n = (oi + 1) as i64;
+                    UiNode::Button {
+                        key: Some(format!("m6_opt:{n}")),
+                        label: lbl.clone(),
+                        variant: Some("chip".to_string()),
+                        size: Some("md".to_string()),
+                        pressed: sp.picked_int == Some(n),
+                        disabled: false,
+                        write_gated: false,
+                        badge: (sp.rec == Some(n)).then(|| "권장".to_string()),
+                        tone: (sp.rec == Some(n)).then_some(Tone::Accent),
+                        action: act_set_many(
+                            &[
+                                (&pick_key, json!(n)),
+                                (&own_open_key, json!(false)),
+                                (&tab_key, json!(next_tab)),
+                            ],
+                            None,
+                        ),
+                    }
+                })
+                .collect();
+
+            let own_num = sp.opts.len() + 1;
+            let own_label = match sp.own_text.as_deref() {
+                Some(ot) => format!("직접 입력: {}", truncate(ot, 36)),
+                None => "직접 입력…".to_string(),
+            };
+            opt_btns.push(UiNode::Button {
+                key: Some(format!("m6_opt_own:{own_num}")),
+                label: own_label,
+                variant: Some("chip".to_string()),
+                size: Some("md".to_string()),
+                pressed: sp.own_text.is_some() || own_open,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set(&own_open_key, json!(!own_open)),
+            });
+
+            children.push(UiNode::Stack {
+                key: Some("m6_opts".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: opt_btns,
+            });
+
+            if own_open {
+                let p_txt_key = format!("q_ptxt_{qid}_{}", sp.pid);
+                children.push(UiNode::Textarea {
+                    key: p_txt_key.clone(),
+                    label: None,
+                    value: sp.own_text.clone().unwrap_or_default(),
+                    placeholder: Some("원하는 답을 적고 Enter".to_string()),
+                    rows: Some(2),
+                    mono: false,
+                    disabled: false,
+                });
+                children.push(UiNode::Stack {
+                    key: Some("m6_qa".to_string()),
+                    dir: "h".to_string(),
+                    gap: Some("xs".to_string()),
+                    wrap: false,
+                    align: Some("center".to_string()),
+                    justify: Some("end".to_string()),
+                    pad: None,
+                    tone: None,
+                    indent: None,
+                    children: vec![UiNode::Button {
+                        key: Some(format!("m6_own_ok:{qid}:{}", sp.pid)),
+                        label: "선택 적용".to_string(),
+                        variant: Some("primary".to_string()),
+                        size: Some("sm".to_string()),
+                        pressed: false,
+                        disabled: false,
+                        write_gated: false,
+                        badge: None,
+                        tone: None,
+                        action: act_set_many(
+                            &[
+                                (&pick_key, json!("own")),
+                                (&own_val_key, json!(format!("$input:{p_txt_key}"))),
+                                (&own_open_key, json!(false)),
+                                (&tab_key, json!(next_tab)),
+                            ],
+                            None,
+                        ),
+                    }],
+                });
+            }
+        }
+    } else {
+        // Single question: click option -> immediate answer_question; last option -> 직접 입력…
+        if let Some(d) = doc_opt {
+            header_extra.push(doc_link_btn(&format!("m6_qdoc:{qid}"), d));
+        }
+        children.push(keyed_text("m6_qt", item.text.clone(), None));
+
+        let opts = extract_opt_labels(item.opts.as_ref());
+        let own_open_key = format!("qown_open:{qid}");
+        let own_open = ctx.bool_val(&own_open_key, opts.is_empty());
+
+        let mut opt_btns: Vec<UiNode> = opts
+            .iter()
+            .enumerate()
+            .map(|(idx, lbl)| {
+                let n = (idx + 1) as i64;
+                UiNode::Button {
+                    key: Some(format!("m6_opt:{n}")),
+                    label: lbl.clone(),
+                    variant: Some("chip".to_string()),
+                    size: Some("md".to_string()),
+                    pressed: false,
+                    disabled: !ctx.can_write,
+                    write_gated: true,
+                    badge: (item.rec == Some(n)).then(|| "권장".to_string()),
+                    tone: (item.rec == Some(n)).then_some(Tone::Accent),
+                    action: act_server(
+                        "answer_question",
+                        json!({ "id": qid, "choice": n }),
+                        vec![],
+                        None,
+                    ),
+                }
+            })
+            .collect();
+
+        let own_num = opts.len() + 1;
+        opt_btns.push(UiNode::Button {
+            key: Some(format!("m6_opt_own:{own_num}")),
+            label: "직접 입력…".to_string(),
+            variant: Some("chip".to_string()),
+            size: Some("md".to_string()),
+            pressed: own_open,
+            disabled: false,
+            write_gated: false,
+            badge: None,
+            tone: None,
+            action: act_set(&own_open_key, json!(!own_open)),
+        });
+
+        children.push(UiNode::Stack {
+            key: Some("m6_opts".to_string()),
+            dir: "v".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: false,
+            align: None,
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: opt_btns,
+        });
+
+        if own_open {
+            let txt_key = format!("q_txt_{qid}");
+            children.push(UiNode::Textarea {
+                key: txt_key.clone(),
+                label: None,
+                value: String::new(),
+                placeholder: Some("원하는 답을 적고 Enter".to_string()),
+                rows: Some(2),
+                mono: false,
+                disabled: !ctx.can_write,
+            });
+            children.push(UiNode::Stack {
+                key: Some("m6_qa".to_string()),
+                dir: "h".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: Some("center".to_string()),
+                justify: Some("end".to_string()),
+                pad: None,
+                tone: None,
+                indent: None,
+                children: vec![UiNode::Button {
+                    key: Some(format!("m6_qsend_one:{qid}")),
+                    label: "답 보내기".to_string(),
+                    variant: Some("primary".to_string()),
+                    size: Some("sm".to_string()),
+                    pressed: false,
+                    disabled: !ctx.can_write,
+                    write_gated: true,
+                    badge: None,
+                    tone: None,
+                    action: act_server(
+                        "answer_question",
+                        json!({ "id": qid, "custom_only": true }),
+                        vec![txt_key],
+                        None,
+                    ),
+                }],
+            });
+        }
+    }
+
+    UiNode::Card {
+        key: Some(format!("m6_qc:{qid}")),
+        title: Some(format!("Q{qid}")),
+        subtitle,
+        badge: Some(wait_label),
+        badge_tone: Some(wait_tone),
+        tone: None,
+        header_extra,
+        children,
+    }
 }
 
 // =========================================================================
-// 관계 tab (agents / rel) — MOCK-002 v7 "나무 안의 위치 상자"
+// 관계 tab (agents / rel) — MOCK-006 v3 (1-row health strip + logos + 2-line + auto-reap)
 // =========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentState {
-    Blocked,
-    Done,
-    Working,
+enum M6AgentKind {
+    Err,
+    Ask,
+    Stl,
+    Run,
+    Fin,
     Idle,
 }
 
-impl AgentState {
-    fn from_agent(a: &RuntimeAgent) -> Self {
-        let raw = a
-            .status
-            .as_deref()
-            .or_else(|| {
-                a.meta
-                    .as_ref()
-                    .and_then(|m| m.get("state"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("idle")
-            .trim()
-            .to_ascii_lowercase();
-        match raw.as_str() {
-            "blocked" | "waiting" | "ask" | "error" | "errored" | "failed" | "crashed" => {
-                Self::Blocked
-            }
-            "done" | "completed" | "finished" => Self::Done,
-            "active" | "working" | "running" | "busy" => Self::Working,
-            _ => Self::Idle,
-        }
+impl M6AgentKind {
+    fn is_att(self) -> bool {
+        matches!(self, Self::Err | Self::Ask | Self::Stl)
     }
 
-    fn key(self) -> &'static str {
+    fn row_cls(self) -> &'static str {
         match self {
-            Self::Blocked => "blocked",
-            Self::Done => "done",
-            Self::Working => "working",
+            Self::Err | Self::Ask => "att",
+            Self::Stl => "att_warn",
+            Self::Run => "run",
+            Self::Fin => "fin",
             Self::Idle => "idle",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Blocked => "막힘",
-            Self::Done => "끝남",
-            Self::Working => "작업 중",
-            Self::Idle => "쉼",
         }
     }
 
     fn tone(self) -> Tone {
         match self {
-            Self::Blocked => Tone::Bad,
-            Self::Done => Tone::Ok,
-            Self::Working => Tone::Warn,
-            Self::Idle => Tone::Muted,
+            Self::Err | Self::Ask => Tone::Bad,
+            Self::Stl | Self::Run => Tone::Warn,
+            Self::Fin | Self::Idle => Tone::Muted,
         }
     }
+}
 
-    fn sort_rank(self) -> u8 {
-        match self {
-            Self::Blocked => 0,
-            Self::Working => 1,
-            Self::Done => 2,
-            Self::Idle => 3,
-        }
-    }
+#[derive(Debug, Clone)]
+struct AgentViewInfo {
+    kind: M6AgentKind,
+    status_pill: String,
+    line2: String,
+    prog_code: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -583,7 +1041,11 @@ fn clean_path_tail(raw: &str) -> (String, Option<String>) {
         return (ws, (!wt.is_empty()).then_some(wt));
     }
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.len() <= 2 && segs.first().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "users" | "home")) {
+    if segs.len() <= 2
+        && segs
+            .first()
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "users" | "home"))
+    {
         return (String::new(), None);
     }
     if segs.len() == 3
@@ -610,7 +1072,6 @@ fn extract_agent_loc(a: &RuntimeAgent) -> AgentLoc {
         .map(str::to_string)
         .unwrap_or_else(|| short_agent(Some(&a.uri)));
 
-    // 1. Host
     let (host_id, host_label, host_glyph) = if let Some(hval) = meta.and_then(|m| m.get("host")) {
         if let Some(obj) = hval.as_object() {
             let id = obj
@@ -641,10 +1102,19 @@ fn extract_agent_loc(a: &RuntimeAgent) -> AgentLoc {
                 .unwrap_or(!id.eq_ignore_ascii_case("local"));
             (id, label, if is_remote { "▤" } else { "▭" })
         } else if let Some(s) = hval.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            let is_local = s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("this computer");
+            let is_local =
+                s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("this computer");
             (
-                if is_local { "local".to_string() } else { s.to_string() },
-                if is_local { "This computer".to_string() } else { s.to_string() },
+                if is_local {
+                    "local".to_string()
+                } else {
+                    s.to_string()
+                },
+                if is_local {
+                    "This computer".to_string()
+                } else {
+                    s.to_string()
+                },
                 if is_local { "▭" } else { "▤" },
             )
         } else {
@@ -661,7 +1131,6 @@ fn extract_agent_loc(a: &RuntimeAgent) -> AgentLoc {
         ("local".to_string(), "This computer".to_string(), "▭")
     };
 
-    // 2. Workspace + Worktree
     let (proj_ws, proj_wt) = a
         .project
         .as_deref()
@@ -785,120 +1254,127 @@ fn format_relative_loc_title(loc: &AgentLoc, parent_loc: Option<&LocKey>) -> Str
     }
 }
 
-struct RelTreeData<'a> {
-    by_uri: HashMap<&'a str, &'a RuntimeAgent>,
-    locs: HashMap<&'a str, AgentLoc>,
-    states: HashMap<&'a str, AgentState>,
-    parent_of: HashMap<&'a str, Option<&'a str>>,
-    children_of: HashMap<&'a str, Vec<&'a str>>,
-    issues_of: HashMap<&'a str, Vec<i64>>,
-    matched: HashSet<&'a str>,
-}
-
-fn format_program_name(raw: &str) -> String {
-    let t = raw.trim();
-    match t.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => "Claude Code".to_string(),
-        "codex" => "Codex".to_string(),
-        "grok" | "grok-build" => "Grok".to_string(),
-        "gemini" => "Gemini".to_string(),
-        _ => {
-            let mut chars = t.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        }
+fn role_kr_agent(role: Option<&str>) -> &'static str {
+    match role.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "lead" | "root" => "루트",
+        "planner" => "플래너",
+        "designer" => "디자이너",
+        "reviewer" => "리뷰어",
+        "inquiry-resolver" => "문의 담당",
+        "worker-easy" | "worker-mid" | "worker-high" | "worker" => "워커",
+        _ => "",
     }
 }
 
+fn prog_code_for(a: &RuntimeAgent) -> &'static str {
+    let p = a
+        .program
+        .as_deref()
+        .or(a.model.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if p.contains("claude") || p.contains("opus") || p.contains("sonnet") || p.contains("haiku") {
+        "claude"
+    } else if p.contains("codex") || p.contains("gpt") {
+        "codex"
+    } else if p.contains("grok") {
+        "grok"
+    } else if p.contains("gemini") {
+        "gemini"
+    } else {
+        "other"
+    }
+}
+
+fn prog_display_name(code: &str, raw: Option<&str>) -> String {
+    match code {
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "grok" => "Grok".to_string(),
+        "gemini" => "Gemini".to_string(),
+        _ => raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default(),
+    }
+}
+
+fn short_model_label(raw: Option<&str>) -> String {
+    let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let low = m.to_ascii_lowercase();
+    if low.contains("opus") {
+        "Opus".to_string()
+    } else if low.contains("sonnet") {
+        "Sonnet".to_string()
+    } else if low.contains("haiku") {
+        "Haiku".to_string()
+    } else if low.contains("neon") {
+        "Neon".to_string()
+    } else if low.contains("gpt") || low.contains("codex") {
+        "Codex".to_string()
+    } else {
+        truncate(m, 16)
+    }
+}
+
+struct RelTreeData<'a> {
+    by_uri: HashMap<&'a str, &'a RuntimeAgent>,
+    locs: HashMap<&'a str, AgentLoc>,
+    infos: HashMap<&'a str, AgentViewInfo>,
+    children_of: HashMap<&'a str, Vec<&'a str>>,
+    matched: HashSet<&'a str>,
+}
+
 impl<'a> RelTreeData<'a> {
-    fn count_subtree_states(&self, uris: &[&'a str]) -> [usize; 4] {
-        // Order: [blocked, done, working, idle]
-        let mut counts = [0usize; 4];
+    fn count_subtree_nodes(&self, uris: &[&'a str]) -> usize {
         let mut stack: Vec<&'a str> = uris.to_vec();
         let mut seen: HashSet<&'a str> = HashSet::new();
         while let Some(u) = stack.pop() {
             if !seen.insert(u) {
                 continue;
             }
-            if let Some(&st) = self.states.get(u) {
-                match st {
-                    AgentState::Blocked => counts[0] += 1,
-                    AgentState::Done => counts[1] += 1,
-                    AgentState::Working => counts[2] += 1,
-                    AgentState::Idle => counts[3] += 1,
-                }
-            }
             if let Some(kids) = self.children_of.get(u) {
                 stack.extend(kids.iter().copied());
             }
         }
-        counts
+        seen.len()
     }
 
-    fn render_agent_row(
-        &self,
-        uri: &'a str,
-        box_loc: &LocKey,
-        multi_rt: bool,
-    ) -> UiNode {
+    fn render_agent_row(&self, uri: &'a str) -> UiNode {
         let a = self.by_uri[uri];
-        let st = self.states[uri];
+        let info = &self.infos[uri];
         let is_ancestor_only = !self.matched.contains(uri);
-        let addr = short_agent(Some(&a.uri));
+        let addr = a
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| short_agent(Some(&a.uri)));
 
-        // Line 1: Program · Model · Effort (MOCK-002 v7)
-        let mut title_parts: Vec<String> = Vec::new();
-        if let Some(prog) = a.program.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            title_parts.push(format_program_name(prog));
-        }
-        if let Some(model) = a.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            title_parts.push(model.to_string());
-        }
-        if let Some(effort) = a.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            title_parts.push(effort.to_string());
-        }
-        let line1 = if title_parts.is_empty() {
-            addr.clone()
+        let row_cls = if is_ancestor_only {
+            "idle"
         } else {
-            title_parts.join(" · ")
+            info.kind.row_cls()
         };
 
-        // Line 2: addr · role · state · #issues · cross-box parent · runtime
-        let mut meta_parts: Vec<String> = Vec::new();
-        if !addr.is_empty() && addr != line1 {
-            meta_parts.push(addr);
-        }
-        if let Some(role) = a.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            meta_parts.push(role.to_string());
-        }
-        meta_parts.push(st.label().to_string());
-        if let Some(iss_list) = self.issues_of.get(uri) {
-            for iss_id in iss_list.iter().take(2) {
-                meta_parts.push(format!("#{iss_id}"));
-            }
-        }
-        if let Some(Some(p_uri)) = self.parent_of.get(uri)
-            && let Some(p_loc) = self.locs.get(p_uri)
-            && p_loc.key != *box_loc
-        {
-            meta_parts.push(format!("↑ {}", short_agent(Some(p_uri))));
-        }
-        if multi_rt && !a.runtime.is_empty() {
-            meta_parts.push(a.runtime.clone());
-        }
-
         UiNode::Button {
-            key: Some(format!("agrow:{uri}")),
-            label: line1,
+            key: Some(format!("m6_ag:{row_cls}:{}:{uri}", info.prog_code)),
+            label: format!("{addr}\n{}", info.line2),
             variant: Some("agent_row".to_string()),
             size: Some(if is_ancestor_only { "muted" } else { "md" }.to_string()),
             pressed: false,
             disabled: false,
             write_gated: false,
-            badge: Some(meta_parts.join(" · ")),
-            tone: Some(if is_ancestor_only { Tone::Muted } else { st.tone() }),
+            badge: Some(info.status_pill.clone()),
+            tone: Some(if is_ancestor_only {
+                Tone::Muted
+            } else {
+                info.kind.tone()
+            }),
             action: act_client("focus_agent", json!({ "uri": a.uri })),
         }
     }
@@ -909,16 +1385,15 @@ impl<'a> RelTreeData<'a> {
         uri: &'a str,
         current_loc: &LocKey,
         depth: u8,
-        multi_rt: bool,
     ) -> UiNode {
-        let mut items = vec![self.render_agent_row(uri, current_loc, multi_rt)];
+        let mut items = vec![self.render_agent_row(uri)];
         if let Some(kids) = self.children_of.get(uri)
             && !kids.is_empty()
         {
             let kid_nodes =
-                self.render_siblings(ctx, kids, Some(uri), Some(current_loc), depth + 1, multi_rt);
+                self.render_siblings(ctx, kids, Some(uri), Some(current_loc), depth + 1);
             items.push(UiNode::Stack {
-                key: None,
+                key: Some("m6_kids".to_string()),
                 dir: "v".to_string(),
                 gap: Some("xs".to_string()),
                 wrap: false,
@@ -940,7 +1415,6 @@ impl<'a> RelTreeData<'a> {
         parent_uri: Option<&'a str>,
         parent_loc: Option<&LocKey>,
         depth: u8,
-        multi_rt: bool,
     ) -> Vec<UiNode> {
         let mut out: Vec<UiNode> = Vec::new();
         let mut same_loc_uris: Vec<&'a str> = Vec::new();
@@ -959,20 +1433,18 @@ impl<'a> RelTreeData<'a> {
             }
         }
 
-        // Render siblings sharing parent's location directly (no redundant box)
         for u in same_loc_uris {
             let loc_key = &self.locs[u].key;
-            out.push(self.render_node_with_children(ctx, u, loc_key, depth, multi_rt));
+            out.push(self.render_node_with_children(ctx, u, loc_key, depth));
         }
 
-        // Render each distinct child/root location group as a collapsible location box
         let parent_key = parent_uri.unwrap_or("root");
         for loc_key in box_order {
             let group_uris = &box_groups[&loc_key];
             let sample_loc = &self.locs[group_uris[0]];
             let title = format_relative_loc_title(sample_loc, parent_loc);
+            let total_n = self.count_subtree_nodes(group_uris);
 
-            let counts = self.count_subtree_states(group_uris);
             let mut hextra: Vec<UiNode> = Vec::new();
             if let Some(ref base) = sample_loc.derived_from {
                 hextra.push(badge_node("워크트리", Some(Tone::Warn), false));
@@ -981,19 +1453,6 @@ impl<'a> RelTreeData<'a> {
                     Some("muted"),
                     Some(Tone::Muted),
                 ));
-            }
-            // Compact state dot counters (priority: blocked > working > done > idle)
-            if counts[0] > 0 {
-                hextra.push(badge_node(format!("! {}", counts[0]), Some(Tone::Bad), true));
-            }
-            if counts[2] > 0 {
-                hextra.push(badge_node(format!("● {}", counts[2]), Some(Tone::Warn), true));
-            }
-            if counts[1] > 0 {
-                hextra.push(badge_node(format!("✓ {}", counts[1]), Some(Tone::Ok), true));
-            }
-            if counts[3] > 0 {
-                hextra.push(badge_node(format!("○ {}", counts[3]), Some(Tone::Muted), true));
             }
 
             let box_prefix = if sample_loc.derived_from.is_some() {
@@ -1009,13 +1468,16 @@ impl<'a> RelTreeData<'a> {
             let children = if is_open {
                 group_uris
                     .iter()
-                    .map(|&u| self.render_node_with_children(ctx, u, &loc_key, depth, multi_rt))
+                    .map(|&u| self.render_node_with_children(ctx, u, &loc_key, depth))
                     .collect()
             } else {
                 vec![]
             };
 
-            let box_tone = if counts[0] > 0 {
+            let has_att = group_uris
+                .iter()
+                .any(|u| self.infos.get(u).is_some_and(|i| i.kind.is_att()));
+            let box_tone = if has_att {
                 Some(Tone::Bad)
             } else if sample_loc.derived_from.is_some() {
                 Some(Tone::Warn)
@@ -1029,8 +1491,8 @@ impl<'a> RelTreeData<'a> {
                 subtitle: None,
                 open: is_open,
                 tone: box_tone,
-                badge: None,
-                badge_tone: None,
+                badge: Some(format!("{total_n}명")),
+                badge_tone: Some(Tone::Muted),
                 color: None,
                 header_extra: hextra,
                 summary: vec![],
@@ -1043,33 +1505,19 @@ impl<'a> RelTreeData<'a> {
     }
 }
 
-pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> UiNode {
-    let agent_rt = ctx.str_val("agent_rt", "");
+pub(crate) fn build_agents_tab(
+    ctx: &UiContext,
+    cross: &CrossViewResponse,
+    tr: &TrackingOverview,
+    all_questions: &[Question],
+) -> UiNode {
     let agent_state = ctx.str_val("agent_state", "all");
-    let agent_host = ctx.str_val("agent_host", "");
-    let agent_sort = ctx.str_val("agent_sort", "tree");
-    let agent_q = ctx.str_val("agent_q", "");
-    let q_low = agent_q.trim().to_ascii_lowercase();
 
-    let all_agents: Vec<&RuntimeAgent> = cross
-        .agents_by_runtime
-        .values()
-        .flatten()
-        .collect();
-
-    let active_runtimes: Vec<String> = cross
-        .agents_by_runtime
-        .iter()
-        .filter(|(_, list)| !list.is_empty())
-        .map(|(rt, _)| rt.clone())
-        .collect();
-    let multi_rt = active_runtimes.len() > 1;
+    let all_agents: Vec<&RuntimeAgent> = cross.agents_by_runtime.values().flatten().collect();
 
     let mut by_uri: HashMap<&str, &RuntimeAgent> = HashMap::new();
     let mut addr_to_uri: HashMap<String, &str> = HashMap::new();
     let mut locs: HashMap<&str, AgentLoc> = HashMap::new();
-    let mut states: HashMap<&str, AgentState> = HashMap::new();
-    let mut distinct_hosts: BTreeMap<String, (String, &'static str, usize)> = BTreeMap::new();
 
     for &a in &all_agents {
         by_uri.insert(a.uri.as_str(), a);
@@ -1079,129 +1527,291 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         {
             addr_to_uri.insert(addr.clone(), a.uri.as_str());
         }
-        let loc = extract_agent_loc(a);
-        let entry = distinct_hosts
-            .entry(loc.key.host_id.clone())
-            .or_insert_with(|| (loc.host_label.clone(), loc.host_glyph, 0));
-        entry.2 += 1;
-        locs.insert(a.uri.as_str(), loc);
-        states.insert(a.uri.as_str(), AgentState::from_agent(a));
+        locs.insert(a.uri.as_str(), extract_agent_loc(a));
     }
 
-    // Map open issues per agent
-    let mut issues_of: HashMap<&str, Vec<i64>> = HashMap::new();
-    for ci in &cross.open_issues {
-        let mut touched: HashSet<&str> = HashSet::new();
-        for u in &ci.agent_uris {
-            if let Some(canon) = by_uri
-                .get(u.as_str())
-                .map(|a| a.uri.as_str())
-                .or_else(|| addr_to_uri.get(&short_agent(Some(u))).copied())
-            {
-                touched.insert(canon);
+    let resolve_agent_uri = |raw: &str| -> Option<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        by_uri
+            .get(trimmed)
+            .map(|a| a.uri.as_str())
+            .or_else(|| addr_to_uri.get(&short_agent(Some(trimmed))).copied())
+    };
+
+    // Map active TODOs & latest done TODO per agent from tracking
+    let mut active_todos: HashMap<&str, Vec<(i64, &Todo)>> = HashMap::new();
+    let mut last_done_todo: HashMap<&str, (i64, &Todo, i64)> = HashMap::new();
+    for iss in &tr.issues {
+        if iss.status == "open" {
+            for t in &iss.working {
+                if let Some(ref ag) = t.agent
+                    && let Some(u) = resolve_agent_uri(ag)
+                {
+                    active_todos.entry(u).or_default().push((iss.id, t));
+                }
             }
         }
-        for t in &ci.issue.todos {
-            if t.state != "done"
-                && let Some(ref ag) = t.agent
-                && let Some(canon) = by_uri
-                    .get(ag.as_str())
-                    .map(|a| a.uri.as_str())
-                    .or_else(|| addr_to_uri.get(&short_agent(Some(ag))).copied())
+        for t in &iss.done {
+            if let Some(ref ag) = t.agent
+                && let Some(u) = resolve_agent_uri(ag)
             {
-                touched.insert(canon);
-            }
-        }
-        for canon in touched {
-            let list = issues_of.entry(canon).or_default();
-            if !list.contains(&ci.issue.id) {
-                list.push(ci.issue.id);
+                let ts = ts_ms(Some(t.updated.as_str()));
+                last_done_todo
+                    .entry(u)
+                    .and_modify(|e| {
+                        if ts > e.2 {
+                            *e = (iss.id, t, ts);
+                        }
+                    })
+                    .or_insert((iss.id, t, ts));
             }
         }
     }
 
-    // Resolve parent_uri within all_agents
+    // Map open questions per agent
+    let mut open_q_by_agent: HashMap<&str, &Question> = HashMap::new();
+    for q in all_questions {
+        if q.status == "open"
+            && let Some(ref from_uri) = q.from
+            && let Some(u) = resolve_agent_uri(from_uri)
+        {
+            open_q_by_agent.entry(u).or_insert(q);
+        }
+    }
+
+    // Resolve parent_uri
     let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut has_children: HashSet<&str> = HashSet::new();
     for &a in &all_agents {
-        let resolved = a.parent_uri.as_deref().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == a.uri {
-                return None;
-            }
-            if by_uri.contains_key(trimmed) {
-                Some(by_uri[trimmed].uri.as_str())
-            } else {
-                addr_to_uri
-                    .get(&short_agent(Some(trimmed)))
-                    .copied()
-                    .filter(|&u| u != a.uri.as_str())
-            }
-        });
+        let resolved = a
+            .parent_uri
+            .as_deref()
+            .and_then(resolve_agent_uri)
+            .filter(|&u| u != a.uri.as_str());
+        if let Some(p) = resolved {
+            has_children.insert(p);
+        }
         parent_of.insert(a.uri.as_str(), resolved);
     }
 
-    // Compute state counts across runtime+host+search filtered pool (for state chip counts)
-    let base_pool: Vec<&RuntimeAgent> = all_agents
-        .iter()
-        .copied()
-        .filter(|a| {
-            if !agent_rt.is_empty() && a.runtime != agent_rt {
-                return false;
+    // Compute MOCK-006 v3 state pill + 2-line task text per agent
+    let mut infos: HashMap<&str, AgentViewInfo> = HashMap::new();
+    for &a in &all_agents {
+        let u = a.uri.as_str();
+        let prog_code = prog_code_for(a);
+        let role_label = role_kr_agent(a.role.as_deref());
+        let is_root = matches!(
+            a.role.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+            "root" | "lead"
+        ) || (parent_of.get(u).copied().flatten().is_none()
+            && has_children.contains(u));
+
+        let raw_st = a
+            .status
+            .as_deref()
+            .or_else(|| {
+                a.meta
+                    .as_ref()
+                    .and_then(|m| m.get("state"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("idle")
+            .trim()
+            .to_ascii_lowercase();
+
+        let todos = active_todos.get(u).map(Vec::as_slice).unwrap_or(&[]);
+        let open_q = open_q_by_agent.get(u).copied();
+        let best_todo = todos.iter().min_by_key(|(_, t)| match t.liveness {
+            Some(TodoLiveness::Errored) => 0u8,
+            Some(TodoLiveness::UnreportedIdle) => 1,
+            Some(TodoLiveness::Stalled) => 2,
+            Some(TodoLiveness::WaitingHuman) => 3,
+            _ if t.state == "ask" => 3,
+            _ => 5,
+        });
+
+        let is_err = matches!(raw_st.as_str(), "error" | "errored" | "failed" | "crashed")
+            || best_todo.is_some_and(|(_, t)| t.liveness == Some(TodoLiveness::Errored));
+        let is_ask = open_q.is_some()
+            || matches!(raw_st.as_str(), "blocked" | "waiting" | "ask")
+            || best_todo.is_some_and(|(_, t)| {
+                t.state == "ask" || t.liveness == Some(TodoLiveness::WaitingHuman)
+            });
+        let is_stl = best_todo.is_some_and(|(_, t)| {
+            matches!(
+                t.liveness,
+                Some(TodoLiveness::Stalled) | Some(TodoLiveness::UnreportedIdle)
+            )
+        });
+        let is_working = !todos.is_empty()
+            || matches!(raw_st.as_str(), "active" | "working" | "running" | "busy");
+
+        let ref_ts = best_todo
+            .and_then(|(_, t)| {
+                t.last_heartbeat
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!t.updated.is_empty()).then_some(t.updated.as_str()))
+            })
+            .or(a.seen_at.as_deref())
+            .or(Some(a.updated_at.as_str()));
+        let dur_s = fmt_dur_short(age_secs(ref_ts));
+
+        let model_bit = short_model_label(a.model.as_deref());
+        let suffix_bits = |extra_role: bool| -> String {
+            let mut bits = Vec::new();
+            if extra_role && !role_label.is_empty() {
+                bits.push(role_label.to_string());
             }
-            if !agent_host.is_empty() && locs[a.uri.as_str()].key.host_id != agent_host {
-                return false;
+            if !model_bit.is_empty() {
+                bits.push(model_bit.clone());
             }
-            if q_low.is_empty() {
-                return true;
-            }
-            let loc = &locs[a.uri.as_str()];
-            let iss_str = issues_of
-                .get(a.uri.as_str())
-                .map(|v| v.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" "))
-                .unwrap_or_default();
-            let hay = format!(
-                "{} {} {} {} {} {} {} {} {} {}",
-                a.uri,
-                a.role.as_deref().unwrap_or(""),
-                a.program.as_deref().unwrap_or(""),
-                a.model.as_deref().unwrap_or(""),
-                a.project.as_deref().unwrap_or(""),
-                loc.host_label,
-                loc.key.workspace,
-                loc.key.worktree,
-                iss_str,
+            bits.join(" · ")
+        };
+
+        let (kind, status_pill, line2) = if is_err {
+            let task = best_todo
+                .map(|(iss_id, t)| format!("#{iss_id} {}", truncate(t.text.trim(), 34)))
+                .unwrap_or_else(|| "오류 발생".to_string());
+            let suf = suffix_bits(true);
+            let l2 = if suf.is_empty() {
+                task
+            } else {
+                format!("{task} · {suf}")
+            };
+            (M6AgentKind::Err, "오류".to_string(), l2)
+        } else if is_ask {
+            let q_dur = open_q
+                .map(|q| fmt_dur_short(age_secs(Some(&q.created))))
+                .unwrap_or_else(|| dur_s.clone());
+            let task = if let Some(q) = open_q {
+                let iss_s = q.issue.map(|n| format!("#{n} ")).unwrap_or_default();
+                format!("Q{} · {iss_s}{}", q.id, truncate(q.text.trim(), 28))
+            } else if let Some((iss_id, t)) = best_todo {
+                format!("#{iss_id} {}", truncate(t.text.trim(), 34))
+            } else {
+                "사용자 답 기다림".to_string()
+            };
+            let suf = suffix_bits(true);
+            let l2 = if suf.is_empty() {
+                task
+            } else {
+                format!("{task} · {suf}")
+            };
+            let ask_pill = if q_dur == "방금" {
+                "답 기다림".to_string()
+            } else {
+                format!("답 기다림 {q_dur}")
+            };
+            (M6AgentKind::Ask, ask_pill, l2)
+        } else if is_stl {
+            let mins = (age_secs(ref_ts) / 60).max(1);
+            let task = best_todo
+                .map(|(iss_id, t)| format!("#{iss_id} {}", truncate(t.text.trim(), 34)))
+                .unwrap_or_else(|| "새 소식 없음".to_string());
+            let suf = suffix_bits(true);
+            let l2 = if suf.is_empty() {
+                task
+            } else {
+                format!("{task} · {suf}")
+            };
+            (M6AgentKind::Stl, format!("{mins}분째 그대로"), l2)
+        } else if is_working {
+            let task = if let Some((iss_id, t)) = best_todo {
+                format!("#{iss_id} {}", truncate(t.text.trim(), 34))
+            } else if is_root {
+                let prog = prog_display_name(prog_code, a.program.as_deref());
+                if prog.is_empty() {
+                    "루트 · 일을 나눠 맡김".to_string()
+                } else {
+                    format!("루트 · 일을 나눠 맡김 · {prog}")
+                }
+            } else {
                 a.meta
                     .as_ref()
                     .and_then(|m| m.get("job").or_else(|| m.get("tabName")))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-            )
-            .to_ascii_lowercase();
-            hay.contains(&q_low)
-        })
-        .collect();
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| truncate(s.trim(), 38))
+                    .unwrap_or_else(|| "작업 중".to_string())
+            };
+            let l2 = if is_root && best_todo.is_none() {
+                task
+            } else {
+                let suf = suffix_bits(true);
+                if suf.is_empty() {
+                    task
+                } else {
+                    format!("{task} · {suf}")
+                }
+            };
+            let pill = if dur_s == "방금" {
+                "작업 중".to_string()
+            } else {
+                format!("작업 중 {dur_s}")
+            };
+            (M6AgentKind::Run, pill, l2)
+        } else if !is_root {
+            // Non-root with 0 open TODOs and idle/done -> auto-reaped after 90s
+            let task = if let Some((iss_id, t, _)) = last_done_todo.get(u) {
+                let sm = t
+                    .summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&t.text);
+                format!("#{iss_id} {} 끝냄", truncate(sm.trim(), 32))
+            } else {
+                "할 일 끝냄".to_string()
+            };
+            let l2 = if role_label.is_empty() {
+                task
+            } else {
+                format!("{task} · {role_label}")
+            };
+            (M6AgentKind::Fin, "끝남 · 곧 닫힘".to_string(), l2)
+        } else {
+            let prog = prog_display_name(prog_code, a.program.as_deref());
+            let l2 = if prog.is_empty() {
+                "루트 · 일을 나눠 맡김".to_string()
+            } else {
+                format!("루트 · 일을 나눠 맡김 · {prog}")
+            };
+            (M6AgentKind::Idle, "대기".to_string(), l2)
+        };
 
-    let cnt_blocked = base_pool
+        infos.insert(
+            u,
+            AgentViewInfo {
+                kind,
+                status_pill,
+                line2,
+                prog_code,
+            },
+        );
+    }
+
+    let cnt_att = all_agents
         .iter()
-        .filter(|a| states[a.uri.as_str()] == AgentState::Blocked)
+        .filter(|a| infos[a.uri.as_str()].kind.is_att())
         .count();
-    let cnt_working = base_pool
+    let cnt_run = all_agents
         .iter()
-        .filter(|a| states[a.uri.as_str()] == AgentState::Working)
+        .filter(|a| infos[a.uri.as_str()].kind == M6AgentKind::Run)
         .count();
-    let cnt_idle = base_pool
+    let cnt_fin = all_agents
         .iter()
-        .filter(|a| states[a.uri.as_str()] == AgentState::Idle)
-        .count();
-    let cnt_done = base_pool
-        .iter()
-        .filter(|a| states[a.uri.as_str()] == AgentState::Done)
+        .filter(|a| infos[a.uri.as_str()].kind == M6AgentKind::Fin)
         .count();
 
-    let matched: HashSet<&str> = base_pool
+    let matched: HashSet<&str> = all_agents
         .iter()
-        .filter(|a| {
-            agent_state == "all" || states[a.uri.as_str()].key() == agent_state.as_str()
+        .filter(|a| match agent_state.as_str() {
+            "att" => infos[a.uri.as_str()].kind.is_att(),
+            "run" => infos[a.uri.as_str()].kind == M6AgentKind::Run,
+            _ => true,
         })
         .map(|a| a.uri.as_str())
         .collect();
@@ -1220,7 +1830,6 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         }
     }
 
-    // Build visible children & roots
     let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut roots: Vec<&str> = Vec::new();
     for &u in &visible {
@@ -1231,26 +1840,74 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
             _ => roots.push(u),
         }
     }
-    let sort_uris = |list: &mut Vec<&str>| {
-        if agent_sort == "state" {
-            list.sort_by(|&a, &b| {
-                states[a]
-                    .sort_rank()
-                    .cmp(&states[b].sort_rank())
-                    .then_with(|| a.cmp(b))
-            });
-        } else {
-            list.sort();
+    let sort_rank = |k: M6AgentKind| -> u8 {
+        match k {
+            M6AgentKind::Err => 0,
+            M6AgentKind::Ask => 1,
+            M6AgentKind::Stl => 2,
+            M6AgentKind::Run => 3,
+            M6AgentKind::Idle => 4,
+            M6AgentKind::Fin => 5,
         }
+    };
+    let sort_uris = |list: &mut Vec<&str>| {
+        list.sort_by(|&a, &b| {
+            sort_rank(infos[a].kind)
+                .cmp(&sort_rank(infos[b].kind))
+                .then_with(|| a.cmp(b))
+        });
     };
     sort_uris(&mut roots);
     for list in children_of.values_mut() {
         sort_uris(list);
     }
 
-    // Toolbar (MOCK-002 v7): Row 1 search + sort toggle, Row 2 state pills, Row 3 host/runtime pills
-    let search_row = UiNode::Stack {
-        key: Some("agents_search_row".to_string()),
+    // 1-row 30px health strip (no 3-row toolbar, no 유휴 정리 button)
+    let mut health_items = vec![
+        UiNode::Button {
+            key: Some("m6_agf:att".to_string()),
+            label: "확인 필요".to_string(),
+            variant: Some("pill".to_string()),
+            size: Some("sm".to_string()),
+            pressed: agent_state == "att",
+            disabled: false,
+            write_gated: false,
+            badge: Some(cnt_att.to_string()),
+            tone: Some(Tone::Bad),
+            action: act_set(
+                "agent_state",
+                json!(if agent_state == "att" { "all" } else { "att" }),
+            ),
+        },
+        UiNode::Button {
+            key: Some("m6_agf:run".to_string()),
+            label: "작업".to_string(),
+            variant: Some("pill".to_string()),
+            size: Some("sm".to_string()),
+            pressed: agent_state == "run",
+            disabled: false,
+            write_gated: false,
+            badge: Some(cnt_run.to_string()),
+            tone: Some(Tone::Warn),
+            action: act_set(
+                "agent_state",
+                json!(if agent_state == "run" { "all" } else { "run" }),
+            ),
+        },
+    ];
+    if cnt_fin > 0 {
+        health_items.push(UiNode::Badge {
+            key: Some("m6_ag_fin_pill".to_string()),
+            label: format!("끝남 {cnt_fin} · 곧 닫힘"),
+            tone: Some(Tone::Muted),
+            dot: false,
+            color: None,
+            mono: false,
+        });
+    }
+
+    let health_strip = UiNode::Stack {
+        key: Some("m6_ag_health".to_string()),
         dir: "h".to_string(),
         gap: Some("xs".to_string()),
         wrap: false,
@@ -1259,144 +1916,24 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         pad: None,
         tone: None,
         indent: None,
-        children: vec![
-            UiNode::Input {
-                key: "agent_q".to_string(),
-                label: None,
-                value: agent_q,
-                placeholder: Some("모델 · 주소 · 이슈 · 폴더 검색".to_string()),
-                input_type: Some("search".to_string()),
-                mono: false,
-                disabled: false,
-                on_change: Some(act_set("agent_q", json!("$value"))),
-                on_submit: None,
-            },
-            UiNode::Button {
-                key: Some("btn_agent_sort".to_string()),
-                label: if agent_sort == "state" {
-                    "⇕ 상태 순".to_string()
-                } else {
-                    "⇕ 위계 순".to_string()
-                },
-                variant: Some("default".to_string()),
-                size: Some("sm".to_string()),
-                pressed: agent_sort == "state",
-                disabled: false,
-                write_gated: false,
-                badge: None,
-                tone: None,
-                action: act_set(
-                    "agent_sort",
-                    json!(if agent_sort == "state" { "tree" } else { "state" }),
-                ),
-            },
-        ],
+        children: health_items,
     };
 
-    let mut state_row: Vec<UiNode> = vec![filter_chip_badged(
-        "전체",
-        Some(base_pool.len().to_string()),
-        None,
-        agent_state == "all",
-        act_set("agent_state", json!("all")),
-    )];
-    for (st, cnt) in [
-        (AgentState::Working, cnt_working),
-        (AgentState::Blocked, cnt_blocked),
-        (AgentState::Idle, cnt_idle),
-        (AgentState::Done, cnt_done),
-    ] {
-        if cnt > 0 || agent_state == st.key() {
-            let next = if agent_state == st.key() { "all" } else { st.key() };
-            state_row.push(filter_chip_badged(
-                st.label(),
-                Some(cnt.to_string()),
-                Some(st.tone()),
-                agent_state == st.key(),
-                act_set("agent_state", json!(next)),
-            ));
-        }
-    }
-
-    let mut toolbar_rows = vec![
-        search_row,
-        UiNode::Stack {
-            key: Some("agents_state_row".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: state_row,
-        },
-    ];
-
-    if distinct_hosts.len() > 1 || multi_rt {
-        let mut host_row: Vec<UiNode> = Vec::new();
-        if distinct_hosts.len() > 1 {
-            for (hid, (hlbl, glyph, cnt)) in &distinct_hosts {
-                let active = agent_host == *hid;
-                host_row.push(filter_chip_badged(
-                    &format!("{glyph} {hlbl}"),
-                    Some(cnt.to_string()),
-                    None,
-                    active,
-                    act_set("agent_host", json!(if active { "" } else { hid.as_str() })),
-                ));
-            }
-            host_row.push(text_node(
-                "호스트를 누르면 그 호스트만",
-                Some("muted"),
-                Some(Tone::Muted),
-            ));
-        }
-        if multi_rt {
-            for rt in &active_runtimes {
-                let mut chars = rt.chars();
-                let label = match chars.next() {
-                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                    None => continue,
-                };
-                let active = agent_rt == *rt;
-                host_row.push(filter_chip(
-                    &label,
-                    active,
-                    act_set("agent_rt", json!(if active { "" } else { rt.as_str() })),
-                ));
-            }
-        }
-        toolbar_rows.push(UiNode::Stack {
-            key: Some("agents_host_row".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: host_row,
-        });
-    }
-
-    let toolbar = vstack("xs", toolbar_rows);
-
     let tree_nodes = if roots.is_empty() {
-        vec![empty_card("표시할 에이전트가 없습니다.", None, None)]
+        vec![keyed_text(
+            "m6_empty",
+            "표시할 에이전트가 없습니다.",
+            Some(Tone::Muted),
+        )]
     } else {
         let data = RelTreeData {
             by_uri,
             locs,
-            states,
-            parent_of,
+            infos,
             children_of,
-            issues_of,
             matched,
         };
-        data.render_siblings(ctx, &roots, None, None, 0, multi_rt)
+        data.render_siblings(ctx, &roots, None, None, 0)
     };
 
     UiNode::Stack {
@@ -1409,12 +1946,12 @@ pub(crate) fn build_agents_tab(ctx: &UiContext, cross: &CrossViewResponse) -> Ui
         pad: None,
         tone: None,
         indent: None,
-        children: vec![toolbar, vstack("sm", tree_nodes)],
+        children: vec![health_strip, vstack("sm", tree_nodes)],
     }
 }
 
 // =========================================================================
-// 문서 tab — MOCK-001 v2
+// 문서 tab — MOCK-006 v3 (review queue + 1-line conclusion + 7-row fold)
 // =========================================================================
 
 fn doc_open_count(d: &Doc) -> usize {
@@ -1426,33 +1963,8 @@ fn doc_open_count(d: &Doc) -> usize {
     }
 }
 
-fn doc_kind_label(raw: Option<&str>) -> (&'static str, Tone) {
-    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "mockup" | "mock" => ("목업", Tone::Accent),
-        "decision" | "dec" => ("결정", Tone::Info),
-        "progress" | "report" | "rpt" => ("보고", Tone::Ok),
-        _ => ("문서", Tone::Muted),
-    }
-}
-
-fn doc_state_label(d: &Doc) -> (String, Tone) {
-    let open_n = doc_open_count(d);
-    if open_n > 0 {
-        return (format!("결정 {open_n} 열림"), Tone::Warn);
-    }
-    let st = d.state.as_deref().unwrap_or("").trim();
-    let low = st.to_ascii_lowercase();
-    if low.contains("final") || low.contains("approved") || low.contains("confirm") || st.contains("확정") || st.contains("승인") {
-        ("확정".to_string(), Tone::Ok)
-    } else if low.contains("review") || low.contains("pending") || st.contains("검토") {
-        ("검토 요청".to_string(), Tone::Warn)
-    } else if low.contains("superseded") || low.contains("replaced") || st.contains("대체") {
-        ("대체됨".to_string(), Tone::Muted)
-    } else if low.is_empty() || low == "draft" || st == "초안" {
-        ("초안".to_string(), Tone::Default)
-    } else {
-        (st.to_string(), Tone::Default)
-    }
+pub(crate) fn count_open_decision_docs(docs: &[Doc]) -> usize {
+    docs.iter().filter(|d| doc_open_count(d) > 0).count()
 }
 
 fn doc_timestamp_str(d: &Doc) -> &str {
@@ -1463,309 +1975,552 @@ fn doc_timestamp_str(d: &Doc) -> &str {
     }
 }
 
-fn kst_offset() -> FixedOffset {
-    FixedOffset::east_opt(9 * 3600).expect("valid UTC+9 offset")
-}
-
-fn kst_date_group(iso: &str, today_kst: chrono::NaiveDate) -> String {
-    let Ok(dt) = DateTime::parse_from_rfc3339(iso) else {
-        return "날짜 없음".to_string();
-    };
-    let d = dt.with_timezone(&kst_offset()).date_naive();
-    let delta = (today_kst - d).num_days();
-    if delta == 0 {
-        "오늘".to_string()
-    } else if delta == 1 {
-        "어제".to_string()
-    } else {
-        format!("{}월 {}일", d.month(), d.day())
+fn doc_is_report(d: &Doc) -> bool {
+    let k = d.kind.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(k.as_str(), "progress" | "report" | "rpt") {
+        return true;
     }
+    d.id.as_deref()
+        .is_some_and(|id| id.trim().to_ascii_uppercase().starts_with("RPT-"))
 }
 
-fn kst_mm_dd(iso: &str) -> Option<String> {
-    let dt = DateTime::parse_from_rfc3339(iso).ok()?;
-    let k = dt.with_timezone(&kst_offset());
-    Some(format!("{:02}-{:02}", k.month(), k.day()))
+fn doc_is_dec_or_mock(d: &Doc) -> bool {
+    let k = d.kind.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(k.as_str(), "mockup" | "mock" | "decision" | "dec") {
+        return true;
+    }
+    d.id.as_deref().is_some_and(|id| {
+        let up = id.trim().to_ascii_uppercase();
+        up.starts_with("MOCK-") || up.starts_with("DEC-")
+    })
 }
 
-fn render_doc_card(d: &Doc) -> UiNode {
-    let (kind_lbl, kind_tone) = doc_kind_label(d.kind.as_deref());
-    let (st_lbl, st_tone) = doc_state_label(d);
+fn question_matches_doc(q: &Question, d: &Doc) -> bool {
+    let Some(qdoc) = q.doc.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !d.path.is_empty() && qdoc == d.path {
+        return true;
+    }
+    let q_lbl = short_doc_label(qdoc);
+    if let Some(ref did) = d.id
+        && !did.trim().is_empty()
+        && q_lbl.eq_ignore_ascii_case(did.trim())
+    {
+        return true;
+    }
+    !d.path.is_empty() && short_doc_label(&d.path).eq_ignore_ascii_case(&q_lbl)
+}
+
+fn doc_linked_issue_id(d: &Doc, qs: &[Question]) -> Option<i64> {
+    if let Some(n) = d.extra.get("issue").and_then(Value::as_i64) {
+        return Some(n);
+    }
+    if let Some(q) = qs.iter().find(|q| question_matches_doc(q, d) && q.issue.is_some()) {
+        return q.issue;
+    }
+    // Check `#123` inside title
+    if let Some(title) = d.title.as_deref() {
+        for tok in title.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('#') {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<i64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn doc_conclusion_line(
+    d: &Doc,
+    all_questions: &[Question],
+    issues_by_id: &HashMap<i64, &IssueTracking>,
+) -> (String, bool) {
+    if doc_is_report(d) {
+        // RPT: muted 1-line summary from linked issue's last done TODO summary (NO commit/test chips)
+        if let Some(iss_id) = doc_linked_issue_id(d, all_questions)
+            && let Some(iss) = issues_by_id.get(&iss_id)
+        {
+            for t in iss.done.iter().rev() {
+                if let Some(ref sm) = t.summary
+                    && !sm.trim().is_empty()
+                {
+                    return (format!("해결: {}", truncate(sm.trim(), 84)), false);
+                }
+            }
+            if let Some(last) = iss.done.last()
+                && !last.text.trim().is_empty()
+            {
+                return (format!("해결: {}", truncate(last.text.trim(), 84)), false);
+            }
+        }
+        if let Some(sm) = d
+            .extra
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (format!("해결: {}", truncate(sm, 84)), false);
+        }
+        if let Some(la) = d.last_answer.as_ref() {
+            let txt = resolve_choice_label(la, &[]);
+            if !txt.is_empty() {
+                return (format!("해결: {}", truncate(&txt, 84)), false);
+            }
+        }
+        let fallback = d
+            .project
+            .as_deref()
+            .map(clean_path_tail)
+            .map(|(ws, _)| ws)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "보고서".to_string());
+        return (fallback, false);
+    }
+
+    // MOCK / DEC: green conclusion line derived from linked answered questions or last_answer
+    let mut picks: Vec<String> = Vec::new();
+    for q in all_questions {
+        if q.status != "open" && question_matches_doc(q, d) {
+            if let Some(parts_map) = q
+                .answer
+                .as_ref()
+                .and_then(|a| a.get("parts"))
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+            {
+                let mut opts_by_pid: HashMap<String, Vec<String>> = HashMap::new();
+                if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
+                    for (i, p) in p_arr.iter().enumerate() {
+                        let pid = p
+                            .get("id")
+                            .or_else(|| p.get("key"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("p{}", i + 1));
+                        opts_by_pid.insert(pid, extract_opt_labels(p.get("opts")));
+                    }
+                }
+                for (pid, p_ans) in parts_map {
+                    let opts = opts_by_pid.get(pid).map(Vec::as_slice).unwrap_or(&[]);
+                    let lbl = resolve_choice_label(p_ans, opts);
+                    if !lbl.is_empty() && !picks.contains(&lbl) {
+                        picks.push(lbl);
+                    }
+                }
+            } else if let Some(ref ans) = q.answer {
+                let opts = extract_opt_labels(q.opts.as_ref());
+                let lbl = resolve_choice_label(ans, &opts);
+                if !lbl.is_empty() && !picks.contains(&lbl) {
+                    picks.push(lbl);
+                }
+            }
+        }
+    }
+
+    let st = d.state.as_deref().unwrap_or("").trim();
+    let prefix = if st.contains("승인") || st.to_ascii_lowercase().contains("approved") {
+        "승인"
+    } else {
+        "확정"
+    };
+
+    if !picks.is_empty() {
+        return (format!("{prefix}: {}", truncate(&picks.join(" · "), 84)), true);
+    }
+    if let Some(la) = d.last_answer.as_ref() {
+        let txt = resolve_choice_label(la, &[]);
+        if !txt.is_empty() {
+            return (format!("{prefix}: {}", truncate(&txt, 84)), true);
+        }
+    }
+
+    let low = st.to_ascii_lowercase();
+    if low.contains("final") || low.contains("approved") || low.contains("confirm") || st.contains("확정") || st.contains("승인") {
+        let ver = d.version.filter(|&v| v > 0).map(|v| format!(" · v{v}")).unwrap_or_default();
+        return (format!("{prefix}{ver}"), true);
+    }
+    let mut bits = Vec::new();
+    if !st.is_empty() {
+        bits.push(st.to_string());
+    } else {
+        bits.push("초안".to_string());
+    }
+    if let Some(v) = d.version
+        && v > 0
+    {
+        bits.push(format!("v{v}"));
+    }
+    (bits.join(" · "), false)
+}
+
+fn render_m6_doc_row(
+    d: &Doc,
+    line2: &str,
+    is_conc: bool,
+) -> UiNode {
     let doc_ref = if !d.path.trim().is_empty() {
         d.path.clone()
     } else {
         d.id.clone().unwrap_or_default()
     };
-    let title = d.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&d.path);
-    let url = format!("/doc?p={}", pct_encode_query(&doc_ref));
-
-    let mut top_left = vec![badge_node(kind_lbl, Some(kind_tone), false)];
-    if let Some(ref id) = d.id
-        && !id.trim().is_empty()
-    {
-        top_left.push(badge_node(id.clone(), Some(Tone::Muted), true));
-    }
-    top_left.push(UiNode::Text {
-        key: None,
-        text: title.to_string(),
-        variant: Some("body".to_string()),
-        tone: None,
-        bold: true,
-        clamp: None,
-        pre: false,
-    });
-
-    let top_right = vec![
-        badge_node(st_lbl, Some(st_tone), false),
-        UiNode::Button {
-            key: None,
-            label: "열기 ↗".to_string(),
-            variant: Some("ghost".to_string()),
-            size: Some("sm".to_string()),
-            pressed: false,
-            disabled: false,
-            write_gated: false,
-            badge: None,
-            tone: Some(Tone::Info),
-            action: act_client(
-                "open_url",
-                json!({
-                    "url": url,
-                    "path": doc_ref,
-                    "doc_id": d.id.clone().unwrap_or_default()
-                }),
-            ),
-        },
-    ];
-
-    let top_line = UiNode::Stack {
-        key: None,
-        dir: "h".to_string(),
-        gap: Some("xs".to_string()),
-        wrap: true,
-        align: Some("center".to_string()),
-        justify: Some("between".to_string()),
-        pad: None,
-        tone: None,
-        indent: None,
-        children: vec![hstack("xs", true, top_left), hstack("xs", false, top_right)],
-    };
-
-    let mut meta_bits: Vec<String> = Vec::new();
-    if let Some(ref proj) = d.project
-        && !proj.trim().is_empty()
-    {
-        let (clean_p, _) = clean_path_tail(proj.trim());
-        if !clean_p.is_empty() {
-            meta_bits.push(clean_p);
-        }
-    }
-    if let Some(v) = d.version
-        && v > 0
-    {
-        meta_bits.push(format!("v{v}"));
-    }
-    if let Some(mmdd) = kst_mm_dd(doc_timestamp_str(d)) {
-        meta_bits.push(mmdd);
-    }
-    if let Some(author) = d
-        .author
+    let doc_id = d
+        .id
         .as_deref()
-        .or(d.owner.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        meta_bits.push(short_agent(Some(author)));
-    }
+        .map(str::to_string)
+        .unwrap_or_else(|| short_doc_label(&doc_ref));
+    let title = d
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&doc_ref);
+    let url = format!("/doc?p={}", pct_encode_query(&doc_ref));
+    let mmdd = kst_mm_dd(doc_timestamp_str(d));
 
-    let mut children = vec![top_line];
-    if !meta_bits.is_empty() {
-        children.push(text_node(
-            meta_bits.join(" · "),
-            Some("muted"),
-            Some(Tone::Muted),
-        ));
-    }
-
-    UiNode::Card {
-        key: Some(format!("doc:{}", doc_ref)),
-        title: None,
-        subtitle: None,
-        badge: None,
-        badge_tone: None,
-        tone: None,
-        header_extra: vec![],
-        children,
+    UiNode::Button {
+        key: Some(format!(
+            "m6_dr:{}:{doc_ref}",
+            if is_conc { "conc" } else { "plain" }
+        )),
+        label: format!("{doc_id}\t{title}\n{line2}"),
+        variant: Some("ghost".to_string()),
+        size: Some("md".to_string()),
+        pressed: false,
+        disabled: false,
+        write_gated: false,
+        badge: mmdd,
+        tone: is_conc.then_some(Tone::Ok),
+        action: act_client(
+            "open_url",
+            json!({
+                "url": url,
+                "path": doc_ref,
+                "doc_id": doc_id
+            }),
+        ),
     }
 }
 
-pub(crate) async fn build_docs_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {
+pub(crate) fn build_docs_tab(
+    ctx: &UiContext,
+    all_docs: &[Doc],
+    all_questions: &[Question],
+    tr: &TrackingOverview,
+) -> UiNode {
     let doc_filter = ctx.str_val("doc_filter", "");
-    let doc_sort = ctx.str_val("doc_sort", "recent");
     let doc_search = ctx.str_val("doc_search", "");
     let q_low = doc_search.trim().to_ascii_lowercase();
+    let drawer_open = ctx.bool_val("doc_drawer", false) || !q_low.is_empty();
+    let fold_open = ctx.bool_val("doc_fold_open", false);
 
-    let all = state.db.list_docs().await?.items;
-    let open_dec_cnt = all.iter().filter(|d| doc_open_count(d) > 0).count();
+    let issues_by_id: HashMap<i64, &IssueTracking> = tr.issues.iter().map(|i| (i.id, i)).collect();
 
-    let mut filtered: Vec<Doc> = all
-        .into_iter()
-        .filter(|d| {
-            if doc_filter == "open" {
-                if doc_open_count(d) == 0 {
-                    return false;
-                }
-            } else if !doc_filter.is_empty()
-                && d.kind.as_deref().unwrap_or("").to_ascii_lowercase() != doc_filter
+    let mut sorted_docs: Vec<&Doc> = all_docs.iter().collect();
+    sorted_docs.sort_by(|a, b| {
+        ts_ms(Some(doc_timestamp_str(b)))
+            .cmp(&ts_ms(Some(doc_timestamp_str(a))))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut review_docs: Vec<&Doc> = Vec::new();
+    let mut normal_docs: Vec<(&Doc, String, bool)> = Vec::new();
+
+    for d in sorted_docs {
+        let open_n = doc_open_count(d);
+        if open_n > 0 {
+            if q_low.is_empty()
+                || format!(
+                    "{} {} {} {}",
+                    d.id.as_deref().unwrap_or(""),
+                    d.title.as_deref().unwrap_or(""),
+                    d.project.as_deref().unwrap_or(""),
+                    d.path
+                )
+                .to_ascii_lowercase()
+                .contains(&q_low)
             {
-                return false;
+                review_docs.push(d);
             }
-            if q_low.is_empty() {
-                return true;
-            }
+            continue;
+        }
+
+        // Filter non-review docs by segmented filter (전체 / 결정 · 목업 / 보고)
+        if doc_filter == "dec" && !doc_is_dec_or_mock(d) {
+            continue;
+        }
+        if doc_filter == "rpt" && !doc_is_report(d) {
+            continue;
+        }
+
+        let (line2, is_conc) = doc_conclusion_line(d, all_questions, &issues_by_id);
+        if !q_low.is_empty() {
             let hay = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 d.id.as_deref().unwrap_or(""),
                 d.title.as_deref().unwrap_or(""),
                 d.project.as_deref().unwrap_or(""),
                 d.author.as_deref().unwrap_or(""),
-                d.path
+                d.path,
+                line2
             )
             .to_ascii_lowercase();
-            hay.contains(&q_low)
-        })
-        .collect();
-
-    if doc_sort == "id" {
-        filtered.sort_by(|a, b| {
-            a.id.as_deref()
-                .unwrap_or(&a.path)
-                .cmp(b.id.as_deref().unwrap_or(&b.path))
-        });
-    } else {
-        filtered.sort_by(|a, b| {
-            let ta = DateTime::parse_from_rfc3339(doc_timestamp_str(a))
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(0);
-            let tb = DateTime::parse_from_rfc3339(doc_timestamp_str(b))
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(0);
-            tb.cmp(&ta).then_with(|| a.path.cmp(&b.path))
-        });
-    }
-
-    let mut chips = vec![filter_chip(
-        "전체",
-        doc_filter.is_empty(),
-        act_set("doc_filter", json!("")),
-    )];
-    if open_dec_cnt > 0 || doc_filter == "open" {
-        chips.push(filter_chip_badged(
-            "열린 결정",
-            Some(open_dec_cnt.to_string()),
-            Some(Tone::Warn),
-            doc_filter == "open",
-            act_set("doc_filter", json!("open")),
-        ));
-    }
-    chips.push(filter_chip(
-        "목업",
-        doc_filter == "mockup",
-        act_set("doc_filter", json!("mockup")),
-    ));
-    chips.push(filter_chip(
-        "결정",
-        doc_filter == "decision",
-        act_set("doc_filter", json!("decision")),
-    ));
-    chips.push(filter_chip(
-        "보고",
-        doc_filter == "progress",
-        act_set("doc_filter", json!("progress")),
-    ));
-
-    let toolbar = vstack(
-        "xs",
-        vec![
-            hstack(
-                "xs",
-                true,
-                vec![
-                    UiNode::Input {
-                        key: "doc_search".to_string(),
-                        label: None,
-                        value: doc_search,
-                        placeholder: Some("문서 ID · 제목 · 프로젝트 찾기".to_string()),
-                        input_type: Some("search".to_string()),
-                        mono: false,
-                        disabled: false,
-                        on_change: Some(act_set("doc_search", json!("$value"))),
-                        on_submit: None,
-                    },
-                    UiNode::Select {
-                        key: "doc_sort".to_string(),
-                        label: None,
-                        value: doc_sort.clone(),
-                        options: vec![
-                            SelectOption {
-                                value: "recent".to_string(),
-                                label: "최근 수정".to_string(),
-                            },
-                            SelectOption {
-                                value: "id".to_string(),
-                                label: "ID순".to_string(),
-                            },
-                        ],
-                        disabled: false,
-                        on_change: Some(act_set("doc_sort", json!("$value"))),
-                    },
-                ],
-            ),
-            hstack("xs", true, chips),
-        ],
-    );
-
-    let list_node = if filtered.is_empty() {
-        empty_card("표시할 문서가 없습니다.", None, None)
-    } else if doc_sort == "recent" {
-        let today_kst = Utc::now().with_timezone(&kst_offset()).date_naive();
-        let mut sections: Vec<UiNode> = Vec::new();
-        let mut cur_group: Option<String> = None;
-        let mut cur_cards: Vec<UiNode> = Vec::new();
-
-        let flush = |sections: &mut Vec<UiNode>, grp: Option<String>, cards: &mut Vec<UiNode>| {
-            if let Some(g) = grp
-                && !cards.is_empty()
-            {
-                let mut block = vec![UiNode::Text {
-                    key: None,
-                    text: g,
-                    variant: Some("muted".to_string()),
-                    tone: Some(Tone::Muted),
-                    bold: true,
-                    clamp: None,
-                    pre: false,
-                }];
-                block.append(cards);
-                sections.push(vstack("xs", block));
+            if !hay.contains(&q_low) {
+                continue;
             }
-        };
-
-        for d in &filtered {
-            let grp = kst_date_group(doc_timestamp_str(d), today_kst);
-            if cur_group.as_deref() != Some(grp.as_str()) {
-                flush(&mut sections, cur_group.take(), &mut cur_cards);
-                cur_group = Some(grp);
-            }
-            cur_cards.push(render_doc_card(d));
         }
-        flush(&mut sections, cur_group, &mut cur_cards);
-        vstack("md", sections)
-    } else {
-        vstack("xs", filtered.iter().map(render_doc_card).collect())
+        normal_docs.push((d, line2, is_conc));
+    }
+
+    let mut panel_children: Vec<UiNode> = Vec::new();
+
+    // 1. Section 1: 검토 대기 <N> (omitted completely when 0)
+    if !review_docs.is_empty() {
+        let mut review_items = vec![keyed_text(
+            "m6_sh:warn",
+            format!("검토 대기 {}", review_docs.len()),
+            Some(Tone::Warn),
+        )];
+        for d in &review_docs {
+            let doc_ref = if !d.path.trim().is_empty() {
+                d.path.clone()
+            } else {
+                d.id.clone().unwrap_or_default()
+            };
+            let doc_id = d
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| short_doc_label(&doc_ref));
+            let title = d
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&doc_ref);
+            let url = format!("/doc?p={}", pct_encode_query(&doc_ref));
+            let open_n = doc_open_count(d);
+            let iss_bit = doc_linked_issue_id(d, all_questions)
+                .map(|n| format!(" · #{n}"))
+                .unwrap_or_default();
+            let rel = rel_time(Some(doc_timestamp_str(d)));
+
+            review_items.push(UiNode::Card {
+                key: Some(format!("m6_dr_open:{doc_ref}")),
+                title: Some(title.to_string()),
+                subtitle: Some(doc_id.clone()),
+                badge: None,
+                badge_tone: None,
+                tone: Some(Tone::Warn),
+                header_extra: vec![UiNode::Button {
+                    key: Some("m6_dr_open_btn".to_string()),
+                    label: "열기 ↗".to_string(),
+                    variant: Some("primary".to_string()),
+                    size: Some("sm".to_string()),
+                    pressed: false,
+                    disabled: false,
+                    write_gated: false,
+                    badge: None,
+                    tone: None,
+                    action: act_client(
+                        "open_url",
+                        json!({
+                            "url": url,
+                            "path": doc_ref,
+                            "doc_id": doc_id
+                        }),
+                    ),
+                }],
+                children: vec![keyed_text(
+                    "m6_d2",
+                    format!("열린 결정 {open_n}{iss_bit} · {rel}"),
+                    Some(Tone::Muted),
+                )],
+            });
+        }
+        panel_children.push(UiNode::Stack {
+            key: Some("m6_doc_review".to_string()),
+            dir: "v".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: false,
+            align: None,
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: review_items,
+        });
+    }
+
+    // 2. 1-row 30px toolbar: segmented (전체 / 결정 · 목업 / 보고) + ⌕ drawer button
+    let dseg = UiNode::Stack {
+        key: Some("m6_dseg".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: false,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![
+            UiNode::Button {
+                key: Some("m6_dk:all".to_string()),
+                label: "전체".to_string(),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed: doc_filter.is_empty(),
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("doc_filter", json!("")),
+            },
+            UiNode::Button {
+                key: Some("m6_dk:dec".to_string()),
+                label: "결정 · 목업".to_string(),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed: doc_filter == "dec",
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("doc_filter", json!("dec")),
+            },
+            UiNode::Button {
+                key: Some("m6_dk:rpt".to_string()),
+                label: "보고".to_string(),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed: doc_filter == "rpt",
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("doc_filter", json!("rpt")),
+            },
+        ],
     };
 
-    Ok(UiNode::Stack {
+    panel_children.push(UiNode::Stack {
+        key: Some("m6_dtb".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: false,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![
+            dseg,
+            UiNode::Button {
+                key: Some("m6_doc_drawer_btn".to_string()),
+                label: "⌕".to_string(),
+                variant: Some("ghost".to_string()),
+                size: Some("sm".to_string()),
+                pressed: drawer_open,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action: act_set("doc_drawer", json!(!drawer_open)),
+            },
+        ],
+    });
+
+    if drawer_open {
+        panel_children.push(UiNode::Stack {
+            key: Some("m6_doc_drawer".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: true,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: Some("sm".to_string()),
+            tone: None,
+            indent: None,
+            children: vec![UiNode::Input {
+                key: "doc_search".to_string(),
+                label: None,
+                value: doc_search,
+                placeholder: Some("문서 ID · 제목 · 결론 찾기".to_string()),
+                input_type: Some("search".to_string()),
+                mono: false,
+                disabled: false,
+                on_change: Some(act_set("doc_search", json!("$value"))),
+                on_submit: None,
+            }],
+        });
+    }
+
+    // 3. Document list + recent-7 fold when not searching
+    if normal_docs.is_empty() && review_docs.is_empty() {
+        panel_children.push(keyed_text(
+            "m6_empty",
+            "표시할 문서가 없습니다.",
+            Some(Tone::Muted),
+        ));
+    } else if !normal_docs.is_empty() {
+        let should_fold = q_low.is_empty() && normal_docs.len() > 7;
+        let visible_slice = if should_fold {
+            &normal_docs[..7]
+        } else {
+            &normal_docs[..]
+        };
+
+        panel_children.push(UiNode::Stack {
+            key: Some("m6_dl".to_string()),
+            dir: "v".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: false,
+            align: None,
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: visible_slice
+                .iter()
+                .map(|(d, l2, conc)| render_m6_doc_row(d, l2, *conc))
+                .collect(),
+        });
+
+        if should_fold {
+            let older = &normal_docs[7..];
+            let older_rows = if fold_open {
+                older
+                    .iter()
+                    .map(|(d, l2, conc)| render_m6_doc_row(d, l2, *conc))
+                    .collect()
+            } else {
+                vec![]
+            };
+            panel_children.push(UiNode::Collapsible {
+                key: Some("m6_doc_fold".to_string()),
+                title: format!("이전 문서 {}건 더 보기", older.len()),
+                subtitle: None,
+                open: fold_open,
+                tone: Some(Tone::Muted),
+                badge: None,
+                badge_tone: None,
+                color: None,
+                header_extra: vec![],
+                summary: vec![],
+                on_toggle: act_set("doc_fold_open", json!(!fold_open)),
+                children: older_rows,
+            });
+        }
+    }
+
+    UiNode::Stack {
         key: Some("panel_docs".to_string()),
         dir: "v".to_string(),
         gap: Some("sm".to_string()),
@@ -1775,8 +2530,8 @@ pub(crate) async fn build_docs_tab(state: &AppState, ctx: &UiContext) -> Result<
         pad: None,
         tone: None,
         indent: None,
-        children: vec![toolbar, list_node],
-    })
+        children: panel_children,
+    }
 }
 
 pub(crate) async fn build_events_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {

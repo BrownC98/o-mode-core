@@ -63,7 +63,7 @@ async fn hub_api_full_crud_wal_and_events() {
     assert_eq!(health["db"], "ok");
     assert_eq!(health["journal_mode"], "wal");
     assert_eq!(health["foreign_keys"], true);
-    assert_eq!(health["schema_version"], 3);
+    assert_eq!(health["schema_version"], 4);
 
     // Policy endpoint
     let (st, roles) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
@@ -1003,7 +1003,7 @@ async fn hub_api_migration_v1_to_v2_preserves_existing_todos_and_extra_tracking(
 
     let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(health["schema_version"], 3);
+    assert_eq!(health["schema_version"], 4);
 
     let (st, issue) = send_json(&app, Method::GET, "/api/v1/issues/10", None, None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2018,11 +2018,12 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
     assert!(!body.contains("needsMockupStage"));
     assert!(!body.contains("computeStage("));
 
-    // MOCK-005 v3 parity & errored attention markers are served by GET /api/v1/ui/tree
+    // MOCK-006 v3 + MOCK-005 v3 wide Kanban parity & errored attention markers
+    let wide_drawer = "%7B%22issue_drawer%22%3Atrue%7D";
     let (st, wide_tree) = send_json(
         &app,
         Method::GET,
-        "/api/v1/ui/tree?tab=issues&viewport=wide",
+        &format!("/api/v1/ui/tree?tab=issues&viewport=wide&state={wide_drawer}"),
         None,
         None,
     )
@@ -2037,8 +2038,7 @@ async fn hub_api_errored_liveness_tracking_and_console_markers() {
     assert!(!wide_str.contains("에이전트별"));
     assert!(wide_str.contains("지난 이슈"));
     assert!(!wide_str.contains("/api/v1/tracking"));
-    assert!(wide_str.contains("간략"));
-    assert!(wide_str.contains("자세히"));
+    assert!(wide_str.contains("\"key\":\"m6_pulse\""));
 
     let list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
     let (st, list_tree) = send_json(
@@ -2978,7 +2978,7 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert!(rel_str.contains("\"type\":\"collapsible\""), "관계 tab must render collapsible location boxes");
     assert!(rel_str.contains("locbox:root:0:"), "root locbox key must include parent scope");
 
-    // 2d. Docs tab uses Korean kind labels + date grouping + strips API subtitle
+    // 2d. Docs tab uses MOCK-006 v3 segmented filter + conclusion rows + strips API subtitle
     let (st, docs_tree) = send_json(
         &app,
         Method::GET,
@@ -2990,10 +2990,10 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert_eq!(st, StatusCode::OK);
     let docs_str = serde_json::to_string(&docs_tree["body"]).unwrap();
     assert!(!docs_str.contains("/api/v1/docs"), "문서 tab must strip API subtitle");
-    assert!(docs_str.contains("목업"), "문서 tab must show Korean kind badge 목업");
-    assert!(docs_str.contains("오늘") || docs_str.contains("어제") || docs_str.contains("월 "), "문서 tab must group by date");
+    assert!(docs_str.contains("\"key\":\"m6_dtb\""), "문서 tab must render MOCK-006 1-row toolbar");
+    assert!(docs_str.contains("결정 · 목업"), "문서 tab must show 결정 · 목업 filter");
 
-    // 2e. Questions tab strips API subtitle
+    // 2e. Questions tab uses MOCK-006 v3 segmented queue + strips API subtitle
     let (st, qs_tree) = send_json(
         &app,
         Method::GET,
@@ -3005,7 +3005,8 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert_eq!(st, StatusCode::OK);
     let qs_str = serde_json::to_string(&qs_tree["body"]).unwrap();
     assert!(!qs_str.contains("/api/v1/questions"), "질문 tab must strip API subtitle");
-    assert!(qs_str.contains("답 기다림"), "질문 tab must show 답 기다림 chip");
+    assert!(qs_str.contains("\"key\":\"m6_qseg\""), "질문 tab must render MOCK-006 segmented queue");
+    assert!(qs_str.contains("대기 "), "질문 tab must show 대기 tab");
 
     // 2f. Round 2 reviewer & UX fixes:
     // (1) Compact viewport coerces non-core settings tabs to 'issues' with active tab highlight
@@ -3061,8 +3062,8 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
         .await;
         assert_eq!(st, StatusCode::OK);
         let body_s = serde_json::to_string(&iss_tree["body"]).unwrap();
-        assert!(body_s.contains("\"key\":\"issues_fleet\""), "issues must emit 4-col issues_fleet");
-        assert!(body_s.contains("\"key\":\"seg_density\""), "issues must emit segmented density control");
+        assert!(body_s.contains("\"key\":\"m6_pulse\""), "issues must emit MOCK-006 1-row pulse bar");
+        assert!(body_s.contains("\"key\":\"m6_drawer_btn\""), "issues must emit ⌕ drawer button");
         assert!(!body_s.contains("Bash git status -sb"), "must NEVER render raw evidence.last_tool");
         assert!(!body_s.contains("Run cargo test --secret-flag"), "must NEVER render raw command progress_note");
     }
@@ -3124,15 +3125,17 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     let (st, many_docs) = send_json(
         &app,
         Method::GET,
-        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        "/api/v1/ui/tree?tab=docs&viewport=compact&state=%7B%22doc_fold_open%22%3Atrue%7D",
         None,
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let many_docs_s = serde_json::to_string(&many_docs["body"]).unwrap();
-    let doc_cards = many_docs_s.matches("\"key\":\"doc:/path/to/").count();
-    assert_eq!(doc_cards, 45, "docs tab must render all 45 docs without truncating at 40");
+    assert!(many_docs_s.contains("\"key\":\"m6_doc_fold\""), "docs tab must fold >7 docs under m6_doc_fold");
+    let doc_cards = many_docs_s.matches("\"key\":\"m6_dr:plain:/path/to/").count()
+        + many_docs_s.matches("\"key\":\"m6_dr:conc:/path/to/").count();
+    assert_eq!(doc_cards, 45, "docs tab must render all 45 docs when fold is expanded without truncating at 40");
 
     // 3. POST /api/v1/ui/action enforces D3 write auth (401 without token)
     let (st, _) = send_json(
@@ -3173,7 +3176,8 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ans_res["ok"], true);
-    assert_eq!(ans_res["clear_keys"], json!([format!("q_txt_{qid}")]));
+    let ck = ans_res["clear_keys"].as_array().unwrap();
+    assert!(ck.iter().any(|v| v.as_str() == Some(&format!("q_txt_{qid}"))));
     assert_eq!(ans_res["tree"]["tab"], "questions");
 
     // 6. save_role enforces Grok model invariant (rejects bad model, accepts valid model)
@@ -3751,8 +3755,8 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert!(!kanban_s.contains("secret-cli"), "must never leak progress_note raw command");
     assert!(!kanban_s.contains("secret-tool"), "must never leak evidence.last_tool raw command");
 
-    // 5. Project deduplication: inside sec:p:o-mode-core, issue card's ix_pj must omit o-mode-core (no ix_pj_item)
-    let list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_sort%22%3A%22proj%22%7D";
+    // 5. Compact list view uses MOCK-006 v3 m6_grp:att + m6_ic_att and preserves timeline when expanded
+    let list_state = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
     let (st, list_tree) = send_json(
         &app,
         Method::GET,
@@ -3763,9 +3767,9 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let list_s = serde_json::to_string(&list_tree["body"]).unwrap();
-    assert!(list_s.contains("\"key\":\"sec:p:o-mode-core\""), "expected project section sec:p:o-mode-core");
-    assert!(!list_s.contains("\"key\":\"ix_pj_item\""), "single-project card inside its own project group must not duplicate project chip");
-    assert!(list_s.contains("\"key\":\"ix_pj_loc\""), "project chip keeps location label (WSL)");
+    assert!(list_s.contains("\"key\":\"m6_grp:att\""), "expected MOCK-006 attention group m6_grp:att");
+    assert!(list_s.contains("\"key\":\"m6_ic_att:201:err\""), "expected MOCK-006 attention card m6_ic_att:201:err");
+    assert!(list_s.contains("\"key\":\"tl\""), "expanded MOCK-006 card must preserve MOCK-005 timeline");
 }
 
 #[tokio::test]
@@ -3892,8 +3896,8 @@ async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     assert_eq!(q_btns.len(), 2, "expected 2 doc chip buttons on questions tab");
 
     for (expected_label, expected_id, expected_path, expected_body_marker) in [
-        ("MOCK-006 열기 ↗", "MOCK-006", mock_path, "MOCK-006 OK"),
-        ("메시지-나무-설명 열기 ↗", "메시지-나무-설명", custom_path, "KR DOC OK"),
+        ("MOCK-006 ↗", "MOCK-006", mock_path, "MOCK-006 OK"),
+        ("메시지-나무-설명 ↗", "메시지-나무-설명", custom_path, "KR DOC OK"),
     ] {
         let btn = q_btns
             .iter()
@@ -4270,5 +4274,475 @@ async fn hub_api_doc_answer_auto_resolves_questions_and_prevents_double_delivery
     assert_eq!(q_d2_after["status"], "open", "unanswered sibling Dn question must stay open");
 }
 
+#[tokio::test]
+async fn hub_api_migration_v3_to_v4_backfills_acked_at_and_ack_endpoint() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy_v3.db");
+    let db_url = format!("sqlite://{}", db_path.display());
+
+    // 1. Seed a legacy SQLite database prior to 0004_issue_acked_at.sql
+    let opts = SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed one historical closed issue (should be backfilled with acked_at) and one open issue (acked_at stays NULL)
+    sqlx::query(
+        "INSERT INTO issues (id, title, status, created_at, updated_at, closed_at) VALUES (101, 'Historical closed', 'closed', '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z', '2026-12-01T01:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issues (id, title, status, created_at, updated_at) VALUES (102, 'Active open', 'open', '2026-12-08T00:00:00Z', '2026-12-08T00:30:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // 2. Connect via HubDb::connect -> runs 0004_issue_acked_at.sql
+    let tok = "ack-token";
+    let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
+    let app = build_router(AppState::new(
+        db,
+        tmp.path().display().to_string(),
+        Some(tok.to_string()),
+        repo_policy_dir(),
+    ));
+
+    let (st, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["schema_version"], 4);
+
+    // Historical closed issue was backfilled with acked_at == closed_at
+    let (st, iss101) = send_json(&app, Method::GET, "/api/v1/issues/101", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(iss101["acked_at"].as_str(), Some("2026-12-01T01:00:00Z"));
+
+    // Open issue stays unacked
+    let (st, iss102) = send_json(&app, Method::GET, "/api/v1/issues/102", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(iss102["acked_at"].is_null());
+
+    // Closing #102 via TODO settle keeps acked_at == NULL (newly finished -> 방금 끝남 · 확인 전)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/102/todos",
+        Some(tok),
+        Some(json!({ "text": "Finish work", "state": "done", "summary": "Work done cleanly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, iss102_closed) = send_json(&app, Method::GET, "/api/v1/issues/102", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(iss102_closed["status"], "closed");
+    assert!(iss102_closed["acked_at"].is_null());
+
+    // 3. POST /api/v1/issues/102/ack enforces D3 write auth (401 without token)
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/issues/102/ack", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Authenticated ack sets acked_at, emits issue.ack event, and is idempotent
+    let (st, acked) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/102/ack",
+        Some(tok),
+        Some(json!({ "actor": "human" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let first_ack = acked["acked_at"].as_str().expect("acked_at must be set").to_string();
+
+    let (st, acked_again) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/102/ack",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(acked_again["acked_at"].as_str(), Some(first_ack.as_str()));
+
+    let (st, evs) = send_json(&app, Method::GET, "/api/v1/events?kind=issue.ack", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ev_arr = evs["items"].as_array().unwrap();
+    assert_eq!(ev_arr.len(), 1, "expected 1 issue.ack event (idempotent second ack does not duplicate)");
+    assert_eq!(ev_arr[0]["kind"], "issue.ack");
+}
+
+#[tokio::test]
+async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
+    let tok = "mock006-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    // 1. Verify /console embeds MOCK-006 v3 CSS, renderMock006Node, and issue.ack SSE listener
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/console?embed=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        "renderMock006Node",
+        ".m6-pulse",
+        ".m6-drawer",
+        ".m6-sh",
+        ".m6-ic",
+        ".m6-nc",
+        ".m6-qc",
+        ".m6-qtabs",
+        ".m6-qtab",
+        ".m6-opt",
+        ".m6-rv",
+        ".m6-lr",
+        ".m6-health",
+        ".m6-ag",
+        ".m6-lg",
+        ".m6-dr",
+        ".m6-fold",
+        ".dotn",
+        "'issue.ack'",
+    ] {
+        assert!(html.contains(needle), "console.html missing MOCK-006 v3 hook `{needle}`");
+    }
+
+    // 2. Seed agents: root (grok), working (claude), errored (codex), finished idle non-root (claude)
+    for body in [
+        json!({ "uri": "herdr://wsl/t101", "role": "lead", "program": "grok", "model": "gemini-4-neon", "status": "idle", "project": "/path/to/o-mode-core" }),
+        json!({ "uri": "herdr://wsl/t11t", "parent_uri": "herdr://wsl/t101", "role": "designer", "program": "claude", "model": "claude-opus-5-5", "status": "working", "project": "/path/to/o-mode-core" }),
+        json!({ "uri": "herdr://wsl/t157", "parent_uri": "herdr://wsl/t101", "role": "worker-high", "program": "codex", "model": "gpt-5.3-codex", "status": "error", "project": "/path/to/o-mode-core" }),
+        json!({ "uri": "herdr://wsl/t10t", "parent_uri": "herdr://wsl/t101", "role": "worker-mid", "program": "claude", "model": "claude-sonnet-5-5", "status": "idle", "project": "/path/to/o-mode-core" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // 3. Seed issues: #301 attention (ask), #302 newly finished (unacked), #303 running, #304 past (acked)
+    for (id, title) in [
+        (301, "SSE 재연결 확인"),
+        (302, "새 완료 테스트 이슈"),
+        (303, "진행 중인 작업"),
+        (304, "이미 확인한 지난 이슈"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "id": id, "title": title, "by": "herdr://wsl/t101" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    // #301 ask todo
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/301/todos",
+        Some(tok),
+        Some(json!({ "text": "Wait human answer", "state": "ask", "agent": "herdr://wsl/t157", "phase": "검토" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // #302 closed (unacked) with commit/tests evidence that must NOT show on m6_nc summary card
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/302/todos",
+        Some(tok),
+        Some(json!({
+            "text": "Apply v3 layout",
+            "state": "done",
+            "agent": "herdr://wsl/t10t",
+            "summary": "4탭 모두 400px 사이드바에 맞췄습니다",
+            "evidence": { "commit": "deadbeef99", "tests": "cargo test PASS 99/99" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // #303 running todo
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/303/todos",
+        Some(tok),
+        Some(json!({ "text": "Build console view", "state": "doing", "agent": "herdr://wsl/t11t", "phase": "구현" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // #304 closed & acked
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/304/todos",
+        Some(tok),
+        Some(json!({ "text": "Old work", "state": "done", "summary": "과거 완료 요약" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/issues/304/ack", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Seed multi-part question + open decision doc + concluded doc + RPT + 8 docs for fold
+    let (st, q_multi) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "MOCK-006 v3 배치 결정",
+            "from": "herdr://wsl/t157",
+            "issue": 301,
+            "doc": "/path/to/MOCK-006-sidebar-4tabs-dev-ux.html",
+            "parts": [
+                { "id": "D1", "text": "이슈 탭 구역 순서", "opts": ["확인 필요 먼저", "새 완료 먼저"], "rec": 1 },
+                { "id": "D2", "text": "관계 탭 로고", "opts": ["로고 표시", "로고 숨김"], "rec": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_multi["id"].as_i64().unwrap();
+
+    // Open review doc
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/MOCK-006-sidebar-4tabs-dev-ux.html",
+            "id": "MOCK-006",
+            "kind": "mockup",
+            "title": "사이드 4탭 개발자 실용성",
+            "state": "review",
+            "open": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // 8 extra final docs first, then RPT-302 newest so RPT-302 is in top 7 and total normal docs = 9 (>7 -> m6_doc_fold)
+    for idx in 1..=8 {
+        let (st, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/docs",
+            Some(tok),
+            Some(json!({
+                "path": format!("/path/to/DEC-{idx:03}.html"),
+                "id": format!("DEC-{idx:03}"),
+                "kind": "decision",
+                "title": format!("결정 문서 {idx}"),
+                "state": "확정"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "path": "/path/to/RPT-302.html",
+            "id": "RPT-302",
+            "kind": "progress",
+            "title": "#302 완료 보고",
+            "state": "final"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Verify actionable tab badges & Issues tab strict ordering (att -> new -> run)
+    let (st, iss_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tabs = iss_tree["tabs"].as_array().unwrap();
+    assert_eq!(tabs[0]["id"], "issues");
+    assert_eq!(tabs[0]["badge"], "1");
+    assert_eq!(tabs[0]["badge_tone"], "bad");
+    assert_eq!(tabs[0]["dot"], true);
+    assert_eq!(tabs[0]["dot_tone"], "ok");
+    assert_eq!(tabs[1]["id"], "questions");
+    assert_eq!(tabs[1]["badge"], "1");
+    assert_eq!(tabs[1]["badge_tone"], "bad");
+    assert_eq!(tabs[2]["id"], "agents");
+    assert!(tabs[2]["badge"].is_null(), "관계 tab must omit badge");
+    assert_eq!(tabs[3]["id"], "docs");
+    assert_eq!(tabs[3]["badge"], "1");
+    assert_eq!(tabs[3]["badge_tone"], "warn");
+
+    let iss_s = serde_json::to_string(&iss_tree["body"]).unwrap();
+    let pos_att = iss_s.find("\"key\":\"m6_grp:att\"").expect("missing m6_grp:att");
+    let pos_new = iss_s.find("\"key\":\"m6_grp:new\"").expect("missing m6_grp:new");
+    let pos_run = iss_s.find("\"key\":\"m6_grp:run\"").expect("missing m6_grp:run");
+    assert!(pos_att < pos_new && pos_new < pos_run, "order must be att -> new -> run");
+    assert!(!iss_s.contains("\"key\":\"m6_grp:past\""), "past issues hidden by default");
+    assert!(iss_s.contains("4탭 모두 400px 사이드바에 맞췄습니다"));
+    assert!(!iss_s.contains("deadbeef99"), "D1: new-done card must not show commit hash");
+    assert!(!iss_s.contains("cargo test PASS 99/99"), "D1: new-done card must not show test chip");
+
+    // 6. Click [확인] (ack_issue UI action) -> removes green dot and moves #302 out of m6_grp:new
+    let (st, ack_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "ack_issue",
+            "payload": { "id": 302 },
+            "tab": "issues",
+            "viewport": "compact"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_tabs = ack_res["tree"]["tabs"].as_array().unwrap();
+    assert!(after_tabs[0].get("dot").is_none(), "green dot must disappear after ack");
+    let after_iss_s = serde_json::to_string(&ack_res["tree"]["body"]).unwrap();
+    assert!(!after_iss_s.contains("\"key\":\"m6_grp:new\""));
+
+    // 7. Questions tab: multi-part tabs -> review -> single batch submit -> decision log option text
+    let q_state = serde_json::to_string(&json!({
+        format!("qpick:{qid}:D1"): 1,
+        format!("qpick:{qid}:D2"): "own",
+        format!("qown:{qid}:D2"): "로고 작게 표시",
+        format!("qtab:{qid}"): "__submit"
+    }))
+    .unwrap();
+    let (st, q_review) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=questions&viewport=compact&state={}", urlencoding_simple(&q_state)),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let qr_s = serde_json::to_string(&q_review["body"]).unwrap();
+    assert!(qr_s.contains(&format!("\"key\":\"m6_qtabs:{qid}\"")));
+    assert!(qr_s.contains(&format!("\"key\":\"m6_qtab_sub:{qid}:ready\"")));
+    assert!(qr_s.contains(&format!("\"key\":\"m6_rv:{qid}\"")));
+    assert!(qr_s.contains("확인 필요 먼저"));
+    assert!(qr_s.contains("기타 — 로고 작게 표시"));
+
+    let (st, ans_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "answer_question",
+            "payload": {
+                "id": qid,
+                "parts": { "D1": 1 },
+                "part_texts": { "D2": "로고 작게 표시" }
+            },
+            "tab": "questions",
+            "viewport": "compact",
+            "state": {
+                format!("qpick:{qid}:D1"): 1,
+                format!("qpick:{qid}:D2"): "own",
+                format!("qown:{qid}:D2"): "로고 작게 표시",
+                format!("qtab:{qid}"): "__submit",
+                "q_filter": "log"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let clear_keys = ans_res["clear_keys"].as_array().unwrap();
+    assert!(clear_keys.iter().any(|k| k.as_str() == Some(&format!("qtab:{qid}"))));
+    let q_after_tabs = ans_res["tree"]["tabs"].as_array().unwrap();
+    assert!(q_after_tabs[1]["badge"].is_null(), "questions badge must omit when 0 open");
+    let log_s = serde_json::to_string(&ans_res["tree"]["body"]).unwrap();
+    assert!(log_s.contains("확인 필요 먼저"), "decision log must resolve option text");
+    assert!(log_s.contains("기타 — 로고 작게 표시"), "decision log must preserve custom answer");
+    assert!(!log_s.contains("\"text\":\"1번\""), "decision log must never show bare 1번");
+
+    // 8. Agents tab: 1-row health strip, logos, auto-reap finished status, NO 유휴 정리 button
+    let (st, ag_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=agents&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ag_s = serde_json::to_string(&ag_tree["body"]).unwrap();
+    assert!(ag_s.contains("\"key\":\"m6_ag_health\""));
+    assert!(ag_s.contains("\"key\":\"m6_ag_fin_pill\""));
+    assert!(ag_s.contains("끝남 · 곧 닫힘"));
+    assert!(ag_s.contains("\"key\":\"m6_ag:fin:claude:herdr://wsl/t10t\""));
+    assert!(ag_s.contains("\"key\":\"m6_ag:att:codex:herdr://wsl/t157\""));
+    assert!(!ag_s.contains("유휴 정리"), "D3: must omit 유휴 정리 button");
+
+    // 9. Docs tab: review queue, RPT summary, green conclusion, and 7-row fold
+    let (st, doc_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=docs&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let doc_s = serde_json::to_string(&doc_tree["body"]).unwrap();
+    assert!(doc_s.contains("\"key\":\"m6_doc_review\""));
+    assert!(doc_s.contains("검토 대기 1"));
+    assert!(doc_s.contains("해결: 4탭 모두 400px 사이드바에 맞췄습니다"));
+    assert!(doc_s.contains("\"key\":\"m6_doc_fold\""));
+    assert!(doc_s.contains("이전 문서 2건 더 보기"));
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 

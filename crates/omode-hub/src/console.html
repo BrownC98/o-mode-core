@@ -76,8 +76,10 @@ button { cursor: pointer; }
 .nav button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 33px; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: none; color: var(--mute); font-size: 13px; font-weight: 500; text-align: left; }
 .nav button:hover { background: var(--sub); color: var(--fg); }
 .nav button[aria-current="page"] { background: var(--sel); border-color: var(--line); font-weight: 700; color: var(--fg); }
-.nav .nb { margin-left: auto; font: 600 11px var(--mono); color: var(--mute); padding: 0 6px; border-radius: 999px; background: var(--sub); }
-.nav .nb.warn { color: #fff; background: #b9382c; }
+.nav .nb { margin-left: auto; font: 700 11px var(--mono); color: var(--mute); padding: 0 5px; min-width: 18px; height: 18px; line-height: 18px; text-align: center; border-radius: 9px; background: var(--sub); }
+.nav .nb.bad { color: #16191d; background: var(--blocked); }
+.nav .nb.warn { color: #16191d; background: var(--c-warn); }
+.nav .dotn { width: 7px; height: 7px; border-radius: 50%; background: var(--done); display: inline-block; flex: none; }
 .nav .nav-admin { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
 .nav .nav-admin summary { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--mute); cursor: pointer; list-style: none; user-select: none; }
 .nav .nav-admin summary::-webkit-details-marker { display: none; }
@@ -309,6 +311,158 @@ button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
 .ix-swim .cell{display:grid;gap:6px;align-content:start;min-width:0;min-height:8px}
 /* ===== MOCK-005 v3 Verbatim CSS End ===== */
 
+/* ===== MOCK-006 v3 4-Tab Developer UX CSS ===== */
+#banners-slot:empty { display: none; }
+.m6-view { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.m6-d { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--c-mute); }
+.m6-d.run, .m6-pl.run > .m6-d { background: var(--working); }
+.m6-d.bad, .m6-pl.bad > .m6-d { background: var(--blocked); }
+.m6-d.ok, .m6-pl.ok > .m6-d { background: var(--done); }
+.m6-d.warn { background: var(--c-warn); }
+.m6-d.idle, .m6-pl.idle > .m6-d { background: none; border: 1.5px solid var(--c-mute); }
+
+.m6-pulse, .m6-health, .m6-dtb { display: flex; gap: 4px; align-items: center; height: 30px; min-width: 0; }
+.m6-pl { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--c-card); color: var(--fg); font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.m6-pl b { font-variant-numeric: tabular-nums; }
+.m6-pl.bad b { color: var(--blocked); }
+.m6-pl.run b { color: var(--working); }
+.m6-pl.ok b { color: var(--done); }
+span.m6-pl { cursor: default; color: var(--c-mute); }
+.m6-pl:hover:not(span) { border-color: var(--c-mute); }
+.m6-pl[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 600; }
+.m6-pl[aria-pressed="true"] b { color: var(--bg); }
+.m6-pl.icon { margin-left: auto; width: 30px; padding: 0; justify-content: center; font-size: 15px; flex: none; }
+.m6-pl.icon[aria-expanded="true"] { border-color: var(--acc); color: var(--acc); }
+.m6-health .m6-pl.idle { margin-left: auto; font-size: 11.5px; padding: 0 8px; }
+
+.m6-drawer { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--c-line); }
+.m6-drawer input[type="search"], .m6-drawer select, .m6-search { height: 28px; min-width: 0; padding: 0 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); font: 12.5px inherit; caret-color: var(--acc); }
+.m6-drawer input[type="search"] { flex: 1 1 140px; }
+.m6-search { width: 100%; }
+.m6-drawer input::placeholder, .m6-search::placeholder, .m6-memo::placeholder { color: var(--c-mute); }
+.m6-memo { width: 100%; min-width: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); font: 12.5px/1.45 inherit; resize: vertical; caret-color: var(--acc); }
+.m6-memo:focus { border-color: var(--acc); outline: none; }
+
+.m6-btn { display: inline-flex; align-items: center; justify-content: center; height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--sub); color: var(--fg); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.m6-btn:hover:not(:disabled) { border-color: var(--acc); }
+.m6-btn.pri { background: var(--acc); border-color: var(--acc); color: var(--bg); font-weight: 700; }
+.m6-btn.pri:hover:not(:disabled) { background: var(--acc-h); border-color: var(--acc-h); }
+.m6-btn:disabled { background: var(--sub); border-color: var(--c-line); color: var(--c-mute); cursor: not-allowed; opacity: .65; }
+.m6-lnk { background: none; border: 0; padding: 0 2px; color: var(--acc-h); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.m6-lnk:hover { text-decoration: underline; text-underline-offset: 3px; }
+.m6-chip { height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--c-line); background: var(--bg); color: var(--c-mute); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.m6-chip[aria-pressed="true"] { background: var(--fg); border-color: var(--fg); color: var(--bg); font-weight: 700; }
+
+.m6-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.m6-grp { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.m6-sh { display: flex; align-items: center; gap: 6px; margin: 2px 0 0; font-size: 12px; font-weight: 700; color: var(--c-mute); }
+.m6-sh::after { content: ""; flex: 1; height: 1px; background: var(--c-line); }
+.m6-sh.att { color: var(--blocked); }
+.m6-sh.new { color: var(--done); }
+.m6-sh.run { color: var(--working); }
+.m6-sh.warn { color: var(--c-warn); }
+.m6-proj { margin: 2px 0 0; font-size: 12px; font-weight: 600; color: var(--c-mute); }
+
+.m6-ic, .m6-nc, .m6-qc { display: grid; gap: 6px; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--c-line); background: var(--card); min-width: 0; }
+.m6-ic.att { border-color: color-mix(in srgb, var(--blocked) 55%, transparent); }
+.m6-ic.att.warn { border-color: color-mix(in srgb, var(--c-warn) 60%, transparent); }
+.m6-ic.past { background: #191c21; border-color: var(--line-s); }
+.m6-nc { border-color: color-mix(in srgb, var(--done) 45%, transparent); background: color-mix(in srgb, var(--done) 8%, var(--card)); }
+.m6-r1 { display: flex; align-items: baseline; gap: 7px; min-width: 0; width: 100%; background: none; border: 0; padding: 0; text-align: left; color: var(--fg); }
+button.m6-r1 { cursor: pointer; }
+button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: var(--c-mute); text-underline-offset: 3px; }
+.m6-r1 .m6-d { align-self: center; }
+.m6-no { font: 700 12px var(--mono); color: var(--c-mute); flex: none; font-variant-numeric: tabular-nums; }
+.m6-tt { font-size: 13.5px; font-weight: 600; min-width: 0; flex: 1; overflow-wrap: anywhere; line-height: 1.38; }
+.m6-tm { margin-left: auto; font-size: 11.5px; color: var(--c-mute); white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
+.m6-res { margin: 0; font-size: 12.5px; color: var(--fg); line-height: 1.45; overflow-wrap: anywhere; }
+.m6-r2 { display: flex; gap: 10px; align-items: flex-end; min-width: 0; }
+.m6-r2 .m6-res { flex: 1; min-width: 0; }
+.m6-r2 .m6-btn { flex: none; }
+.m6-alert { display: flex; gap: 8px; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--fg); min-width: 0; }
+.m6-alert-txt { min-width: 0; overflow-wrap: anywhere; }
+.m6-alert .m6-btn { flex: none; }
+.m6-stg { margin: 0; font-size: 12px; color: var(--c-mute); padding-left: 15px; line-height: 1.4; overflow-wrap: anywhere; }
+.m6-ic-bd { display: grid; gap: 8px; padding-top: 4px; border-top: 1px solid var(--line-s); min-width: 0; container-type: inline-size; }
+
+/* Questions */
+.m6-seg { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--sub); min-width: 0; }
+.m6-seg.sm { flex: 1; }
+.m6-seg button { flex: 1; height: 26px; border: 1px solid transparent; border-radius: 5px; background: none; color: var(--c-mute); font-size: 12.5px; cursor: pointer; white-space: nowrap; padding: 0 8px; }
+.m6-seg button:hover { color: var(--fg); }
+.m6-seg button[aria-pressed="true"] { background: var(--card); border-color: var(--c-line); color: var(--fg); font-weight: 700; }
+.m6-qsub { font: 11.5px var(--mono); color: var(--c-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.m6-wt { margin-left: auto; height: 20px; display: inline-flex; align-items: center; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; flex: none; }
+.m6-wt.bad { color: var(--blocked); background: color-mix(in srgb, var(--blocked) 15%, transparent); }
+.m6-wt.warn { color: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 15%, transparent); }
+.m6-qt { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.m6-qtabs { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.m6-qtab { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--c-line); background: var(--bg); color: var(--c-mute); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.m6-qtab .ck::before { content: "☐"; }
+.m6-qtab.done .ck::before { content: "☑"; color: var(--done); }
+.m6-qtab.sub .ck::before { content: "➤"; }
+.m6-qtab.sub.ready { color: var(--done); border-color: color-mix(in srgb, var(--done) 60%, transparent); }
+.m6-qtab[aria-selected="true"] { color: var(--fg); border-color: var(--fg); font-weight: 700; }
+.m6-qtabs .m6-lnk { margin-left: auto; }
+.m6-opts1 { display: grid; gap: 5px; }
+.m6-opt { display: flex; align-items: center; gap: 8px; min-height: 34px; width: 100%; padding: 6px 10px; border-radius: 7px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); text-align: left; font-size: 13px; cursor: pointer; }
+.m6-opt:hover:not(:disabled) { border-color: var(--c-mute); }
+.m6-opt:disabled { opacity: .55; cursor: not-allowed; }
+.m6-opt[aria-pressed="true"] { border-color: var(--acc); background: color-mix(in srgb, var(--acc) 16%, var(--bg)); }
+.m6-opt.own { color: var(--c-mute); }
+.m6-opt .m6-on { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; border: 1px solid var(--c-line); font: 700 11px var(--mono); color: var(--c-mute); }
+.m6-opt[aria-pressed="true"] .m6-on { background: var(--acc); border-color: var(--acc); color: var(--bg); }
+.m6-opt .m6-ol { min-width: 0; overflow-wrap: anywhere; }
+.m6-opt .m6-rc { margin-left: auto; font-size: 11.5px; font-weight: 700; color: var(--acc-h); white-space: nowrap; flex: none; }
+.m6-rv { margin: 0; display: grid; gap: 4px; }
+.m6-rv-row { display: flex; gap: 8px; font-size: 12.5px; align-items: baseline; }
+.m6-rv dt { flex: none; font: 700 12px var(--mono); color: var(--c-mute); min-width: 24px; }
+.m6-rv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.m6-rv dd.miss { color: var(--c-warn); }
+.m6-qa { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.m6-qa-hint { font-size: 12px; color: var(--c-mute); }
+.m6-lr { display: grid; gap: 2px; padding: 7px 2px; border-bottom: 1px solid var(--c-line); }
+.m6-lr-ch { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.m6-lr-ch::before { content: "✓ "; color: var(--done); }
+.m6-lr-mt { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--c-mute); }
+.m6-lr-mt .m6-lnk { margin-left: auto; }
+.m6-empty { margin: 6px 0; font-size: 12.5px; color: var(--c-mute); }
+
+/* Agents (관계) */
+.m6-kids { margin-left: 9px; padding-left: 8px; border-left: 1px solid var(--c-line); display: grid; gap: 2px; }
+.m6-ag { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid transparent; background: none; text-align: left; color: var(--fg); cursor: pointer; }
+.m6-ag:hover { background: var(--sub); }
+.m6-lg { flex: none; display: grid; place-items: center; width: 22px; height: 22px; margin-top: 1px; border-radius: 5px; color: #eeeeef; font: 700 12px var(--mono); }
+.m6-ab { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.m6-a1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.m6-ad { font: 700 13px var(--mono); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m6-a2 { font-size: 12px; color: var(--c-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m6-st { margin-left: auto; height: 20px; display: inline-flex; align-items: center; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; flex: none; color: var(--working); background: color-mix(in srgb, var(--working) 14%, transparent); }
+.m6-st.bad { color: var(--blocked); background: color-mix(in srgb, var(--blocked) 16%, transparent); }
+.m6-st.warn { color: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 16%, transparent); }
+.m6-st.mute { color: var(--c-mute); background: var(--sub); }
+.m6-ag.att { background: color-mix(in srgb, var(--blocked) 9%, transparent); border-color: color-mix(in srgb, var(--blocked) 48%, transparent); }
+.m6-ag.att.warn { background: color-mix(in srgb, var(--c-warn) 8%, transparent); border-color: color-mix(in srgb, var(--c-warn) 52%, transparent); }
+.m6-ag.fin { opacity: .65; }
+
+/* Docs (문서) */
+.m6-dl { display: grid; gap: 1px; min-width: 0; }
+.m6-dr { display: grid; gap: 2px; width: 100%; padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; background: none; text-align: left; color: var(--fg); min-width: 0; }
+button.m6-dr { cursor: pointer; }
+button.m6-dr:hover { background: var(--card); border-color: var(--c-line); }
+.m6-dr.open { border-color: color-mix(in srgb, var(--c-warn) 55%, transparent); background: var(--card); }
+.m6-d1 { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.m6-id { font: 700 12px var(--mono); color: var(--c-mute); flex: none; }
+.m6-d1 .m6-tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+.m6-d1 .m6-btn { flex: none; margin-left: auto; }
+.m6-d2 { margin: 0; font-size: 12px; color: var(--c-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.m6-d2.conc { color: var(--done); }
+.m6-fold { border-radius: 8px; border: 1px dashed var(--c-line); padding: 0 8px; }
+.m6-fold-btn { display: flex; align-items: center; gap: 6px; width: 100%; height: 32px; background: none; border: 0; padding: 0; text-align: left; font-size: 12.5px; color: var(--c-mute); cursor: pointer; }
+.m6-fold-btn:hover { color: var(--fg); }
+.m6-fold-bd { padding-bottom: 6px; }
+/* ===== MOCK-006 v3 CSS End ===== */
+
 /* MOCK-002 Location Boxes & Derived Worktrees */
 .s-col[data-node-key^="locbox:"],
 .s-col[data-node-key^="locbox_wt:"] { background: #1a1d22; border: 1px solid var(--line); border-radius: 8px; }
@@ -440,11 +594,11 @@ html.embed .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: au
 html.embed .nav { background: var(--nav); flex-direction: row; flex-wrap: nowrap; border-right: 0; border-bottom: 1px solid var(--line); padding: 0 4px; gap: 0; overflow-x: auto; align-self: start; }
 html.embed .nav .nav-core { flex-direction: row; flex-wrap: nowrap; width: 100%; gap: 0; }
 html.embed .nav .nav-admin, html.embed .nav .foot { display: none; }
-html.embed .nav button { flex: 1 1 0; justify-content: center; gap: 3px; min-height: 34px; padding: 5px 3px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; font-size: 12px; color: var(--mute); white-space: nowrap; box-shadow: none; }
+html.embed .nav button { flex: 1 1 0; justify-content: center; gap: 4px; min-height: 36px; padding: 5px 3px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; font-size: 12.5px; color: var(--mute); white-space: nowrap; box-shadow: none; }
 html.embed .nav button:hover { background: var(--sub); color: var(--fg); }
 html.embed .nav button[aria-current="page"] { background: none; border-color: transparent; border-bottom-color: var(--fg); box-shadow: none; color: var(--fg); font-weight: 700; }
-html.embed .nav .nb { margin-left: 2px; padding: 0 4px; font-size: 10px; }
-html.embed .main { padding: 8px 8px 20px; gap: 8px; }
+html.embed .nav .nb { margin-left: 2px; padding: 0 5px; font-size: 11px; }
+html.embed .main { padding: 6px 10px 24px; gap: 6px; }
 html.embed .s-card { padding: 8px 9px; gap: 6px; }
 html.embed .s-in, html.embed .s-sel { height: 27px; padding: 0 7px; font-size: 12px; }
 html.embed .s-btn.sz-sm { min-height: 24px; padding: 0 7px; font-size: 11px; }
@@ -538,11 +692,16 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     } catch (_) {}
   }
 
+  let toastTimer = null;
   function showToast(text, isErr = false) {
     const b = $('#toast-banner');
     b.className = isErr ? 'banner bad' : 'banner ok';
     $('#toast-msg').textContent = text;
     b.hidden = false;
+    clearTimeout(toastTimer);
+    if (!isErr) {
+      toastTimer = setTimeout(() => { b.hidden = true; }, 4000);
+    }
   }
 
   function setSseUi() {
@@ -624,7 +783,16 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     }
     if (action.set) {
       for (const [k, rawV] of Object.entries(action.set)) {
-        const v = rawV === '$value' ? valueOverride : rawV;
+        let v = rawV === '$value' ? valueOverride : rawV;
+        if (typeof rawV === 'string' && rawV.startsWith('$input:')) {
+          const ik = rawV.slice(7);
+          if (S.localInputs.has(ik)) {
+            v = S.localInputs.get(ik);
+          } else {
+            const inpEl = document.querySelector(`[data-input-key="${CSS.escape(ik)}"]`);
+            v = inpEl ? inpEl.value : '';
+          }
+        }
         if (rawV !== '$value') S.localInputs.delete(k);
         if (k === 'tab') {
           S.tab = String(v || 'issues');
@@ -704,7 +872,10 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
-        for (const k of (data.clear_keys || [])) S.localInputs.delete(k);
+        for (const k of (data.clear_keys || [])) {
+          S.localInputs.delete(k);
+          delete S.uiState[k];
+        }
         if (data.message) showToast(data.message, false);
         if (data.tree) {
           ++S.fetchSeq;
@@ -1410,9 +1581,568 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     return null;
   }
 
+  function progLogoInfo(code) {
+    if (code === 'grok') return { ch: 'G', bg: '#9b6c20', title: 'Grok' };
+    if (code === 'claude') return { ch: 'C', bg: '#a85030', title: 'Claude' };
+    if (code === 'codex') return { ch: 'X', bg: '#5664d2', title: 'Codex' };
+    if (code === 'gemini') return { ch: 'M', bg: '#3276b1', title: 'Gemini' };
+    return { ch: 'O', bg: '#464d59', title: 'Agent' };
+  }
+
+  function bindWriteGate(btn, node) {
+    btn.disabled = !!node.disabled || (!!node.write_gated && S.sseState === 'offline');
+    if (node.write_gated) {
+      btn.dataset.writeGated = '1';
+      btn.dataset.serverDisabled = node.disabled ? '1' : '0';
+    }
+  }
+
+  function makeM6Input(ch, cls, ariaLabel) {
+    const inp = el('input', cls);
+    inp.type = ch.input_type || 'search';
+    inp.dataset.inputKey = ch.key;
+    inp.setAttribute('aria-label', ariaLabel || ch.placeholder || ch.key || '검색');
+    inp.autocomplete = 'off';
+    inp.value = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
+    if (ch.placeholder) inp.placeholder = ch.placeholder;
+    inp.addEventListener('input', () => {
+      S.localInputs.set(ch.key, inp.value);
+      if (ch.on_change) {
+        clearTimeout(S.searchTimer);
+        S.searchTimer = setTimeout(() => dispatchAction(ch.on_change, inp.value), 160);
+      }
+    });
+    return inp;
+  }
+
+  // 1:1 MOCK-006 v3 DOM mapper for all 4 core tabs (issues, questions, agents, docs)
+  function renderMock006Node(node) {
+    const k = typeof node.key === 'string' ? node.key : '';
+    if (!k) return null;
+    const t = node.type;
+
+    if ((k === 'panel_questions' || k === 'panel_agents' || k === 'panel_docs') && t === 'stack') {
+      const d = el('div', 'm6-view');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k === 'm6_empty' && t === 'text') {
+      return el('p', 'm6-empty', node.text || '');
+    }
+
+    // ---- Issues tab ----
+    if (k === 'm6_pulse' && t === 'stack') {
+      const d = el('div', 'm6-pulse');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'group');
+      d.setAttribute('aria-label', '이슈 요약 · 거르기');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k.startsWith('m6_pf:') && t === 'button') {
+      const fk = k.slice(6);
+      const cls = fk === 'att' ? 'bad' : fk === 'new' ? 'ok' : 'run';
+      const b = el('button', `m6-pl ${cls}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('aria-pressed', node.pressed ? 'true' : 'false');
+      const dot = el('i', 'm6-d');
+      dot.setAttribute('aria-hidden', 'true');
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(`${node.label || ''} `));
+      b.appendChild(el('b', '', node.badge ?? '0'));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if ((k === 'm6_drawer_btn' || k === 'm6_doc_drawer_btn') && t === 'button') {
+      const b = el('button', 'm6-pl icon', node.label || '⌕');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('aria-expanded', node.pressed ? 'true' : 'false');
+      const tip = k === 'm6_drawer_btn' ? '찾기 · 정렬 · 지난 이슈' : '문서 찾기';
+      b.setAttribute('aria-label', tip);
+      b.title = tip;
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if ((k === 'm6_drawer' || k === 'm6_doc_drawer') && t === 'stack') {
+      const d = el('div', 'm6-drawer');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) {
+        const ck = ch && typeof ch.key === 'string' ? ch.key : '';
+        if (ch.type === 'input') {
+          d.appendChild(makeM6Input(ch, '', k === 'm6_drawer' ? '이슈 찾기' : '문서 찾기'));
+        } else if (ch.type === 'select') {
+          const sel = el('select', '');
+          sel.dataset.inputKey = ch.key;
+          sel.setAttribute('aria-label', '정렬');
+          const cur = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
+          for (const opt of (ch.options || [])) {
+            const o = el('option', '', opt.label);
+            o.value = opt.value;
+            if (opt.value === cur) o.selected = true;
+            sel.appendChild(o);
+          }
+          sel.addEventListener('change', () => {
+            S.localInputs.set(ch.key, sel.value);
+            if (ch.on_change) dispatchAction(ch.on_change, sel.value);
+          });
+          d.appendChild(sel);
+        } else if (ck === 'btn_closed_toggle') {
+          const b = el('button', 'm6-chip', ch.label || '');
+          b.type = 'button';
+          b.dataset.nodeKey = ck;
+          b.setAttribute('aria-pressed', ch.pressed ? 'true' : 'false');
+          b.addEventListener('click', () => dispatchAction(ch.action));
+          d.appendChild(b);
+        } else {
+          d.appendChild(renderNode(ch));
+        }
+      }
+      return d;
+    }
+
+    if (k === 'm6_list' && t === 'stack') {
+      const d = el('div', 'm6-list');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if ((k.startsWith('m6_grp:') || k === 'm6_doc_review') && t === 'stack') {
+      const sec = el('section', 'm6-grp');
+      sec.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) sec.appendChild(renderNode(ch));
+      return sec;
+    }
+
+    if (k.startsWith('m6_sh:') && t === 'text') {
+      const cls = k.slice(6);
+      const h = el('h3', `m6-sh${cls ? ` ${cls}` : ''}`, node.text || '');
+      h.dataset.nodeKey = k;
+      return h;
+    }
+
+    if (k === 'm6_proj' && t === 'text') {
+      return el('div', 'm6-proj', node.text || '');
+    }
+
+    if ((k.startsWith('m6_ic_att:') || k.startsWith('m6_ic_run:') || k.startsWith('m6_ic_past:')) && t === 'collapsible') {
+      const isAtt = k.startsWith('m6_ic_att:');
+      const isPast = k.startsWith('m6_ic_past:');
+      const attKind = isAtt ? (k.split(':')[2] || 'err') : '';
+      const isWarn = isAtt && attKind === 'stl';
+      const dotCls = isPast ? 'ok' : isAtt ? (isWarn ? 'warn' : 'bad') : 'run';
+      const cls = `m6-ic${isAtt ? ` att${isWarn ? ' warn' : ''}` : ''}${isPast ? ' past' : ''}${node.open ? ' open' : ''}`;
+      const sec = el('section', cls);
+      sec.dataset.nodeKey = k;
+
+      const btn = el('button', 'm6-r1');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      const dot = el('i', `m6-d ${dotCls}`);
+      dot.setAttribute('aria-hidden', 'true');
+      btn.appendChild(dot);
+      if (node.subtitle) btn.appendChild(el('span', 'm6-no', node.subtitle));
+      btn.appendChild(el('span', 'm6-tt', node.title || ''));
+      if (node.badge) btn.appendChild(el('span', 'm6-tm', node.badge));
+      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
+      sec.appendChild(btn);
+
+      if (!node.open && node.summary && node.summary.length) {
+        for (const ch of node.summary) sec.appendChild(renderNode(ch));
+      }
+      if (node.open && node.children && node.children.length) {
+        const bd = el('div', 'm6-ic-bd');
+        for (const ch of node.children) bd.appendChild(renderNode(ch));
+        sec.appendChild(bd);
+      }
+      return sec;
+    }
+
+    if (k === 'm6_alert' && t === 'stack') {
+      const d = el('div', 'm6-alert');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_alert_txt' && t === 'text') {
+      return el('span', 'm6-alert-txt', node.text || '');
+    }
+    if (k.startsWith('m6_cta:') && t === 'button') {
+      const pri = k.slice(7) === 'pri';
+      const b = el('button', `m6-btn${pri ? ' pri' : ''}`, node.label || '');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      bindWriteGate(b, node);
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k.startsWith('m6_nc:') && t === 'card') {
+      const sec = el('section', 'm6-nc');
+      sec.dataset.nodeKey = k;
+      const r1 = el('div', 'm6-r1');
+      const dot = el('i', 'm6-d ok');
+      dot.setAttribute('aria-hidden', 'true');
+      r1.appendChild(dot);
+      if (node.subtitle) r1.appendChild(el('span', 'm6-no', node.subtitle));
+      r1.appendChild(el('span', 'm6-tt', node.title || ''));
+      if (node.badge) r1.appendChild(el('span', 'm6-tm', node.badge));
+      sec.appendChild(r1);
+      for (const ch of (node.children || [])) sec.appendChild(renderNode(ch));
+      return sec;
+    }
+    if (k === 'm6_nc_r2' && t === 'stack') {
+      const d = el('div', 'm6-r2');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_nc_res' && t === 'text') {
+      return el('p', 'm6-res', node.text || '');
+    }
+    if (k.startsWith('m6_ack:') && t === 'button') {
+      const b = el('button', 'm6-btn', node.label || '확인');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      bindWriteGate(b, node);
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'm6_stg' && t === 'text') {
+      return el('p', 'm6-stg', node.text || '');
+    }
+
+    // ---- Questions tab ----
+    if ((k === 'm6_qseg' || k === 'm6_dseg') && t === 'stack') {
+      const d = el('div', k === 'm6_dseg' ? 'm6-seg sm' : 'm6-seg');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'group');
+      d.setAttribute('aria-label', k === 'm6_qseg' ? '질문 보기' : '문서 종류');
+      for (const ch of (node.children || [])) {
+        const b = el('button', '', ch.label || '');
+        b.type = 'button';
+        if (ch.key) b.dataset.nodeKey = ch.key;
+        b.setAttribute('aria-pressed', ch.pressed ? 'true' : 'false');
+        b.addEventListener('click', () => dispatchAction(ch.action));
+        d.appendChild(b);
+      }
+      return d;
+    }
+
+    if (k === 'q_search' && t === 'input') {
+      return makeM6Input(node, 'm6-search', '결정 기록 찾기');
+    }
+
+    if (k.startsWith('m6_qc:') && t === 'card') {
+      const sec = el('section', 'm6-qc');
+      sec.dataset.nodeKey = k;
+      const r1 = el('div', 'm6-r1');
+      if (node.title) r1.appendChild(el('span', 'm6-no', node.title));
+      if (node.subtitle) r1.appendChild(el('span', 'm6-qsub', node.subtitle));
+      if (node.badge) {
+        const wtCls = node.badge_tone === 'bad' ? 'bad' : 'warn';
+        r1.appendChild(el('span', `m6-wt ${wtCls}`, node.badge));
+      }
+      for (const ch of (node.header_extra || [])) r1.appendChild(renderNode(ch));
+      sec.appendChild(r1);
+      for (const ch of (node.children || [])) {
+        if (ch && ch.type === 'textarea' && typeof ch.key === 'string' && (ch.key.startsWith('q_ptxt_') || ch.key.startsWith('q_txt_'))) {
+          const ta = el('textarea', 'm6-memo');
+          ta.dataset.inputKey = ch.key;
+          ta.rows = ch.rows || 2;
+          ta.setAttribute('aria-label', ch.placeholder || '직접 입력');
+          ta.value = S.localInputs.has(ch.key) ? S.localInputs.get(ch.key) : (ch.value || '');
+          if (ch.placeholder) ta.placeholder = ch.placeholder;
+          ta.disabled = !!ch.disabled;
+          ta.spellcheck = false;
+          ta.addEventListener('input', () => S.localInputs.set(ch.key, ta.value));
+          ta.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.shiftKey) {
+              ev.preventDefault();
+              const pri = sec.querySelector('.m6-qa .m6-btn.pri');
+              if (pri && !pri.disabled) pri.click();
+            }
+          });
+          sec.appendChild(ta);
+        } else {
+          sec.appendChild(renderNode(ch));
+        }
+      }
+      return sec;
+    }
+
+    if (k.startsWith('m6_qtabs:') && t === 'stack') {
+      const d = el('div', 'm6-qtabs');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'tablist');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if (k.startsWith('m6_qtab:') && t === 'button') {
+      const parts = k.split(':');
+      const isDone = parts[3] === 'done';
+      const b = el('button', `m6-qtab${isDone ? ' done' : ''}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', node.pressed ? 'true' : 'false');
+      const ck = el('span', 'ck');
+      ck.setAttribute('aria-hidden', 'true');
+      b.appendChild(ck);
+      b.appendChild(el('span', '', node.label || ''));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k.startsWith('m6_qtab_sub:') && t === 'button') {
+      const ready = k.endsWith(':ready');
+      const b = el('button', `m6-qtab sub${ready ? ' ready' : ''}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', node.pressed ? 'true' : 'false');
+      const ck = el('span', 'ck');
+      ck.setAttribute('aria-hidden', 'true');
+      b.appendChild(ck);
+      b.appendChild(el('span', '', node.label || '제출'));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if ((k.startsWith('m6_qdoc:') || k === 'm6_lr_doc') && t === 'button') {
+      const b = el('button', 'm6-lnk', node.label || '');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k === 'm6_qt' && t === 'text') {
+      return el('p', 'm6-qt', node.text || '');
+    }
+
+    if (k === 'm6_opts' && t === 'stack') {
+      const d = el('div', 'm6-opts1');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+
+    if ((k.startsWith('m6_opt:') || k.startsWith('m6_opt_own:')) && t === 'button') {
+      const isOwn = k.startsWith('m6_opt_own:');
+      const num = k.split(':')[1] || '';
+      const b = el('button', `m6-opt${isOwn ? ' own' : ''}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      if (num) b.dataset.optN = num;
+      b.setAttribute('aria-pressed', node.pressed ? 'true' : 'false');
+      bindWriteGate(b, node);
+      b.appendChild(el('span', 'm6-on', num));
+      b.appendChild(el('span', 'm6-ol', node.label || ''));
+      if (node.badge) b.appendChild(el('span', 'm6-rc', node.badge));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k.startsWith('m6_rv:') && t === 'kv') {
+      const dl = el('dl', 'm6-rv');
+      dl.dataset.nodeKey = k;
+      for (const item of (node.items || [])) {
+        const row = el('div', 'm6-rv-row');
+        row.appendChild(el('dt', '', item.label || ''));
+        const isMiss = item.value && item.value.key === 'm6_rv_v:miss';
+        row.appendChild(el('dd', isMiss ? 'miss' : '', (item.value && item.value.text) || ''));
+        dl.appendChild(row);
+      }
+      return dl;
+    }
+
+    if (k === 'm6_qa' && t === 'stack') {
+      const d = el('div', 'm6-qa');
+      if (node.justify === 'end') d.style.justifyContent = 'flex-end';
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_qa_hint' && t === 'text') {
+      return el('span', 'm6-qa-hint', node.text || '');
+    }
+    if ((k.startsWith('m6_qsend:') || k.startsWith('m6_own_ok:') || k.startsWith('m6_qsend_one:')) && t === 'button') {
+      const b = el('button', 'm6-btn pri', node.label || '제출');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      bindWriteGate(b, node);
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k.startsWith('m6_lr:') && t === 'stack') {
+      const d = el('div', 'm6-lr');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_lr_ch' && t === 'text') return el('p', 'm6-lr-ch', node.text || '');
+    if (k === 'm6_lr_mt' && t === 'stack') {
+      const d = el('div', 'm6-lr-mt');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_lr_meta' && t === 'text') return el('span', '', node.text || '');
+
+    // ---- Agents tab (관계) ----
+    if (k === 'm6_ag_health' && t === 'stack') {
+      const d = el('div', 'm6-health');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'group');
+      d.setAttribute('aria-label', '에이전트 상태 거르기');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('m6_agf:') && t === 'button') {
+      const fk = k.slice(7);
+      const cls = fk === 'att' ? 'bad' : 'run';
+      const b = el('button', `m6-pl ${cls}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('aria-pressed', node.pressed ? 'true' : 'false');
+      const dot = el('i', 'm6-d');
+      dot.setAttribute('aria-hidden', 'true');
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(`${node.label || ''} `));
+      b.appendChild(el('b', '', node.badge ?? '0'));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'm6_ag_fin_pill' && t === 'badge') {
+      const sp = el('span', 'm6-pl idle', node.label || '');
+      sp.dataset.nodeKey = k;
+      return sp;
+    }
+    if (k === 'm6_kids' && t === 'stack') {
+      const d = el('div', 'm6-kids');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('m6_ag:') && t === 'button') {
+      const parts = k.split(':');
+      const rCls = parts[1] || 'run';
+      const prog = parts[2] || 'other';
+      const rowMod = rCls === 'att' ? ' att' : rCls === 'att_warn' ? ' att warn' : rCls === 'fin' ? ' fin' : '';
+      const stCls = rCls === 'att' ? ' bad' : rCls === 'att_warn' ? ' warn' : (rCls === 'fin' || rCls === 'idle') ? ' mute' : '';
+      const logo = progLogoInfo(prog);
+      const lines = String(node.label || '').split('\n');
+      const addr = lines[0] || '';
+      const line2 = lines[1] || '';
+
+      const b = el('button', `m6-ag${rowMod}`);
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.title = `${addr} 터미널로 이동`;
+      const lg = el('span', 'm6-lg', logo.ch);
+      lg.style.background = logo.bg;
+      lg.title = logo.title;
+      lg.setAttribute('aria-hidden', 'true');
+      b.appendChild(lg);
+
+      const ab = el('span', 'm6-ab');
+      const a1 = el('span', 'm6-a1');
+      a1.appendChild(el('span', 'm6-ad', addr));
+      if (node.badge) a1.appendChild(el('span', `m6-st${stCls}`, node.badge));
+      ab.appendChild(a1);
+      if (line2) ab.appendChild(el('span', 'm6-a2', line2));
+      b.appendChild(ab);
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    // ---- Docs tab (문서) ----
+    if (k.startsWith('m6_dr_open:') && t === 'card') {
+      const d = el('div', 'm6-dr open');
+      d.dataset.nodeKey = k;
+      const d1 = el('div', 'm6-d1');
+      if (node.subtitle) d1.appendChild(el('span', 'm6-id', node.subtitle));
+      if (node.title) d1.appendChild(el('span', 'm6-tt', node.title));
+      for (const ch of (node.header_extra || [])) d1.appendChild(renderNode(ch));
+      d.appendChild(d1);
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_dr_open_btn' && t === 'button') {
+      const b = el('button', 'm6-btn pri', node.label || '열기 ↗');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'm6_d2' && t === 'text') {
+      return el('p', 'm6-d2', node.text || '');
+    }
+    if (k === 'm6_dtb' && t === 'stack') {
+      const d = el('div', 'm6-dtb');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_dl' && t === 'stack') {
+      const d = el('div', 'm6-dl');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('m6_dr:') && t === 'button') {
+      const isConc = k.startsWith('m6_dr:conc:');
+      const lines = String(node.label || '').split('\n');
+      const top = (lines[0] || '').split('\t');
+      const docId = top[0] || '';
+      const docTitle = top[1] || '';
+      const line2 = lines[1] || '';
+
+      const b = el('button', 'm6-dr');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      const d1 = el('span', 'm6-d1');
+      if (docId) d1.appendChild(el('span', 'm6-id', docId));
+      d1.appendChild(el('span', 'm6-tt', docTitle || docId));
+      if (node.badge) d1.appendChild(el('span', 'm6-tm', node.badge));
+      b.appendChild(d1);
+      if (line2) b.appendChild(el('span', `m6-d2${isConc ? ' conc' : ''}`, line2));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+    if (k === 'm6_doc_fold' && t === 'collapsible') {
+      const wrap = el('div', `m6-fold${node.open ? ' open' : ''}`);
+      wrap.dataset.nodeKey = k;
+      const btn = el('button', 'm6-fold-btn');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', node.open ? 'true' : 'false');
+      btn.appendChild(el('span', '', node.open ? '▾' : '▸'));
+      btn.appendChild(el('span', '', node.title || '이전 문서 더 보기'));
+      btn.addEventListener('click', () => dispatchAction(node.on_toggle));
+      wrap.appendChild(btn);
+      if (node.open && node.children && node.children.length) {
+        const bd = el('div', 'm6-fold-bd m6-dl');
+        for (const ch of node.children) bd.appendChild(renderNode(ch));
+        wrap.appendChild(bd);
+      }
+      return wrap;
+    }
+
+    return null;
+  }
+
   // Universal 13-primitive SDUI DOM renderer
   function renderNode(node) {
     if (!node || !node.type) return document.createTextNode('');
+    const mapped6 = renderMock006Node(node);
+    if (mapped6) return mapped6;
     const mapped = renderMock005Node(node);
     if (mapped) return mapped;
     const t = node.type;
@@ -1717,6 +2447,12 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       if (tab.badge) {
         b.appendChild(el('span', `nb${tab.badge_tone ? ` ${tab.badge_tone}` : ''}`, tab.badge));
       }
+      if (tab.dot) {
+        const dot = el('span', `dotn${tab.dot_tone ? ` ${tab.dot_tone}` : ''}`);
+        dot.title = '확인 안 한 새 완료가 있습니다';
+        dot.setAttribute('aria-label', '확인 안 한 새 완료가 있습니다');
+        b.appendChild(dot);
+      }
       b.addEventListener('click', () => dispatchAction(tab.action));
       return b;
     };
@@ -1799,7 +2535,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       } catch (_) {}
       scheduleRefresh();
     };
-    ['issue.upsert', 'todo.upsert', 'todo.delete', 'todo.progress', 'hook.ingest',
+    ['issue.upsert', 'issue.update', 'issue.ack', 'todo.upsert', 'todo.delete', 'todo.progress', 'hook.ingest',
      'question.create', 'question.answer', 'question.answered', 'doc.upsert',
      'doc.answer', 'doc.answered', 'agent.upsert', 'agent.delete', 'agent.handoff',
      'policy.update', 'sync.check', 'sync.dry_run', 'sync.apply', 'sync.restore',
@@ -1842,6 +2578,33 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
   });
   $('#btn-reconnect').addEventListener('click', () => { fetchTree(); connectSse(); });
   $('#btn-toast-close').addEventListener('click', () => { $('#toast-banner').hidden = true; });
+
+  document.addEventListener('keydown', (ev) => {
+    if (S.tab !== 'questions') return;
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const firstCard = document.querySelector('#body-slot .m6-qc');
+    if (!firstCard) return;
+    if (ev.key >= '1' && ev.key <= '9') {
+      const opt = firstCard.querySelector(`.m6-opt[data-opt-n="${ev.key}"]`);
+      if (opt && !opt.disabled) {
+        ev.preventDefault();
+        opt.click();
+      }
+    } else if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+      const tabs = Array.from(firstCard.querySelectorAll('.m6-qtab'));
+      if (tabs.length >= 2) {
+        const cur = tabs.findIndex((b) => b.getAttribute('aria-selected') === 'true');
+        const idx = cur >= 0 ? cur : 0;
+        const next = ev.key === 'ArrowRight'
+          ? (idx + 1) % tabs.length
+          : (idx - 1 + tabs.length) % tabs.length;
+        ev.preventDefault();
+        tabs[next].click();
+      }
+    }
+  });
 
   let lastVp = viewportMode();
   window.addEventListener('resize', () => {

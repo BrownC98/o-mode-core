@@ -51,12 +51,22 @@ fn field_str<'a>(fields: &'a HashMap<String, String>, key: &str) -> Option<&'a s
 pub async fn post_ui_action(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UiActionRequest>,
+    Json(mut req): Json<UiActionRequest>,
 ) -> Result<Json<UiActionResponse>, AppError> {
     let mut clear_keys: Vec<String> = Vec::new();
     let action_name = req.action.trim();
 
     let message = match action_name {
+        "ack_issue" => {
+            let id_str = req
+                .payload
+                .get("id")
+                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| HubError::bad_request("missing_issue_id", "Missing issue id"))?;
+            let iss = state.db.ack_issue(&id_str, Some("console")).await?;
+            format!("#{} 이슈를 확인했습니다. 지난 이슈로 옮겼습니다.", iss.id)
+        }
         "answer_question" => {
             let qid = req
                 .payload
@@ -79,6 +89,7 @@ pub async fn post_ui_action(
                 let mut part_answers = serde_json::Map::new();
                 let mut summary_bits = Vec::new();
                 let payload_parts = req.payload.get("parts").and_then(Value::as_object);
+                let payload_part_texts = req.payload.get("part_texts").and_then(Value::as_object);
                 for (idx, part) in parts.iter().enumerate() {
                     let pid = part
                         .get("id")
@@ -87,17 +98,36 @@ pub async fn post_ui_action(
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("p{}", idx + 1));
                     let p_opts = part.get("opts").and_then(Value::as_array);
-                    let p_choice = payload_parts
-                        .and_then(|m| m.get(&pid))
-                        .and_then(Value::as_i64)
-                        .or_else(|| part.get("rec").and_then(Value::as_i64))
-                        .or_else(|| p_opts.filter(|a| !a.is_empty()).map(|_| 1));
                     let p_txt_key = format!("q_ptxt_{qid}_{pid}");
-                    let p_text = field_str(&req.fields, &p_txt_key)
+                    let p_text = payload_part_texts
+                        .and_then(|m| m.get(&pid))
+                        .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(str::to_string)
+                        .or_else(|| {
+                            field_str(&req.fields, &p_txt_key)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    let p_choice = if p_text.is_some() {
+                        None
+                    } else {
+                        payload_parts
+                            .and_then(|m| m.get(&pid))
+                            .and_then(Value::as_i64)
+                            .or_else(|| part.get("rec").and_then(Value::as_i64))
+                            .or_else(|| p_opts.filter(|a| !a.is_empty()).map(|_| 1))
+                    };
                     clear_keys.push(p_txt_key);
+                    clear_keys.push(format!("qpick:{qid}:{pid}"));
+                    clear_keys.push(format!("qown:{qid}:{pid}"));
+                    clear_keys.push(format!("qown_open:{qid}:{pid}"));
+                    req.state.remove(&format!("qpick:{qid}:{pid}"));
+                    req.state.remove(&format!("qown:{qid}:{pid}"));
+                    req.state.remove(&format!("qown_open:{qid}:{pid}"));
+
                     let p_opt_label = p_choice.and_then(|c| {
                         let i = usize::try_from(c - 1).ok()?;
                         let o = p_opts?.get(i)?;
@@ -107,7 +137,14 @@ pub async fn post_ui_action(
                             .or_else(|| o.get("text").and_then(Value::as_str).map(str::to_string))
                     });
                     let p_label = p_text
-                        .clone()
+                        .as_ref()
+                        .map(|t| {
+                            if t.starts_with("기타") {
+                                t.clone()
+                            } else {
+                                format!("기타 — {t}")
+                            }
+                        })
                         .or(p_opt_label)
                         .or_else(|| p_choice.map(|c| format!("{c}번")))
                         .unwrap_or_default();
@@ -142,15 +179,25 @@ pub async fn post_ui_action(
                 }
                 state.db.answer_question(&qid.to_string(), body).await?;
                 clear_keys.push(txt_key);
+                clear_keys.push(format!("qtab:{qid}"));
+                req.state.remove(&format!("qtab:{qid}"));
                 format!("Q{qid} 답변을 보냈습니다.")
             } else {
                 let opts = q.opts.as_ref().and_then(Value::as_array);
-                let choice = req
+                let custom_only = req
                     .payload
-                    .get("choice")
-                    .and_then(Value::as_i64)
-                    .or(q.rec)
-                    .or_else(|| opts.filter(|a| !a.is_empty()).map(|_| 1));
+                    .get("custom_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let choice = if custom_only {
+                    None
+                } else {
+                    req.payload
+                        .get("choice")
+                        .and_then(Value::as_i64)
+                        .or(q.rec)
+                        .or_else(|| opts.filter(|a| !a.is_empty()).map(|_| 1))
+                };
                 let chosen_label = choice.and_then(|c| {
                     let idx = usize::try_from(c - 1).ok()?;
                     let opt = opts?.get(idx)?;
@@ -160,7 +207,14 @@ pub async fn post_ui_action(
                         .or_else(|| opt.get("text").and_then(Value::as_str).map(str::to_string))
                 });
                 let label = text
-                    .clone()
+                    .as_ref()
+                    .map(|t| {
+                        if custom_only && !t.starts_with("기타") {
+                            format!("기타 — {t}")
+                        } else {
+                            t.clone()
+                        }
+                    })
                     .or(chosen_label)
                     .or_else(|| choice.map(|c| format!("{c}번")))
                     .unwrap_or_default();
@@ -181,6 +235,8 @@ pub async fn post_ui_action(
                 }
                 state.db.answer_question(&qid.to_string(), body).await?;
                 clear_keys.push(txt_key);
+                clear_keys.push(format!("qown_open:{qid}"));
+                req.state.remove(&format!("qown_open:{qid}"));
                 format!("Q{qid} 답변을 보냈습니다.")
             }
         }

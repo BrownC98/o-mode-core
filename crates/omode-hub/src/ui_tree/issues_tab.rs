@@ -3,15 +3,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use omode_common::{
     CrossViewResponse, IssueTracking, Question, RuntimeAgent, Todo, TodoLiveness, TrackingAlert,
+    TrackingOverview,
 };
 use serde_json::{Value, json};
 
-use crate::db::HubError;
-use crate::server::AppState;
-
 use super::{
-    SelectOption, Tone, UiContext, UiNode, act_client, act_set, act_set_many, empty_card,
-    pct_encode_query, rel_time, short_agent, short_doc_label, text_node,
+    SelectOption, Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many,
+    empty_card, pct_encode_query, rel_time, short_agent, short_doc_label, text_node,
 };
 
 struct ProjectMeta {
@@ -63,7 +61,7 @@ fn proj_color(name: &str) -> &'static str {
 
 fn status_dot_color(kind: &str) -> &'static str {
     match kind {
-        "closed" => "#6fbf8a",
+        "closed" | "new" | "past" => "#6fbf8a",
         "err" | "idl" | "ask" => "#ef7d73",
         "stl" => "#e3b341",
         _ => "#e5923f",
@@ -213,6 +211,7 @@ fn role_kr(role: &str) -> &str {
         "designer" => "디자이너",
         "reviewer" => "리뷰어",
         "inquiry-resolver" => "문의 담당",
+        "worker-easy" | "worker-mid" | "worker-high" => "워커",
         other => other,
     }
 }
@@ -498,11 +497,65 @@ fn issue_attention<'a>(
     best
 }
 
+fn is_unacked_closed(iss: &IssueTracking) -> bool {
+    iss.status == "closed"
+        && iss
+            .acked_at
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+}
+
+pub(crate) fn count_issue_tab_badges(tr: &TrackingOverview) -> (usize, usize) {
+    let stale_sec = tr.stale_sec.max(60);
+    let errored_set: HashSet<i64> = tr.errored_todos.iter().map(|a| a.issue_id).collect();
+    let stalled_set: HashSet<i64> = tr.stalled_todos.iter().map(|a| a.issue_id).collect();
+    let idle_set: HashSet<i64> = tr.unreported_idle_todos.iter().map(|a| a.issue_id).collect();
+    let mut alerts_by_issue: HashMap<i64, HashMap<i64, &TrackingAlert>> = HashMap::new();
+    for a in tr
+        .errored_todos
+        .iter()
+        .chain(&tr.unreported_idle_todos)
+        .chain(&tr.stalled_todos)
+    {
+        alerts_by_issue
+            .entry(a.issue_id)
+            .or_default()
+            .insert(a.todo_n, a);
+    }
+
+    let mut att_cnt = 0usize;
+    let mut new_done_cnt = 0usize;
+    for iss in &tr.issues {
+        if iss.status == "closed" {
+            if is_unacked_closed(iss) {
+                new_done_cnt += 1;
+            }
+        } else {
+            let alerts = alerts_by_issue.get(&iss.id);
+            let att = issue_attention(iss, alerts, stale_sec);
+            if att.is_some()
+                || errored_set.contains(&iss.id)
+                || stalled_set.contains(&iss.id)
+                || idle_set.contains(&iss.id)
+            {
+                att_cnt += 1;
+            }
+        }
+    }
+    (att_cnt, new_done_cnt)
+}
+
 fn find_question(iss_id: i64, todo_n: i64, questions: &[Question]) -> Option<&Question> {
     questions
         .iter()
-        .find(|q| q.issue == Some(iss_id) && q.todo == Some(todo_n))
-        .or_else(|| questions.iter().find(|q| q.issue == Some(iss_id)))
+        .find(|q| q.status == "open" && q.issue == Some(iss_id) && q.todo == Some(todo_n))
+        .or_else(|| {
+            questions
+                .iter()
+                .find(|q| q.status == "open" && q.issue == Some(iss_id))
+        })
 }
 
 fn uniq_push(out: &mut Vec<String>, s: &str) {
@@ -552,7 +605,6 @@ fn sort_remaining(iss: &IssueTracking) -> Vec<&Todo> {
     v
 }
 
-/// D6=1: Agent-authored dynamic stage strip derived from todo phases (or sub-steps fallback).
 fn compute_dynamic_stages(
     iss: &IssueTracking,
     alerts: Option<&HashMap<i64, &TrackingAlert>>,
@@ -618,7 +670,6 @@ fn compute_dynamic_stages(
         };
     }
 
-    // Fallback: explicit multi-step sub-steps
     let mut s_past = Vec::new();
     let mut s_cur = Vec::new();
     let mut s_next = Vec::new();
@@ -691,9 +742,9 @@ fn keyed_badge(
     }
 }
 
-fn go_terminal_btn(uri: &str) -> UiNode {
+fn go_terminal_btn(key: &str, uri: &str) -> UiNode {
     UiNode::Button {
-        key: Some("ox_cta:pri".to_string()),
+        key: Some(key.to_string()),
         label: "터미널 열기".to_string(),
         variant: Some("primary".to_string()),
         size: Some("sm".to_string()),
@@ -706,13 +757,13 @@ fn go_terminal_btn(uri: &str) -> UiNode {
     }
 }
 
-fn open_question_btn(q: Option<&Question>) -> UiNode {
+fn open_question_btn(key: &str, q: Option<&Question>) -> UiNode {
     let label = match q {
         Some(q) => format!("질문 열기 · Q{}", q.id),
         None => "질문 열기".to_string(),
     };
     UiNode::Button {
-        key: Some("ox_cta:pri".to_string()),
+        key: Some(key.to_string()),
         label,
         variant: Some("primary".to_string()),
         size: Some("sm".to_string()),
@@ -727,7 +778,7 @@ fn open_question_btn(q: Option<&Question>) -> UiNode {
 
 fn fold_check_btn(iss_id: i64) -> UiNode {
     UiNode::Button {
-        key: Some("ox_cta:def".to_string()),
+        key: Some("m6_cta:def".to_string()),
         label: "펼쳐서 확인".to_string(),
         variant: Some("default".to_string()),
         size: Some("sm".to_string()),
@@ -902,6 +953,24 @@ fn evidence_chips(t: &Todo, is_active: bool) -> Option<UiNode> {
     }
 }
 
+/// 1-line human result summary for closed issues (D1: NO commit hash or test chips).
+fn closed_result_summary(iss: &IssueTracking) -> String {
+    let dones = sort_dones_chrono(iss);
+    for t in dones.iter().rev() {
+        if let Some(ref sm) = t.summary
+            && !sm.trim().is_empty()
+        {
+            return truncate(sm.trim(), 120);
+        }
+    }
+    if let Some(last) = dones.last()
+        && !last.text.trim().is_empty()
+    {
+        return truncate(last.text.trim(), 120);
+    }
+    "모든 TODO를 끝냈습니다.".to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_todo_card(
     ctx: &UiContext,
@@ -1035,7 +1104,7 @@ fn render_todo_card(
                 ));
             }
             if let Some(ref ag) = t.agent {
-                w.push(go_terminal_btn(ag));
+                w.push(go_terminal_btn("ox_cta:pri", ag));
             }
             live_children.push(UiNode::Stack {
                 key: Some("ix_warn:bad".to_string()),
@@ -1057,7 +1126,7 @@ fn render_todo_card(
                 Some(Tone::Warn),
             )];
             if let Some(ref ag) = t.agent {
-                w.push(go_terminal_btn(ag));
+                w.push(go_terminal_btn("ox_cta:pri", ag));
             }
             live_children.push(UiNode::Stack {
                 key: Some("ix_warn:warn".to_string()),
@@ -1161,7 +1230,7 @@ fn render_todo_card(
                 None,
             ));
         }
-        lr.push(open_question_btn(q));
+        lr.push(open_question_btn("ox_cta:pri", q));
         body.push(UiNode::Stack {
             key: Some("ix_lr2".to_string()),
             dir: "h".to_string(),
@@ -1557,282 +1626,326 @@ fn render_timeline(
     }
 }
 
-fn attention_line_nodes(
-    t: &Todo,
-    lv: &LiveInfo,
-    iss_id: i64,
-    questions: &[Question],
-    include_agent_suffix: bool,
-) -> Vec<UiNode> {
-    let mut row = Vec::new();
-    match lv.kind {
-        "err" => {
-            row.push(keyed_text("ix_b", "⚠ 오류", Some(Tone::Bad)));
-            if let Some(err) = todo_error_reason(t) {
-                row.push(keyed_text("ox_code", truncate(&err, 56), Some(Tone::Bad)));
-            } else if !t.text.trim().is_empty() {
-                row.push(keyed_text("ix_s", truncate(t.text.trim(), 48), None));
-            }
-            let ts = t.last_heartbeat.as_deref().or(Some(t.updated.as_str()));
-            row.push(keyed_text("ix_s", rel_time(ts), Some(Tone::Muted)));
-            if include_agent_suffix {
-                let ag = short_agent(t.agent.as_deref());
-                if !ag.is_empty() {
-                    row.push(keyed_text("ix_s", format!("· {ag}"), Some(Tone::Muted)));
-                }
-            }
-            if let Some(ref ag) = t.agent {
-                row.push(go_terminal_btn(ag));
-            }
-        }
-        "idl" => {
-            row.push(keyed_text("ix_b", "⚠ 미보고 종료", Some(Tone::Bad)));
-            row.push(keyed_text("ix_s", "보고 없이 끝났습니다", Some(Tone::Muted)));
-            if include_agent_suffix {
-                let ag = short_agent(t.agent.as_deref());
-                if !ag.is_empty() {
-                    row.push(keyed_text("ix_s", format!("· {ag}"), Some(Tone::Muted)));
-                }
-            }
-            row.push(fold_check_btn(iss_id));
-        }
-        "stl" => {
-            row.push(keyed_text(
-                "ix_b",
-                format!("⚠ 정체 {}분", lv.stale_min),
-                Some(Tone::Warn),
-            ));
-            let safe_summary = if !t.text.trim().is_empty() {
-                truncate(t.text.trim(), 44)
-            } else {
-                t.phase.as_deref().unwrap_or("응답 없음").to_string()
-            };
-            row.push(keyed_text("ix_s", safe_summary, Some(Tone::Muted)));
-            if include_agent_suffix {
-                let ag = short_agent(t.agent.as_deref());
-                if !ag.is_empty() {
-                    row.push(keyed_text("ix_s", format!("· {ag}"), Some(Tone::Muted)));
-                }
-            }
-            if let Some(ref ag) = t.agent {
-                row.push(go_terminal_btn(ag));
-            }
-        }
-        _ => {
-            let q = find_question(iss_id, t.n, questions);
-            row.push(keyed_text("ix_b", "? 답 필요", Some(Tone::Bad)));
-            let q_desc = match q {
-                Some(q_item) => format!(
-                    "Q{} · {} · {} 대기",
-                    q_item.id,
-                    truncate(q_item.text.trim(), 40),
-                    fmt_dur(lv.age_secs)
-                ),
-                None => format!(
-                    "{} · {} 대기",
-                    truncate(t.text.trim(), 44),
-                    fmt_dur(lv.age_secs)
-                ),
-            };
-            row.push(keyed_text("ix_s", q_desc, Some(Tone::Muted)));
-            if include_agent_suffix {
-                let ag = short_agent(t.agent.as_deref());
-                if !ag.is_empty() {
-                    row.push(keyed_text("ix_s", format!("· {ag}"), Some(Tone::Muted)));
-                }
-            }
-            row.push(open_question_btn(q));
-        }
-    }
-    row
-}
-
-fn render_collapsed_summary(
+/// Concise Korean 1-line reason + single primary CTA for MOCK-006 v3 attention card.
+fn render_m6_alert_row(
     iss: &IssueTracking,
-    alerts: Option<&HashMap<i64, &TrackingAlert>>,
+    att_todo: Option<&Todo>,
+    info: &LiveInfo,
     questions: &[Question],
-    stale_sec: i64,
-) -> Vec<UiNode> {
-    let dones = sort_dones_chrono(iss);
-    let actives = sort_actives_urgency(iss, alerts);
-    if iss.status == "closed" {
-        let mut row = vec![
-            keyed_text("ix_ok", "☑ 모두 끝남", Some(Tone::Ok)),
-            keyed_text(
-                "ix_s",
-                rel_time(iss.closed.as_deref().or(Some(iss.updated.as_str()))),
-                Some(Tone::Muted),
-            ),
-        ];
-        if let Some(last) = dones.last()
-            && let Some(first_ev) = evidence_chip_nodes(last, false).into_iter().next()
-        {
-            row.push(first_ev);
-        }
-        return vec![UiNode::Stack {
-            key: Some("ix_l3:closed".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: row,
-        }];
-    }
+) -> UiNode {
+    let ag_short = att_todo
+        .and_then(|t| t.agent.as_deref())
+        .map(|a| short_agent(Some(a)))
+        .unwrap_or_default();
 
-    if actives.len() >= 2 {
-        let mut lines: Vec<UiNode> = actives
-            .iter()
-            .take(3)
-            .map(|t| {
-                let lv = todo_live_info(t, alerts, stale_sec);
-                let k = lv.as_ref().map(|x| x.kind).unwrap_or("act");
-                let is_att = k != "act";
-                let dot = dot_for(t, lv.as_ref());
-                let ag = short_agent(t.agent.as_deref());
-                let mut row = vec![keyed_badge(
-                    format!("ix_lane_ag:{dot}"),
-                    if ag.is_empty() {
-                        "담당 없음".to_string()
+    let (reason, cta) = match info.kind {
+        "ask" => {
+            let q = att_todo
+                .and_then(|t| find_question(iss.id, t.n, questions))
+                .or_else(|| questions.iter().find(|q| q.status == "open" && q.issue == Some(iss.id)));
+            let txt = match q {
+                Some(qi) => {
+                    let parts_cnt = qi
+                        .parts
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    if parts_cnt >= 2 {
+                        format!("답 기다림 · 결정 {parts_cnt}건")
+                    } else if !qi.text.trim().is_empty() {
+                        format!("답 기다림 · {}", truncate(qi.text.trim(), 38))
                     } else {
-                        ag
-                    },
-                    None,
-                    true,
-                )];
-                if is_att && let Some(ref l) = lv {
-                    row.extend(attention_line_nodes(t, l, iss.id, questions, false));
-                } else {
-                    let summary_txt = if !t.text.trim().is_empty() {
-                        truncate(t.text.trim(), 54)
-                    } else {
-                        t.phase.as_deref().unwrap_or("작업 중").to_string()
-                    };
-                    row.push(keyed_text("ix_s", summary_txt, None));
-                    row.push(keyed_text(
-                        "ix_s",
-                        rel_time(t.last_heartbeat.as_deref().or(Some(t.updated.as_str()))),
-                        Some(Tone::Muted),
-                    ));
-                    if let Some(wt) = worktree_chip(t) {
-                        row.push(wt);
+                        format!("답 기다림 · Q{}", qi.id)
                     }
                 }
-                UiNode::Stack {
-                    key: Some(format!("ix_lane:{k}")),
-                    dir: "h".to_string(),
-                    gap: Some("xs".to_string()),
-                    wrap: true,
-                    align: Some("center".to_string()),
-                    justify: None,
-                    pad: None,
-                    tone: None,
-                    indent: None,
-                    children: row,
-                }
-            })
-            .collect();
-        if actives.len() > 3 {
-            lines.push(keyed_text(
-                "ix_lane_more",
-                format!("외 {}개 작업 중", actives.len() - 3),
-                Some(Tone::Muted),
-            ));
+                None => "답 기다림 · 사용자 확인 필요".to_string(),
+            };
+            (txt, open_question_btn("m6_cta:pri", q))
         }
-        return vec![UiNode::Stack {
-            key: Some("ix_lanes".to_string()),
-            dir: "v".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: false,
-            align: None,
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: lines,
-        }];
-    }
-
-    if let Some((Some(t), info)) = issue_attention(iss, alerts, stale_sec) {
-        let row = attention_line_nodes(t, &info, iss.id, questions, true);
-        return vec![UiNode::Stack {
-            key: Some(format!("ix_l3:{}", info.kind)),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: row,
-        }];
-    }
-
-    if let Some(first) = actives.first() {
-        let mut row = Vec::new();
-        let summary_txt = if !first.text.trim().is_empty() {
-            truncate(first.text.trim(), 58)
-        } else {
-            first.phase.as_deref().unwrap_or("작업 중").to_string()
-        };
-        row.push(keyed_text("ix_s", summary_txt, None));
-        let ag = short_agent(first.agent.as_deref());
-        let tm = rel_time(
-            first
-                .last_heartbeat
-                .as_deref()
-                .or(Some(first.updated.as_str())),
-        );
-        row.push(keyed_text(
-            "ix_s",
-            if ag.is_empty() {
-                tm
+        "err" => {
+            let txt = if let Some(err) = att_todo.and_then(todo_error_reason) {
+                format!("오류로 멈춤 · {}", truncate(&err, 36))
+            } else if !ag_short.is_empty() {
+                format!("오류로 멈춤 · {ag_short}")
             } else {
-                format!("{tm} · {ag}")
-            },
-            Some(Tone::Muted),
-        ));
-        if let Some(wt) = worktree_chip(first) {
-            row.push(wt);
+                "오류로 멈춤".to_string()
+            };
+            let btn = att_todo
+                .and_then(|t| t.agent.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|u| go_terminal_btn("m6_cta:pri", u))
+                .unwrap_or_else(|| fold_check_btn(iss.id));
+            (txt, btn)
         }
-        return vec![UiNode::Stack {
-            key: Some("ix_l3:act".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: true,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: row,
-        }];
-    }
+        "idl" => {
+            let txt = if !ag_short.is_empty() {
+                format!("보고 없이 끝남 · {ag_short}")
+            } else {
+                "보고 없이 끝남".to_string()
+            };
+            let btn = att_todo
+                .and_then(|t| t.agent.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|u| go_terminal_btn("m6_cta:pri", u))
+                .unwrap_or_else(|| fold_check_btn(iss.id));
+            (txt, btn)
+        }
+        _ => {
+            let mins = info.stale_min.max(1);
+            let txt = if !ag_short.is_empty() {
+                format!("{mins}분째 그대로 · {ag_short}")
+            } else {
+                format!("{mins}분째 그대로")
+            };
+            let btn = att_todo
+                .and_then(|t| t.agent.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|u| go_terminal_btn("m6_cta:pri", u))
+                .unwrap_or_else(|| fold_check_btn(iss.id));
+            (txt, btn)
+        }
+    };
 
-    vec![UiNode::Stack {
-        key: Some("ix_l3:idle".to_string()),
+    UiNode::Stack {
+        key: Some("m6_alert".to_string()),
         dir: "h".to_string(),
-        gap: Some("xs".to_string()),
-        wrap: true,
+        gap: Some("sm".to_string()),
+        wrap: false,
         align: Some("center".to_string()),
-        justify: None,
+        justify: Some("between".to_string()),
         pad: None,
         tone: None,
         indent: None,
-        children: vec![keyed_text(
-            "ix_s",
-            "대기 · 작업 중인 TODO 가 없습니다",
-            Some(Tone::Muted),
-        )],
-    }]
+        children: vec![keyed_text("m6_alert_txt", reason, None), cta],
+    }
 }
 
+/// MOCK-006 v3 attention issue card (`m6_ic_att:<id>:<kind>`).
 #[allow(clippy::too_many_arguments)]
-fn render_issue_card(
+fn render_m6_att_card(
+    ctx: &UiContext,
+    iss: &IssueTracking,
+    alerts: Option<&HashMap<i64, &TrackingAlert>>,
+    questions: &[Question],
+    agents: &[&RuntimeAgent],
+    stale_sec: i64,
+    density: &str,
+) -> UiNode {
+    let att = issue_attention(iss, alerts, stale_sec);
+    let (att_todo, info) = match att {
+        Some((t, i)) => (t, i),
+        None => (
+            iss.working.first(),
+            LiveInfo {
+                kind: "stl",
+                urgency: 2,
+                label: "확인 필요".to_string(),
+                stale_min: 1,
+                age_secs: 60,
+            },
+        ),
+    };
+    let open_key = format!("open:{}", iss.id);
+    let open = ctx.opt_bool(&open_key).unwrap_or(density == "full");
+    let tone = if info.kind == "stl" {
+        Tone::Warn
+    } else {
+        Tone::Bad
+    };
+    let elapsed = if info.age_secs > 0 {
+        fmt_dur(info.age_secs)
+    } else {
+        rel_time(Some(iss.updated.as_str()))
+    };
+
+    let alert_row = render_m6_alert_row(iss, att_todo, &info, questions);
+    let stages = compute_dynamic_stages(iss, alerts, stale_sec);
+    let children = if open {
+        let mut body = vec![alert_row.clone()];
+        if let Some(strip) = render_stage_strip(&stages) {
+            body.push(strip);
+        }
+        body.push(render_timeline(
+            ctx, iss, alerts, questions, agents, stale_sec,
+        ));
+        body
+    } else {
+        vec![]
+    };
+
+    UiNode::Collapsible {
+        key: Some(format!("m6_ic_att:{}:{}", iss.id, info.kind)),
+        title: iss.title.clone(),
+        subtitle: Some(format!("#{}", iss.id)),
+        open,
+        tone: Some(tone),
+        badge: Some(elapsed),
+        badge_tone: Some(Tone::Muted),
+        color: Some(status_dot_color(info.kind).to_string()),
+        header_extra: vec![],
+        summary: vec![alert_row],
+        on_toggle: act_set(&open_key, json!(!open)),
+        children,
+    }
+}
+
+/// MOCK-006 v3 newly finished unacked card (`m6_nc:<id>`). D1: 1-line summary + [확인], no commit/test chips.
+fn render_m6_new_done_card(ctx: &UiContext, iss: &IssueTracking) -> UiNode {
+    let summary_txt = closed_result_summary(iss);
+    let when = rel_time(iss.closed.as_deref().or(Some(iss.updated.as_str())));
+
+    UiNode::Card {
+        key: Some(format!("m6_nc:{}", iss.id)),
+        title: Some(iss.title.clone()),
+        subtitle: Some(format!("#{}", iss.id)),
+        badge: Some(when),
+        badge_tone: Some(Tone::Ok),
+        tone: Some(Tone::Ok),
+        header_extra: vec![],
+        children: vec![UiNode::Stack {
+            key: Some("m6_nc_r2".to_string()),
+            dir: "h".to_string(),
+            gap: Some("sm".to_string()),
+            wrap: false,
+            align: Some("end".to_string()),
+            justify: Some("between".to_string()),
+            pad: None,
+            tone: None,
+            indent: None,
+            children: vec![
+                keyed_text("m6_nc_res", summary_txt, None),
+                UiNode::Button {
+                    key: Some(format!("m6_ack:{}", iss.id)),
+                    label: "확인".to_string(),
+                    variant: Some("default".to_string()),
+                    size: Some("sm".to_string()),
+                    pressed: false,
+                    disabled: !ctx.can_write,
+                    write_gated: true,
+                    badge: None,
+                    tone: None,
+                    action: act_server("ack_issue", json!({ "id": iss.id }), vec![], None),
+                },
+            ],
+        }],
+    }
+}
+
+/// MOCK-006 v3 running issue card (`m6_ic_run:<id>`): collapsed 2-line + expandable MOCK-005 v3 timeline.
+#[allow(clippy::too_many_arguments)]
+fn render_m6_run_card(
+    ctx: &UiContext,
+    iss: &IssueTracking,
+    alerts: Option<&HashMap<i64, &TrackingAlert>>,
+    questions: &[Question],
+    agents: &[&RuntimeAgent],
+    stale_sec: i64,
+    density: &str,
+) -> UiNode {
+    let open_key = format!("open:{}", iss.id);
+    let open = ctx.opt_bool(&open_key).unwrap_or(density == "full");
+    let stages = compute_dynamic_stages(iss, alerts, stale_sec);
+    let actives = sort_actives_urgency(iss, alerts);
+    let doing_n = actives.len();
+
+    let mut stage_bits: Vec<String> = Vec::new();
+    stage_bits.push(format!("{}/{}", stages.done_n, stages.total));
+    if doing_n >= 2 {
+        stage_bits.push(format!("병렬 {doing_n}"));
+    } else if let Some(first_phase) = stages.cur.first() {
+        stage_bits.push(first_phase.clone());
+    } else if let Some(first_t) = actives.first()
+        && !first_t.text.trim().is_empty()
+    {
+        stage_bits.push(truncate(first_t.text.trim(), 24));
+    } else {
+        stage_bits.push("대기".to_string());
+    }
+    let mut ag_names: Vec<String> = Vec::new();
+    for t in &actives {
+        let s = short_agent(t.agent.as_deref());
+        if !s.is_empty() && !ag_names.contains(&s) {
+            ag_names.push(s);
+        }
+    }
+    if !ag_names.is_empty() {
+        stage_bits.push(ag_names.into_iter().take(2).collect::<Vec<_>>().join(", "));
+    }
+    let stg_line = stage_bits.join(" · ");
+
+    let when = rel_time(Some(iss.updated.as_str()));
+    let children = if open {
+        let mut body = Vec::new();
+        if let Some(strip) = render_stage_strip(&stages) {
+            body.push(strip);
+        }
+        body.push(render_timeline(
+            ctx, iss, alerts, questions, agents, stale_sec,
+        ));
+        body
+    } else {
+        vec![]
+    };
+
+    UiNode::Collapsible {
+        key: Some(format!("m6_ic_run:{}", iss.id)),
+        title: iss.title.clone(),
+        subtitle: Some(format!("#{}", iss.id)),
+        open,
+        tone: Some(Tone::Default),
+        badge: Some(when),
+        badge_tone: Some(Tone::Muted),
+        color: Some(status_dot_color("run").to_string()),
+        header_extra: vec![],
+        summary: vec![keyed_text("m6_stg", stg_line, Some(Tone::Muted))],
+        on_toggle: act_set(&open_key, json!(!open)),
+        children,
+    }
+}
+
+/// MOCK-006 v3 past acked issue card (`m6_ic_past:<id>`).
+#[allow(clippy::too_many_arguments)]
+fn render_m6_past_card(
+    ctx: &UiContext,
+    iss: &IssueTracking,
+    alerts: Option<&HashMap<i64, &TrackingAlert>>,
+    questions: &[Question],
+    agents: &[&RuntimeAgent],
+    stale_sec: i64,
+) -> UiNode {
+    let open_key = format!("open:{}", iss.id);
+    let open = ctx.opt_bool(&open_key).unwrap_or(false);
+    let summary_txt = closed_result_summary(iss);
+    let when = rel_time(iss.closed.as_deref().or(Some(iss.updated.as_str())));
+
+    let children = if open {
+        vec![render_timeline(
+            ctx, iss, alerts, questions, agents, stale_sec,
+        )]
+    } else {
+        vec![]
+    };
+
+    UiNode::Collapsible {
+        key: Some(format!("m6_ic_past:{}", iss.id)),
+        title: iss.title.clone(),
+        subtitle: Some(format!("#{}", iss.id)),
+        open,
+        tone: Some(Tone::Muted),
+        badge: Some(when),
+        badge_tone: Some(Tone::Muted),
+        color: Some(status_dot_color("past").to_string()),
+        header_extra: vec![],
+        summary: vec![keyed_text("m6_stg", summary_txt, Some(Tone::Muted))],
+        on_toggle: act_set(&open_key, json!(!open)),
+        children,
+    }
+}
+
+/// Wide Kanban board card (preserved for wide viewport when issue_layout == "board").
+#[allow(clippy::too_many_arguments)]
+fn render_wide_kanban_card(
     ctx: &UiContext,
     iss: &IssueTracking,
     meta: &ProjectMeta,
@@ -1965,8 +2078,20 @@ fn render_issue_card(
 
     let summary = if open {
         vec![]
+    } else if let Some((att_t, ref info)) = att {
+        vec![render_m6_alert_row(iss, att_t, info, questions)]
+    } else if iss.status == "closed" {
+        vec![keyed_text(
+            "m6_stg",
+            closed_result_summary(iss),
+            Some(Tone::Muted),
+        )]
     } else {
-        render_collapsed_summary(iss, alerts, questions, stale_sec)
+        vec![keyed_text(
+            "m6_stg",
+            format!("{}/{}", stages.done_n, stages.total),
+            Some(Tone::Muted),
+        )]
     };
 
     UiNode::Collapsible {
@@ -1985,27 +2110,28 @@ fn render_issue_card(
     }
 }
 
-pub(crate) async fn build_issues_tab(
-    state: &AppState,
+pub(crate) fn build_issues_tab(
     ctx: &UiContext,
     cross: &CrossViewResponse,
-) -> Result<UiNode, HubError> {
-    let status = ctx.str_val("issue_status", "open");
+    tr: &TrackingOverview,
+    all_questions: &[Question],
+) -> UiNode {
     let fleet = ctx.str_val("issue_fleet", "all");
-    let sort = ctx.str_val("issue_sort", "proj");
+    let sort = ctx.str_val("issue_sort", "urg");
     let density = ctx.str_val("issue_density", "compact");
+    let show_past = ctx.bool_val("issue_past", false) || ctx.str_val("issue_status", "") == "all";
+    let query = ctx.str_val("issue_q", "");
+    let q_low = query.trim().to_ascii_lowercase();
+    let drawer_open = ctx.bool_val("issue_drawer", false) || !q_low.is_empty();
+
     let default_lay = if ctx.is_wide() { "board" } else { "list" };
     let mut layout = ctx.str_val("issue_layout", default_lay);
     if (layout != "board" && layout != "list") || (layout == "board" && !ctx.is_wide()) {
         layout = "list".to_string();
     }
-    let query = ctx.str_val("issue_q", "");
-    let q_low = query.trim().to_ascii_lowercase();
 
-    let tr = state.db.get_tracking(Some(&status), None).await?;
     let stale_sec = tr.stale_sec.max(60);
     let all_agents: Vec<&RuntimeAgent> = cross.agents_by_runtime.values().flatten().collect();
-    let open_questions = &cross.open_questions;
 
     let errored_set: HashSet<i64> = tr.errored_todos.iter().map(|a| a.issue_id).collect();
     let stalled_set: HashSet<i64> = tr.stalled_todos.iter().map(|a| a.issue_id).collect();
@@ -2040,7 +2166,7 @@ pub(crate) async fn build_issues_tab(
             let has_err = errored_set.contains(&iss.id)
                 || att.as_ref().is_some_and(|(_, i)| i.kind == "err");
             let bk = if iss.status == "closed" {
-                "done"
+                if is_unacked_closed(iss) { "new" } else { "past" }
             } else if att.is_some()
                 || has_err
                 || stalled_set.contains(&iss.id)
@@ -2051,7 +2177,7 @@ pub(crate) async fn build_issues_tab(
                 "run"
             };
             let urg = if iss.status == "closed" {
-                20
+                if bk == "new" { 10 } else { 20 }
             } else if let Some((_, ref i)) = att {
                 i.urgency
             } else if has_err {
@@ -2104,177 +2230,172 @@ pub(crate) async fn build_issues_tab(
 
     let cnt_att = vis.iter().filter(|e| e.bk == "att").count();
     let cnt_run = vis.iter().filter(|e| e.bk == "run").count();
-    let cnt_done = vis.iter().filter(|e| e.bk == "done").count();
+    let cnt_new = vis.iter().filter(|e| e.bk == "new").count();
+    let cnt_past = vis.iter().filter(|e| e.bk == "past").count();
 
-    let shown: Vec<&Enriched<'_>> = vis
-        .iter()
-        .copied()
-        .filter(|e| fleet == "all" || e.bk == fleet)
-        .collect();
-
-    // Controls: MOCK-005 v3 — 4-column summary bar + single compact toolbar row
-    let seg_btn = |label: &str, pressed: bool, action: super::UiAction| UiNode::Button {
-        key: None,
-        label: label.to_string(),
-        variant: Some("seg".to_string()),
-        size: Some("sm".to_string()),
-        pressed,
-        disabled: false,
-        write_gated: false,
-        badge: None,
-        tone: None,
-        action,
-    };
-
-    let fleet_btn = |k: &str, label: &str, n: usize, tone: Option<Tone>| {
-        let next = if fleet == k && k != "all" { "all" } else { k };
+    // 1. MOCK-006 v3 1-row 30px pulse bar
+    let pulse_btn = |k: &str, label: &str, n: usize, tone: Tone| {
+        let next = if fleet == k { "all" } else { k };
         UiNode::Button {
-            key: Some(format!("fleet:{k}")),
+            key: Some(format!("m6_pf:{k}")),
             label: label.to_string(),
-            variant: Some("fleet".to_string()),
+            variant: Some("pill".to_string()),
             size: Some("sm".to_string()),
             pressed: fleet == k,
             disabled: false,
             write_gated: false,
             badge: Some(n.to_string()),
-            tone,
+            tone: Some(tone),
             action: act_set("issue_fleet", json!(next)),
         }
     };
 
-    let row1 = UiNode::Grid {
-        key: Some("issues_fleet".to_string()),
-        columns: 4,
-        gap: Some("xs".to_string()),
-        min_col_px: None,
-        children: vec![
-            fleet_btn("all", "전체", vis.len(), None),
-            fleet_btn(
-                "att",
-                if cnt_att > 0 {
-                    "확인 필요"
-                } else {
-                    "✓ 확인 필요"
-                },
-                cnt_att,
-                Some(if cnt_att > 0 { Tone::Bad } else { Tone::Ok }),
-            ),
-            fleet_btn("run", "진행 중", cnt_run, None),
-            fleet_btn("done", "완료", cnt_done, None),
-        ],
-    };
-
-    let show_closed = status == "all";
-    let mut row2_items = vec![
-        UiNode::Input {
-            key: "issue_q".to_string(),
-            label: None,
-            value: query.clone(),
-            placeholder: Some("이슈 · TODO · 단계 · 에이전트 · 프로젝트 검색…".to_string()),
-            input_type: Some("search".to_string()),
-            mono: false,
-            disabled: false,
-            on_change: Some(act_set("issue_q", json!("$value"))),
-            on_submit: None,
-        },
-        UiNode::Select {
-            key: "issue_sort".to_string(),
-            label: None,
-            value: sort.clone(),
-            options: vec![
-                SelectOption {
-                    value: "proj".to_string(),
-                    label: "↕ 프로젝트별".to_string(),
-                },
-                SelectOption {
-                    value: "attn".to_string(),
-                    label: "↕ 확인 필요 우선".to_string(),
-                },
-                SelectOption {
-                    value: "act".to_string(),
-                    label: "↕ 최근 활동".to_string(),
-                },
-                SelectOption {
-                    value: "no".to_string(),
-                    label: "↕ 번호 (최신)".to_string(),
-                },
-            ],
-            disabled: false,
-            on_change: Some(act_set("issue_sort", json!("$value"))),
-        },
-        UiNode::Stack {
-            key: Some("seg_density".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: false,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: vec![
-                seg_btn(
-                    "간략",
-                    density == "compact",
-                    act_set_many(&[("issue_density", json!("compact"))], Some("open:")),
-                ),
-                seg_btn(
-                    "자세히",
-                    density == "full",
-                    act_set_many(&[("issue_density", json!("full"))], Some("open:")),
-                ),
-            ],
-        },
+    let mut pulse_items = vec![
+        pulse_btn("att", "확인", cnt_att, Tone::Bad),
+        pulse_btn("run", "진행", cnt_run, Tone::Warn),
     ];
-    if ctx.is_wide() {
-        row2_items.push(UiNode::Stack {
-            key: Some("seg_layout".to_string()),
-            dir: "h".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: false,
-            align: Some("center".to_string()),
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: vec![
-                seg_btn(
-                    "칸반",
-                    layout == "board",
-                    act_set("issue_layout", json!("board")),
-                ),
-                seg_btn(
-                    "목록",
-                    layout == "list",
-                    act_set("issue_layout", json!("list")),
-                ),
-            ],
-        });
+    if cnt_new > 0 || fleet == "new" {
+        pulse_items.push(pulse_btn("new", "새 완료", cnt_new, Tone::Ok));
     }
-    row2_items.push(UiNode::Button {
-        key: Some("btn_closed_toggle".to_string()),
-        label: "지난 이슈".to_string(),
-        variant: Some("chip".to_string()),
+    pulse_items.push(UiNode::Button {
+        key: Some("m6_drawer_btn".to_string()),
+        label: "⌕".to_string(),
+        variant: Some("ghost".to_string()),
         size: Some("sm".to_string()),
-        pressed: show_closed,
+        pressed: drawer_open,
         disabled: false,
         write_gated: false,
         badge: None,
         tone: None,
-        action: act_set("issue_status", json!(if show_closed { "open" } else { "all" })),
+        action: act_set("issue_drawer", json!(!drawer_open)),
     });
-    let row2 = UiNode::Stack {
-        key: Some("issues_toolbar".to_string()),
+
+    let pulse_bar = UiNode::Stack {
+        key: Some("m6_pulse".to_string()),
         dir: "h".to_string(),
         gap: Some("xs".to_string()),
-        wrap: true,
+        wrap: false,
         align: Some("center".to_string()),
         justify: None,
         pad: None,
         tone: None,
         indent: None,
-        children: row2_items,
+        children: pulse_items,
     };
+
+    let mut panel_children = vec![pulse_bar];
+
+    // 2. Collapsible ⌕ drawer (search, sort, past issues toggle, wide layout toggle)
+    if drawer_open {
+        let mut drawer_items = vec![
+            UiNode::Input {
+                key: "issue_q".to_string(),
+                label: None,
+                value: query.clone(),
+                placeholder: Some("번호 · 제목 · 에이전트".to_string()),
+                input_type: Some("search".to_string()),
+                mono: false,
+                disabled: false,
+                on_change: Some(act_set("issue_q", json!("$value"))),
+                on_submit: None,
+            },
+            UiNode::Select {
+                key: "issue_sort".to_string(),
+                label: None,
+                value: sort.clone(),
+                options: vec![
+                    SelectOption {
+                        value: "urg".to_string(),
+                        label: "급한 순".to_string(),
+                    },
+                    SelectOption {
+                        value: "act".to_string(),
+                        label: "최근 순".to_string(),
+                    },
+                    SelectOption {
+                        value: "no".to_string(),
+                        label: "번호 순".to_string(),
+                    },
+                    SelectOption {
+                        value: "proj".to_string(),
+                        label: "프로젝트별".to_string(),
+                    },
+                ],
+                disabled: false,
+                on_change: Some(act_set("issue_sort", json!("$value"))),
+            },
+        ];
+        if ctx.is_wide() {
+            let seg_btn = |label: &str, pressed: bool, action: super::UiAction| UiNode::Button {
+                key: None,
+                label: label.to_string(),
+                variant: Some("seg".to_string()),
+                size: Some("sm".to_string()),
+                pressed,
+                disabled: false,
+                write_gated: false,
+                badge: None,
+                tone: None,
+                action,
+            };
+            drawer_items.push(UiNode::Stack {
+                key: Some("seg_layout".to_string()),
+                dir: "h".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: Some("center".to_string()),
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: vec![
+                    seg_btn(
+                        "칸반",
+                        layout == "board",
+                        act_set("issue_layout", json!("board")),
+                    ),
+                    seg_btn(
+                        "목록",
+                        layout == "list",
+                        act_set("issue_layout", json!("list")),
+                    ),
+                ],
+            });
+        }
+        drawer_items.push(UiNode::Button {
+            key: Some("btn_closed_toggle".to_string()),
+            label: format!("지난 이슈 {cnt_past}"),
+            variant: Some("chip".to_string()),
+            size: Some("sm".to_string()),
+            pressed: show_past,
+            disabled: false,
+            write_gated: false,
+            badge: None,
+            tone: None,
+            action: act_set_many(
+                &[
+                    ("issue_past", json!(!show_past)),
+                    (
+                        "issue_status",
+                        json!(if !show_past { "all" } else { "open" }),
+                    ),
+                ],
+                None,
+            ),
+        });
+        panel_children.push(UiNode::Stack {
+            key: Some("m6_drawer".to_string()),
+            dir: "h".to_string(),
+            gap: Some("xs".to_string()),
+            wrap: true,
+            align: Some("center".to_string()),
+            justify: None,
+            pad: Some("sm".to_string()),
+            tone: None,
+            indent: None,
+            children: drawer_items,
+        });
+    }
 
     let cmp_enriched = |mode: &str, a: &&Enriched<'_>, b: &&Enriched<'_>| -> std::cmp::Ordering {
         match mode {
@@ -2286,66 +2407,30 @@ pub(crate) async fn build_issues_tab(
         }
     };
 
-    let content_node = if vis.is_empty() {
-        empty_card(
-            "조건에 맞는 이슈가 없습니다",
-            Some("검색어를 바꾸거나 지워 보세요."),
-            Some(UiNode::Button {
-                key: Some("ox_cta:def".to_string()),
-                label: "검색 · 거르기 지우기".to_string(),
-                variant: Some("default".to_string()),
-                size: Some("sm".to_string()),
-                pressed: false,
-                disabled: false,
-                write_gated: false,
-                badge: None,
-                tone: None,
-                action: act_set_many(
-                    &[("issue_fleet", json!("all")), ("issue_q", json!(""))],
-                    None,
-                ),
-            }),
-        )
-    } else if shown.is_empty() {
-        let (title, desc) = if fleet == "att" {
-            (
-                "✓ 지금 확인할 이슈가 없습니다",
-                Some(
-                    "오류 · 정체 · 답 필요 · 미보고 종료가 생기면 그 프로젝트 묶음 맨 위에 빨강 · 주황 카드로 뜨고, 요약 띠의 수가 늘어납니다.",
-                ),
-            )
+    // 3. Body: wide Kanban (`ix_swim`) OR MOCK-006 v3 vertical sections (`att -> new -> run -> past`)
+    let content_node = if layout == "board" {
+        let board_items: Vec<&Enriched<'_>> = vis
+            .iter()
+            .copied()
+            .filter(|e| {
+                if fleet != "all" {
+                    return e.bk == fleet || (fleet == "done" && (e.bk == "new" || e.bk == "past"));
+                }
+                e.bk != "past" || show_past || !q_low.is_empty()
+            })
+            .collect();
+
+        if board_items.is_empty() {
+            empty_card("표시할 이슈가 없습니다.", None, None)
         } else {
-            ("이 묶음에 이슈가 없습니다", None)
-        };
-        empty_card(
-            title,
-            desc,
-            Some(UiNode::Button {
-                key: Some("ox_cta:def".to_string()),
-                label: "전체 이슈 보기".to_string(),
-                variant: Some("default".to_string()),
-                size: Some("sm".to_string()),
-                pressed: false,
-                disabled: false,
-                write_gated: false,
-                badge: None,
-                tone: None,
-                action: act_set("issue_fleet", json!("all")),
-            }),
-        )
-    } else {
-        fn build_proj_groups<'a, 'b>(
-            items: &[&'a Enriched<'b>],
-            cmp_fn: &dyn Fn(&str, &&Enriched<'b>, &&Enriched<'b>) -> std::cmp::Ordering,
-        ) -> Vec<(String, Vec<&'a Enriched<'b>>, u8, i64)> {
-            let mut map: BTreeMap<String, Vec<&'a Enriched<'b>>> = BTreeMap::new();
-            for &e in items {
+            let mut map: BTreeMap<String, Vec<&Enriched<'_>>> = BTreeMap::new();
+            for &e in &board_items {
                 map.entry(e.meta.project.clone()).or_default().push(e);
             }
-            let mut out: Vec<(String, Vec<&'a Enriched<'b>>, u8, i64)> = map
+            let mut groups: Vec<(String, Vec<&Enriched<'_>>, u8, i64)> = map
                 .into_iter()
                 .map(|(p, mut list)| {
-                    list.sort_by(|a, b| cmp_fn("attn", a, b));
+                    list.sort_by(|a, b| cmp_enriched(&sort, a, b));
                     let min_u = list.iter().map(|x| x.urg).min().unwrap_or(20);
                     let max_upd = list
                         .iter()
@@ -2355,27 +2440,30 @@ pub(crate) async fn build_issues_tab(
                     (p, list, min_u, max_upd)
                 })
                 .collect();
-            out.sort_by(|a, b| {
+            groups.sort_by(|a, b| {
                 a.2.cmp(&b.2)
                     .then_with(|| b.3.cmp(&a.3))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            out
-        }
 
-        const SECS: &[(&str, &str, Tone)] = &[
-            ("att", "확인 필요", Tone::Bad),
-            ("run", "진행 중", Tone::Warn),
-            ("done", "완료", Tone::Ok),
-        ];
-
-        if layout == "board" {
-            // D3=1 Web Kanban: single unified .ix-swim 3-column grid (sticky .sh + full-row .lh + 3 .cell)
-            let groups = build_proj_groups(&shown, &cmp_enriched);
+            const SECS: &[(&str, &str, Tone)] = &[
+                ("att", "확인 필요", Tone::Bad),
+                ("run", "진행 중", Tone::Warn),
+                ("done", "완료", Tone::Ok),
+            ];
             let mut swim_children: Vec<UiNode> = SECS
                 .iter()
                 .map(|&(k, lb, tone)| {
-                    let n = shown.iter().filter(|x| x.bk == k).count();
+                    let n = board_items
+                        .iter()
+                        .filter(|x| {
+                            if k == "done" {
+                                x.bk == "new" || x.bk == "past"
+                            } else {
+                                x.bk == k
+                            }
+                        })
+                        .count();
                     UiNode::Card {
                         key: Some(format!("swim_sh:{k}")),
                         title: Some(lb.to_string()),
@@ -2425,19 +2513,29 @@ pub(crate) async fn build_issues_tab(
                 for &(k, _, _) in SECS {
                     let cards: Vec<UiNode> = list
                         .iter()
-                        .filter(|x| x.bk == k)
+                        .filter(|x| {
+                            if k == "done" {
+                                x.bk == "new" || x.bk == "past"
+                            } else {
+                                x.bk == k
+                            }
+                        })
                         .map(|x| {
-                            render_issue_card(
-                                ctx,
-                                x.iss,
-                                &x.meta,
-                                alerts_by_issue.get(&x.iss.id),
-                                open_questions,
-                                &all_agents,
-                                stale_sec,
-                                &p,
-                                &density,
-                            )
+                            if x.bk == "new" {
+                                render_m6_new_done_card(ctx, x.iss)
+                            } else {
+                                render_wide_kanban_card(
+                                    ctx,
+                                    x.iss,
+                                    &x.meta,
+                                    alerts_by_issue.get(&x.iss.id),
+                                    all_questions,
+                                    &all_agents,
+                                    stale_sec,
+                                    &p,
+                                    &density,
+                                )
+                            }
                         })
                         .collect();
                     swim_children.push(UiNode::Stack {
@@ -2454,6 +2552,7 @@ pub(crate) async fn build_issues_tab(
                     });
                 }
             }
+
             UiNode::Grid {
                 key: Some("ix_swim".to_string()),
                 columns: 3,
@@ -2461,185 +2560,240 @@ pub(crate) async fn build_issues_tab(
                 min_col_px: None,
                 children: swim_children,
             }
-        } else {
-            let wrap_cards = |cards: Vec<UiNode>| -> UiNode {
-                UiNode::Grid {
-                    key: Some("ix_cards".to_string()),
-                    columns: if ctx.is_wide() { 2 } else { 1 },
-                    gap: Some("sm".to_string()),
-                    min_col_px: None,
-                    children: cards,
-                }
-            };
+        }
+    } else {
+        // MOCK-006 v3 strict section order: 확인 필요 -> 방금 끝남 · 확인 전 -> 진행 -> 지난 이슈
+        let mut att_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "att").collect();
+        let mut new_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "new").collect();
+        let mut run_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "run").collect();
+        let mut past_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "past").collect();
 
-            if sort == "proj" {
-                let groups = build_proj_groups(&shown, &cmp_enriched);
-                let nodes: Vec<UiNode> = groups
+        att_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
+        new_list.sort_by(|a, b| {
+            ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
+                .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
+        });
+        run_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
+        past_list.sort_by(|a, b| {
+            ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
+                .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
+        });
+
+        let mut sections: Vec<UiNode> = Vec::new();
+
+        // Section 1: 확인 필요
+        if (fleet == "all" || fleet == "att") && !att_list.is_empty() {
+            let mut items = vec![keyed_text(
+                "m6_sh:att",
+                format!("확인 필요 {}", att_list.len()),
+                Some(Tone::Bad),
+            )];
+            for e in &att_list {
+                items.push(render_m6_att_card(
+                    ctx,
+                    e.iss,
+                    alerts_by_issue.get(&e.iss.id),
+                    all_questions,
+                    &all_agents,
+                    stale_sec,
+                    &density,
+                ));
+            }
+            sections.push(UiNode::Stack {
+                key: Some("m6_grp:att".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: items,
+            });
+        }
+
+        // Section 2: 방금 끝남 · 확인 전
+        if (fleet == "all" || fleet == "new") && !new_list.is_empty() {
+            let mut items = vec![keyed_text(
+                "m6_sh:new",
+                format!("방금 끝남 · 확인 전 {}", new_list.len()),
+                Some(Tone::Ok),
+            )];
+            for e in &new_list {
+                items.push(render_m6_new_done_card(ctx, e.iss));
+            }
+            sections.push(UiNode::Stack {
+                key: Some("m6_grp:new".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: items,
+            });
+        }
+
+        // Section 3: 진행 (grouped by project when sort is urg/proj)
+        if (fleet == "all" || fleet == "run") && !run_list.is_empty() {
+            let mut items = vec![keyed_text(
+                "m6_sh:run",
+                format!("진행 {}", run_list.len()),
+                Some(Tone::Warn),
+            )];
+            if sort == "urg" || sort == "proj" {
+                let mut by_proj: BTreeMap<String, Vec<&Enriched<'_>>> = BTreeMap::new();
+                for e in &run_list {
+                    by_proj.entry(e.meta.project.clone()).or_default().push(e);
+                }
+                let mut p_groups: Vec<(String, Vec<&Enriched<'_>>, i64)> = by_proj
                     .into_iter()
-                    .map(|(p, list, _, _)| {
-                        let sec_key = format!("sec:p:{p}");
-                        let op = ctx.bool_val(&sec_key, true);
-                        let att_n = list.iter().filter(|x| x.bk == "att").count();
-                        let cards = if op {
-                            vec![wrap_cards(
-                                list.iter()
-                                    .map(|x| {
-                                        render_issue_card(
-                                            ctx,
-                                            x.iss,
-                                            &x.meta,
-                                            alerts_by_issue.get(&x.iss.id),
-                                            open_questions,
-                                            &all_agents,
-                                            stale_sec,
-                                            &p,
-                                            &density,
-                                        )
-                                    })
-                                    .collect(),
-                            )]
-                        } else {
-                            vec![]
-                        };
-                        let mut hextra = vec![];
-                        if att_n > 0 {
-                            hextra.push(keyed_badge(
-                                "ix_gc",
-                                format!("확인 필요 {att_n}"),
-                                Some(Tone::Bad),
-                                false,
-                            ));
-                        }
-                        UiNode::Collapsible {
-                            key: Some(sec_key.clone()),
-                            title: p.clone(),
-                            subtitle: None,
-                            open: op,
-                            tone: None,
-                            badge: Some(format!("{}건", list.len())),
-                            badge_tone: None,
-                            color: Some(proj_color(&p).to_string()),
-                            header_extra: hextra,
-                            summary: vec![],
-                            on_toggle: act_set(&sec_key, json!(!op)),
-                            children: cards,
-                        }
+                    .map(|(p, list)| {
+                        let max_upd = list
+                            .iter()
+                            .map(|x| ts_ms(Some(x.iss.updated.as_str())))
+                            .max()
+                            .unwrap_or(0);
+                        (p, list, max_upd)
                     })
                     .collect();
-                UiNode::Stack {
-                    key: Some("ix_list".to_string()),
-                    dir: "v".to_string(),
-                    gap: Some("md".to_string()),
-                    wrap: false,
-                    align: None,
-                    justify: None,
-                    pad: None,
-                    tone: None,
-                    indent: None,
-                    children: nodes,
-                }
-            } else if sort == "attn" {
-                let mut nodes = Vec::new();
-                for &(k, lb, tone) in SECS {
-                    let mut items: Vec<&Enriched<'_>> =
-                        shown.iter().copied().filter(|x| x.bk == k).collect();
-                    if items.is_empty() {
-                        continue;
+                p_groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+                for (p, list, _) in p_groups {
+                    items.push(keyed_text("m6_proj", p, Some(Tone::Muted)));
+                    for e in list {
+                        items.push(render_m6_run_card(
+                            ctx,
+                            e.iss,
+                            alerts_by_issue.get(&e.iss.id),
+                            all_questions,
+                            &all_agents,
+                            stale_sec,
+                            &density,
+                        ));
                     }
-                    items.sort_by(|a, b| cmp_enriched("attn", a, b));
-                    let sec_key = format!("sec:s:{k}");
-                    let op = ctx.bool_val(&sec_key, true);
-                    let cards = if op {
-                        vec![wrap_cards(
-                            items
-                                .iter()
-                                .map(|x| {
-                                    render_issue_card(
-                                        ctx,
-                                        x.iss,
-                                        &x.meta,
-                                        alerts_by_issue.get(&x.iss.id),
-                                        open_questions,
-                                        &all_agents,
-                                        stale_sec,
-                                        "",
-                                        &density,
-                                    )
-                                })
-                                .collect(),
-                        )]
-                    } else {
-                        vec![]
-                    };
-                    nodes.push(UiNode::Collapsible {
-                        key: Some(sec_key.clone()),
-                        title: lb.to_string(),
-                        subtitle: if k == "att" {
-                            Some("오류 · 정체 · 답 필요".to_string())
-                        } else if k == "done" {
-                            Some("최근 24시간".to_string())
-                        } else {
-                            None
-                        },
-                        open: op,
-                        tone: Some(tone),
-                        badge: Some(format!("{}건", items.len())),
-                        badge_tone: Some(tone),
-                        color: None,
-                        header_extra: vec![],
-                        summary: vec![],
-                        on_toggle: act_set(&sec_key, json!(!op)),
-                        children: cards,
-                    });
-                }
-                UiNode::Stack {
-                    key: Some("ix_list".to_string()),
-                    dir: "v".to_string(),
-                    gap: Some("md".to_string()),
-                    wrap: false,
-                    align: None,
-                    justify: None,
-                    pad: None,
-                    tone: None,
-                    indent: None,
-                    children: nodes,
                 }
             } else {
-                let mut sorted = shown.clone();
-                sorted.sort_by(|a, b| cmp_enriched(&sort, a, b));
-                wrap_cards(
-                    sorted
-                        .iter()
-                        .map(|x| {
-                            render_issue_card(
-                                ctx,
-                                x.iss,
-                                &x.meta,
-                                alerts_by_issue.get(&x.iss.id),
-                                open_questions,
-                                &all_agents,
-                                stale_sec,
-                                "",
-                                &density,
-                            )
-                        })
-                        .collect(),
+                for e in &run_list {
+                    items.push(render_m6_run_card(
+                        ctx,
+                        e.iss,
+                        alerts_by_issue.get(&e.iss.id),
+                        all_questions,
+                        &all_agents,
+                        stale_sec,
+                        &density,
+                    ));
+                }
+            }
+            sections.push(UiNode::Stack {
+                key: Some("m6_grp:run".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: items,
+            });
+        }
+
+        // Section 4: 지난 이슈 (only when toggled on or search matches past)
+        if fleet == "all" && (show_past || !q_low.is_empty()) && !past_list.is_empty() {
+            let mut items = vec![keyed_text(
+                "m6_sh:past",
+                format!("지난 이슈 {}", past_list.len()),
+                Some(Tone::Muted),
+            )];
+            for e in past_list.iter().take(40) {
+                items.push(render_m6_past_card(
+                    ctx,
+                    e.iss,
+                    alerts_by_issue.get(&e.iss.id),
+                    all_questions,
+                    &all_agents,
+                    stale_sec,
+                ));
+            }
+            sections.push(UiNode::Stack {
+                key: Some("m6_grp:past".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: items,
+            });
+        }
+
+        if sections.is_empty() {
+            if !q_low.is_empty() {
+                empty_card(
+                    "조건에 맞는 이슈가 없습니다.",
+                    Some("검색어를 바꾸거나 지워 보세요."),
+                    Some(UiNode::Button {
+                        key: Some("m6_cta:def".to_string()),
+                        label: "검색 지우기".to_string(),
+                        variant: Some("default".to_string()),
+                        size: Some("sm".to_string()),
+                        pressed: false,
+                        disabled: false,
+                        write_gated: false,
+                        badge: None,
+                        tone: None,
+                        action: act_set_many(
+                            &[("issue_fleet", json!("all")), ("issue_q", json!(""))],
+                            None,
+                        ),
+                    }),
                 )
+            } else if fleet == "att" {
+                empty_card(
+                    "확인할 이슈가 없습니다.",
+                    Some("오류 · 정체 · 답 필요가 생기면 여기에 바로 뜹니다."),
+                    Some(UiNode::Button {
+                        key: Some("m6_cta:def".to_string()),
+                        label: "전체 보기".to_string(),
+                        variant: Some("default".to_string()),
+                        size: Some("sm".to_string()),
+                        pressed: false,
+                        disabled: false,
+                        write_gated: false,
+                        badge: None,
+                        tone: None,
+                        action: act_set("issue_fleet", json!("all")),
+                    }),
+                )
+            } else {
+                empty_card("진행 중인 이슈가 없습니다.", None, None)
+            }
+        } else {
+            UiNode::Stack {
+                key: Some("m6_list".to_string()),
+                dir: "v".to_string(),
+                gap: Some("sm".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: sections,
             }
         }
     };
 
-    let mut panel_children = vec![row1, row2];
-    if !query.trim().is_empty() {
-        panel_children.push(keyed_text(
-            "ox_hint",
-            format!("검색 “{}” — 이슈 {}개", query.trim(), vis.len()),
-            Some(Tone::Muted),
-        ));
-    }
     panel_children.push(content_node);
 
-    Ok(UiNode::Stack {
+    UiNode::Stack {
         key: Some("panel_issues".to_string()),
         dir: "v".to_string(),
         gap: Some("sm".to_string()),
@@ -2650,5 +2804,5 @@ pub(crate) async fn build_issues_tab(
         tone: None,
         indent: None,
         children: panel_children,
-    })
+    }
 }

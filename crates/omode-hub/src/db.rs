@@ -27,7 +27,8 @@ use crate::hooks::{
 };
 
 const ISSUE_KNOWN: &[&str] = &[
-    "id", "title", "status", "by", "created", "updated", "closed", "allDone", "todos",
+    "id", "title", "status", "by", "created", "updated", "closed", "acked_at", "ackedAt",
+    "allDone", "todos",
 ];
 const TODO_KNOWN: &[&str] = &[
     "n",
@@ -686,19 +687,22 @@ impl HubDb {
         let status = val_str(obj, "status").unwrap_or_else(|| "open".into());
         let closed = val_str(obj, "closed")
             .or_else(|| (!preserve_created && status == "closed").then(|| fallback_ts.map(str::to_string)).flatten());
+        let acked = val_str(obj, "acked_at").or_else(|| val_str(obj, "ackedAt"));
         let sql = if preserve_created {
-            "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at, closed_at, all_done, extra_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at, closed_at, acked_at, all_done, extra_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title, status = excluded.status, by_agent = excluded.by_agent,
                created_at = excluded.created_at, updated_at = excluded.updated_at,
-               closed_at = excluded.closed_at, all_done = excluded.all_done, extra_json = excluded.extra_json"
+               closed_at = excluded.closed_at, acked_at = COALESCE(excluded.acked_at, issues.acked_at),
+               all_done = excluded.all_done, extra_json = excluded.extra_json"
         } else {
-            "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at, closed_at, all_done, extra_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO issues (id, title, status, by_agent, created_at, updated_at, closed_at, acked_at, all_done, extra_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title, status = excluded.status, by_agent = excluded.by_agent,
                updated_at = excluded.updated_at, closed_at = excluded.closed_at,
+               acked_at = CASE WHEN excluded.status != 'closed' THEN NULL ELSE COALESCE(excluded.acked_at, issues.acked_at) END,
                all_done = excluded.all_done, extra_json = excluded.extra_json"
         };
         sqlx::query(sql)
@@ -709,6 +713,7 @@ impl HubDb {
             .bind(&created)
             .bind(&updated)
             .bind(&closed)
+            .bind(&acked)
             .bind(val_bool_i64(obj, "allDone"))
             .bind(pick_extra(obj, ISSUE_KNOWN))
             .execute(&mut **tx)
@@ -1055,6 +1060,7 @@ impl HubDb {
             created: r.get("created_at"),
             updated: r.get("updated_at"),
             closed: r.get("closed_at"),
+            acked_at: r.get("acked_at"),
             all_done: r.get::<Option<i64>, _>("all_done").map(|v| v != 0),
             todos,
             extra: parse_extra_map(r.get("extra_json")),
@@ -1079,14 +1085,14 @@ impl HubDb {
         let has_open = states.iter().any(|(s,)| s != "done");
         let ts = now_iso();
         if !has_open && status == "open" {
-            sqlx::query("UPDATE issues SET status = 'closed', closed_at = ?, all_done = NULL, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE issues SET status = 'closed', closed_at = ?, acked_at = NULL, all_done = NULL, updated_at = ? WHERE id = ?")
                 .bind(&ts)
                 .bind(&ts)
                 .bind(issue_id)
                 .execute(&mut **tx)
                 .await?;
         } else if has_open && status == "closed" {
-            sqlx::query("UPDATE issues SET status = 'open', closed_at = NULL, all_done = NULL, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE issues SET status = 'open', closed_at = NULL, acked_at = NULL, all_done = NULL, updated_at = ? WHERE id = ?")
                 .bind(&ts)
                 .bind(issue_id)
                 .execute(&mut **tx)
@@ -1244,13 +1250,21 @@ impl HubDb {
         } else {
             existing.get("closed_at")
         };
+        let next_acked: Option<String> = if next_status == "closed" && old_status != "closed" {
+            patch.acked_at.clone()
+        } else if next_status == "open" {
+            None
+        } else {
+            patch.acked_at.clone().or_else(|| existing.get("acked_at"))
+        };
 
-        sqlx::query("UPDATE issues SET title = ?, status = ?, by_agent = ?, updated_at = ?, closed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE issues SET title = ?, status = ?, by_agent = ?, updated_at = ?, closed_at = ?, acked_at = ? WHERE id = ?")
             .bind(&next_title)
             .bind(&next_status)
             .bind(&next_by)
             .bind(&ts)
             .bind(&next_closed)
+            .bind(&next_acked)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -1264,6 +1278,43 @@ impl HubDb {
         let ev = Self::log_event_tx(&mut tx, "issue.update", Some("issue"), Some(&id.to_string()), patch.by.as_deref(), serde_json::to_value(&patch).ok()).await?;
         tx.commit().await?;
         self.publish_event(ev);
+        self.get_issue(&id.to_string())
+            .await?
+            .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))
+    }
+
+    pub async fn ack_issue(&self, raw_id: &str, actor: Option<&str>) -> Result<Issue, HubError> {
+        let id = parse_i64_id(raw_id, '#', "invalid_issue_id")?;
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query("SELECT id, acked_at FROM issues WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))?;
+        let already_acked = existing
+            .get::<Option<String>, _>("acked_at")
+            .filter(|s| !s.trim().is_empty());
+        if already_acked.is_none() {
+            let ts = now_iso();
+            sqlx::query("UPDATE issues SET acked_at = ? WHERE id = ?")
+                .bind(&ts)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            let ev = Self::log_event_tx(
+                &mut tx,
+                "issue.ack",
+                Some("issue"),
+                Some(&id.to_string()),
+                actor,
+                Some(json!({ "acked_at": ts })),
+            )
+            .await?;
+            tx.commit().await?;
+            self.publish_event(ev);
+        } else {
+            tx.rollback().await?;
+        }
         self.get_issue(&id.to_string())
             .await?
             .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))
@@ -4539,6 +4590,7 @@ impl HubDb {
                 created: issue.created,
                 updated: issue.updated,
                 closed: issue.closed,
+                acked_at: issue.acked_at,
                 working_count,
                 remaining_count,
                 done_count,

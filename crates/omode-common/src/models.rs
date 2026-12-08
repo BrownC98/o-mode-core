@@ -371,6 +371,13 @@ pub struct Issue {
     pub updated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<String>,
+    #[serde(
+        rename = "acked_at",
+        alias = "ackedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub acked_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_done: Option<bool>,
     #[serde(default)]
@@ -405,6 +412,8 @@ pub struct CreateIssueRequest {
     pub updated: Option<String>,
     #[serde(default)]
     pub closed: Option<String>,
+    #[serde(rename = "acked_at", alias = "ackedAt", default)]
+    pub acked_at: Option<String>,
     #[serde(default)]
     pub all_done: Option<bool>,
     #[serde(default)]
@@ -423,6 +432,8 @@ pub struct UpdateIssueRequest {
     pub by: Option<String>,
     #[serde(default)]
     pub closed: Option<String>,
+    #[serde(rename = "acked_at", alias = "ackedAt", default)]
+    pub acked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -943,6 +954,13 @@ pub struct IssueTracking {
     pub updated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<String>,
+    #[serde(
+        rename = "acked_at",
+        alias = "ackedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub acked_at: Option<String>,
     pub working_count: usize,
     pub remaining_count: usize,
     pub done_count: usize,

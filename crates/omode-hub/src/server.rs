@@ -1468,6 +1468,14 @@ async fn update_issue(
     Ok(Json(serde_json::to_value(issue).map_err(HubError::Json)?))
 }
 
+async fn ack_issue(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    let issue = state.db.ack_issue(&id, Some("api")).await?;
+    Ok(Json(serde_json::to_value(issue).map_err(HubError::Json)?))
+}
+
 async fn add_todo(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1957,6 +1965,7 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
         .route("/api/v1/export/herdr-state", get(export_herdr_state))
         .route("/api/v1/issues", get(list_issues).post(create_issue))
         .route("/api/v1/issues/{id}", get(get_issue).patch(update_issue))
+        .route("/api/v1/issues/{id}/ack", post(ack_issue))
         .route("/api/v1/issues/{id}/todos", post(add_todo))
         .route(
             "/api/v1/issues/{id}/todos/{todo_id}",

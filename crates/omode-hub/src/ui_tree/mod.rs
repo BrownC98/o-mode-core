@@ -316,6 +316,10 @@ pub struct UiTabItem {
     pub badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge_tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_tone: Option<Tone>,
     pub active: bool,
     pub action: UiAction,
 }
@@ -390,10 +394,6 @@ impl UiContext {
 
     pub fn bool_val(&self, key: &str, default: bool) -> bool {
         self.opt_bool(key).unwrap_or(default)
-    }
-
-    pub fn i64_val(&self, key: &str) -> Option<i64> {
-        self.ui_state.get(key).and_then(Value::as_i64)
     }
 }
 
@@ -726,11 +726,10 @@ pub(crate) async fn build_ui_tree(
         auth: auth.clone(),
     };
 
-    let health = state
-        .db
-        .get_health(&state.data_dir, auth.write_auth_required)
-        .await?;
     let cross = state.db.get_cross_view(None, None, None, 30, 50).await?;
+    let tracking_all = state.db.get_tracking(Some("all"), None).await?;
+    let all_questions = state.db.list_questions(None).await?.items;
+    let all_docs = state.db.list_docs().await?.items;
     let last_event_id = state.db.latest_event_id().await?;
 
     let cached_sync = state.ui_cache.read().await.last_sync_report.clone();
@@ -892,24 +891,24 @@ pub(crate) async fn build_ui_tree(
         });
     }
 
-    // Tab counts (compact emits only the 4 dev tabs; wide appends 6 admin/settings tabs)
-    let open_issues_cnt = cross.open_issues.len();
-    let open_qs_cnt = cross.open_questions.len();
-    let total_agents_cnt: usize = cross.agents_by_runtime.values().map(Vec::len).sum();
-    let docs_cnt = health.counts.docs;
+    // Tab badges (MOCK-006 v3): actionable counts only, omit when 0; agents has NO badge.
+    let (att_issues_cnt, new_done_cnt) = issues_tab::count_issue_tab_badges(&tracking_all);
+    let open_qs_cnt = all_questions.iter().filter(|q| q.status == "open").count();
+    let open_docs_cnt = core_tabs::count_open_decision_docs(&all_docs);
 
     let mut badge_map: HashMap<&str, (String, Option<Tone>)> = HashMap::new();
-    if open_issues_cnt > 0 {
-        badge_map.insert("issues", (open_issues_cnt.to_string(), None));
+    let mut dot_map: HashMap<&str, Option<Tone>> = HashMap::new();
+    if att_issues_cnt > 0 {
+        badge_map.insert("issues", (att_issues_cnt.to_string(), Some(Tone::Bad)));
+    }
+    if new_done_cnt > 0 {
+        dot_map.insert("issues", Some(Tone::Ok));
     }
     if open_qs_cnt > 0 {
-        badge_map.insert("questions", (open_qs_cnt.to_string(), Some(Tone::Warn)));
+        badge_map.insert("questions", (open_qs_cnt.to_string(), Some(Tone::Bad)));
     }
-    if total_agents_cnt > 0 {
-        badge_map.insert("agents", (total_agents_cnt.to_string(), None));
-    }
-    if docs_cnt > 0 {
-        badge_map.insert("docs", (docs_cnt.to_string(), None));
+    if open_docs_cnt > 0 {
+        badge_map.insert("docs", (open_docs_cnt.to_string(), Some(Tone::Warn)));
     }
 
     let mut tab_groups: Vec<(&str, &[(&str, &str)])> = vec![("core", CORE_TABS)];
@@ -947,12 +946,18 @@ pub(crate) async fn build_ui_tree(
                 .cloned()
                 .map(|(t, tone)| (Some(t), tone))
                 .unwrap_or((None, None));
+            let (has_dot, dot_tone) = match dot_map.get(id) {
+                Some(t) => (true, *t),
+                None => (false, None),
+            };
             tabs.push(UiTabItem {
                 id: id.to_string(),
                 label: label.to_string(),
                 group: group.to_string(),
                 badge: b_txt,
                 badge_tone: b_tone,
+                dot: has_dot,
+                dot_tone,
                 active: id == ctx.tab,
                 action: act_set("tab", json!(id)),
             });
@@ -960,10 +965,10 @@ pub(crate) async fn build_ui_tree(
     }
 
     let body = match ctx.tab.as_str() {
-        "issues" => issues_tab::build_issues_tab(state, &ctx, &cross).await?,
-        "questions" => core_tabs::build_questions_tab(state, &ctx).await?,
-        "agents" => core_tabs::build_agents_tab(&ctx, &cross),
-        "docs" => core_tabs::build_docs_tab(state, &ctx).await?,
+        "issues" => issues_tab::build_issues_tab(&ctx, &cross, &tracking_all, &all_questions),
+        "questions" => core_tabs::build_questions_tab(&ctx, &all_questions),
+        "agents" => core_tabs::build_agents_tab(&ctx, &cross, &tracking_all, &all_questions),
+        "docs" => core_tabs::build_docs_tab(&ctx, &all_docs, &all_questions, &tracking_all),
         "events" => core_tabs::build_events_tab(state, &ctx).await?,
         "roles" => settings_tabs::build_roles_tab(state, &ctx)?,
         "baton" => settings_tabs::build_baton_tab(state, &ctx).await?,
@@ -975,7 +980,7 @@ pub(crate) async fn build_ui_tree(
             cached_sync.as_ref(),
         )?,
         "security" => settings_tabs::build_security_tab(state, &ctx).await?,
-        _ => issues_tab::build_issues_tab(state, &ctx, &cross).await?,
+        _ => issues_tab::build_issues_tab(&ctx, &cross, &tracking_all, &all_questions),
     };
 
     Ok(UiTreeResponse {
