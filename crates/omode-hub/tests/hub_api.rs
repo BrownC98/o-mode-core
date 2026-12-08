@@ -317,6 +317,341 @@ async fn hub_api_bearer_token_auth_keeps_health_open() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(issues["items"].as_array().unwrap().len(), 0);
+
+    // Stage 3 routes also require Bearer token
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/status", None),
+        (Method::GET, "/api/v1/cross-view", None),
+        (Method::GET, "/api/v1/agents/resolve?uri=herdr%3A%2F%2Ft1", None),
+        (
+            Method::POST,
+            "/api/v1/handoff",
+            Some(json!({ "from_uri": "herdr://t1", "to_uri": "paseo://wsl/a1" })),
+        ),
+    ] {
+        let (st, _) = send_json(&app, method.clone(), path, None, body.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "expected 401 for {path}");
+        let (st_ok, _) = send_json(&app, method, path, Some("test-hub-secret"), body).await;
+        assert!(st_ok.is_success(), "expected 2xx with token for {path}, got {st_ok}");
+    }
+}
+
+#[tokio::test]
+async fn hub_api_stage3_status_cross_view_resolve_and_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect(tmp.path().join("stage3.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: None,
+        policy_dir: repo_policy_dir(),
+    });
+
+    // Register agents across all 4 URI schemes (including uppercase scheme canonicalization)
+    for payload in [
+        json!({
+            "uri": "HERDR://wsl/t12",
+            "role": "lead",
+            "program": "grok",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "status": "active",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "paseo://wsl/a1",
+            "role": "worker-mid",
+            "program": "codex",
+            "status": "active",
+            "parent_uri": "herdr://wsl/t12",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "paseo://win/a2",
+            "role": "worker-easy",
+            "program": "omp",
+            "status": "idle",
+            "project": "o-mode-core"
+        }),
+        json!({
+            "uri": "loom://node-1/n7",
+            "role": "planner",
+            "program": "grok",
+            "status": "active"
+        }),
+        json!({
+            "uri": "orca://ws/wt-1",
+            "role": "reviewer",
+            "program": "codex",
+            "status": "active"
+        }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", None, Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Create issues, todos (including legacy bare Herdr address + cross-runtime URIs), questions, docs
+    let (st, i1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({ "title": "Cross-runtime stage 3", "by": "herdr://wsl/t12" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid1 = i1["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid1}/todos"),
+        None,
+        Some(json!({ "text": "Legacy Herdr task", "agent": "wsl/t12", "state": "doing" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid1}/todos"),
+        None,
+        Some(json!({ "text": "Paseo adapter task", "agent": "paseo://wsl/a1", "state": "todo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, i2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        None,
+        Some(json!({ "title": "Orca review", "by": "orca://ws/wt-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let iid2 = i2["id"].as_i64().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{iid2}/todos"),
+        None,
+        Some(json!({ "text": "Review PR", "agent": "orca://ws/wt-1", "state": "doing" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Open questions
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        None,
+        Some(json!({ "from": "paseo://wsl/a1", "text": "Ship URI helpers?", "issue": iid1, "todo": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        None,
+        Some(json!({ "from": "wsl/t12", "text": "Legacy question?", "issue": iid1, "todo": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // One open doc + one approved doc
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs",
+        None,
+        Some(json!({ "path": "docs/DEC-004.html", "id": "DEC-004", "kind": "decision", "state": "approved", "owner": "herdr://wsl/t12" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs",
+        None,
+        Some(json!({ "path": "docs/MOCK-003.html", "id": "MOCK-003", "kind": "mockup", "state": "open", "owner": "paseo://wsl/a1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. GET /api/v1/status
+    let (st, status_val) = send_json(&app, Method::GET, "/api/v1/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_val["ok"], true);
+    assert_eq!(status_val["journal_mode"], "wal");
+    assert_eq!(status_val["open"]["issues"], 2);
+    assert_eq!(status_val["open"]["todos"], 3);
+    assert_eq!(status_val["open"]["questions"], 2);
+    assert_eq!(status_val["open"]["docs"], 1);
+    assert_eq!(status_val["runtimes"]["herdr"]["total"], 1);
+    assert_eq!(status_val["runtimes"]["herdr"]["active"], 1);
+    assert_eq!(status_val["runtimes"]["paseo"]["total"], 2);
+    assert_eq!(status_val["runtimes"]["paseo"]["active"], 1);
+    assert_eq!(status_val["runtimes"]["loom"]["total"], 1);
+    assert_eq!(status_val["runtimes"]["loom"]["active"], 1);
+    assert_eq!(status_val["runtimes"]["orca"]["total"], 1);
+    assert_eq!(status_val["runtimes"]["orca"]["active"], 1);
+
+    // 2. GET /api/v1/cross-view (unfiltered + filtered + invalid)
+    let (st, cv_all) = send_json(&app, Method::GET, "/api/v1/cross-view", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cv_all["agents_by_runtime"]["herdr"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_all["agents_by_runtime"]["paseo"].as_array().unwrap().len(), 2);
+    assert_eq!(cv_all["agents_by_runtime"]["loom"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_all["agents_by_runtime"]["orca"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_all["open_issues"].as_array().unwrap().len(), 2);
+    assert_eq!(cv_all["open_questions"].as_array().unwrap().len(), 2);
+    assert_eq!(cv_all["recent_docs"].as_array().unwrap().len(), 2);
+    assert!(!cv_all["recent_events"].as_array().unwrap().is_empty());
+
+    let (st, cv_paseo) =
+        send_json(&app, Method::GET, "/api/v1/cross-view?runtime=paseo", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cv_paseo["runtime"], "paseo");
+    assert_eq!(cv_paseo["agents_by_runtime"].as_object().unwrap().len(), 1);
+    assert_eq!(cv_paseo["agents_by_runtime"]["paseo"].as_array().unwrap().len(), 2);
+    assert_eq!(cv_paseo["open_issues"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_paseo["open_issues"][0]["id"], iid1);
+    assert_eq!(cv_paseo["recent_docs"].as_array().unwrap().len(), 1);
+    assert_eq!(cv_paseo["recent_docs"][0]["id"], "MOCK-003");
+
+    let (st, cv_bad) =
+        send_json(&app, Method::GET, "/api/v1/cross-view?runtime=unknown", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(cv_bad["error"], "invalid_runtime");
+
+    // 3. GET /api/v1/agents/resolve
+    let (st, res_herdr) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents/resolve?uri=herdr%3A%2F%2Fwsl%2Ft12",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_herdr["registered"], true);
+    assert_eq!(res_herdr["parsed"]["runtime"], "herdr");
+    assert_eq!(res_herdr["parsed"]["scope"], "wsl");
+    assert_eq!(res_herdr["parsed"]["target"], "t12");
+    assert_eq!(res_herdr["agent"]["model"], "gemini-4-neon");
+    assert_eq!(res_herdr["assigned_todos"].as_array().unwrap().len(), 1);
+    assert_eq!(res_herdr["open_questions"].as_array().unwrap().len(), 1);
+
+    let (st, res_unreg) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents/resolve?uri=loom%3A%2F%2Fn99",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_unreg["registered"], false);
+    assert!(res_unreg["agent"].is_null());
+
+    let (st, res_missing) =
+        send_json(&app, Method::GET, "/api/v1/agents/resolve", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(res_missing["error"], "missing_uri");
+
+    let (st, res_invalid) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents/resolve?uri=http%3A%2F%2Fexample.com",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(res_invalid["error"], "invalid_runtime_uri");
+
+    // 4. POST /api/v1/handoff (cross-runtime with todo reassignment)
+    let (st, ho) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/handoff",
+        None,
+        Some(json!({
+            "from_uri": "paseo://wsl/a1",
+            "to_uri": "orca://ws/wt-1",
+            "issue_id": iid1,
+            "todo_id": 2,
+            "note": "Move implementation to Orca worktree"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ho["ok"], true);
+    assert_eq!(ho["cross_runtime"], true);
+    assert_eq!(ho["todo_reassigned"], true);
+    assert_eq!(ho["todo"]["agent"], "orca://ws/wt-1");
+    assert_eq!(ho["todo"]["from"], "paseo://wsl/a1");
+    assert_eq!(ho["note"], "Move implementation to Orca worktree");
+
+    // Verify reassigned todo now resolves under orca://ws/wt-1 (2 todos across 2 issues)
+    let (st, res_orca) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/agents/resolve?uri=orca%3A%2F%2Fws%2Fwt-1",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_orca["assigned_todos"].as_array().unwrap().len(), 2);
+
+    // Verify agent.handoff event recorded in events table
+    let (st, ho_events) =
+        send_json(&app, Method::GET, "/api/v1/events?kind=agent.handoff", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ho_events["items"].as_array().unwrap().len(), 1);
+    assert_eq!(ho_events["items"][0]["actor"], "paseo://wsl/a1");
+    assert_eq!(ho_events["items"][0]["payload"]["to_uri"], "orca://ws/wt-1");
+
+    // Handoff error validations
+    let (st, bad_ho) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/handoff",
+        None,
+        Some(json!({ "from_uri": "bad://x", "to_uri": "orca://ws/wt-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_ho["error"], "invalid_runtime_uri");
+
+    let (st, missing_issue) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/handoff",
+        None,
+        Some(json!({ "from_uri": "herdr://wsl/t12", "to_uri": "loom://node-1/n7", "todo_id": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_issue["error"], "invalid_handoff_target");
+
+    let (st, missing_todo) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/handoff",
+        None,
+        Some(json!({ "from_uri": "herdr://wsl/t12", "to_uri": "loom://node-1/n7", "issue_id": iid1, "todo_id": 99 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(missing_todo["error"], "todo_not_found");
 }
 
 #[tokio::test]

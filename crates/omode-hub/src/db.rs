@@ -1,13 +1,15 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use omode_common::{
-    BatonEntry, CreateIssueRequest, Doc, DocAnswer, DocDetail, DocsList, EventRecord,
-    HealthResponse, HerdrStateSnapshot, ImportResponse, ImportStats, InquiriesList, InquirySeen,
-    Issue, IssuesList, Question, QuestionsList, RuntimeAgent, TableCounts, Todo, TodoInput,
-    TodoWithIssue, UpdateIssueRequest, UpsertAgentRequest, normalize_doc_path, now_iso,
-    parse_runtime_uri,
+    AgentResolveResponse, AgentTodoSummary, BatonEntry, CreateIssueRequest, CrossViewIssue,
+    CrossViewResponse, Doc, DocAnswer, DocDetail, DocsList, EventRecord, HandoffRequest,
+    HandoffResponse, HealthResponse, HerdrStateSnapshot, HubStatusResponse, ImportResponse,
+    ImportStats, InquiriesList, InquirySeen, Issue, IssuesList, OpenCounts, Question,
+    QuestionsList, RuntimeAgent, RuntimeAgentStats, SUPPORTED_RUNTIMES, TableCounts, Todo,
+    TodoInput, TodoWithIssue, UpdateIssueRequest, UpsertAgentRequest, normalize_doc_path,
+    normalize_runtime, now_iso, parse_runtime_uri,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -283,8 +285,8 @@ impl HubDb {
         entity_id: Option<&str>,
         actor: Option<&str>,
         payload: Option<Value>,
-    ) -> Result<(), HubError> {
-        sqlx::query(
+    ) -> Result<i64, HubError> {
+        let res = sqlx::query(
             "INSERT INTO events (kind, entity_type, entity_id, actor, payload_json, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -296,7 +298,7 @@ impl HubDb {
         .bind(now_iso())
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(res.last_insert_rowid())
     }
 
     async fn next_id_tx(tx: &mut Transaction<'_, Sqlite>, table: &str, meta_key: &str) -> Result<i64, HubError> {
@@ -1571,17 +1573,25 @@ impl HubDb {
         let parsed = parse_runtime_uri(&input.uri)
             .map_err(|e| HubError::bad_request("invalid_runtime_uri", e.to_string()))?;
         if let Some(ref rt) = input.runtime
-            && rt != &parsed.runtime
+            && rt.trim().to_ascii_lowercase() != parsed.runtime
         {
             return Err(HubError::bad_request(
                 "runtime_mismatch",
                 format!("URI scheme {}:// does not match runtime {rt}", parsed.runtime),
             ));
         }
-        if let Some(ref parent) = input.parent_uri {
-            parse_runtime_uri(parent)
-                .map_err(|e| HubError::bad_request("invalid_runtime_uri", e.to_string()))?;
-        }
+        let canonical_parent = match input.parent_uri.as_deref() {
+            Some(parent) => Some(
+                parse_runtime_uri(parent)
+                    .map_err(|e| HubError::bad_request("invalid_runtime_uri", e.to_string()))?
+                    .uri,
+            ),
+            None => None,
+        };
+        let address = input
+            .address
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let ts = now_iso();
         let mut tx = self.begin_write().await?;
         let existing = sqlx::query("SELECT * FROM runtime_agents WHERE uri = ?")
@@ -1591,7 +1601,9 @@ impl HubDb {
             .as_ref()
             .map(Self::row_to_agent);
 
-        let address = input.address.or_else(|| existing.as_ref().and_then(|e| e.address.clone()));
+        let address = address
+            .or_else(|| existing.as_ref().and_then(|e| e.address.clone()))
+            .or_else(|| Some(parsed.address.clone()));
         let role = input.role.or_else(|| existing.as_ref().and_then(|e| e.role.clone()));
         let program = input.program.or_else(|| existing.as_ref().and_then(|e| e.program.clone()));
         let model = input.model.or_else(|| existing.as_ref().and_then(|e| e.model.clone()));
@@ -1600,7 +1612,8 @@ impl HubDb {
             .status
             .or_else(|| existing.as_ref().and_then(|e| e.status.clone()))
             .unwrap_or_else(|| "active".into());
-        let parent_uri = input.parent_uri.or_else(|| existing.as_ref().and_then(|e| e.parent_uri.clone()));
+        let parent_uri = canonical_parent
+            .or_else(|| existing.as_ref().and_then(|e| e.parent_uri.clone()));
         let project = input.project.or_else(|| existing.as_ref().and_then(|e| e.project.clone()));
         let meta = input.meta.or_else(|| existing.as_ref().and_then(|e| e.meta.clone()));
         let seen_at = input.seen_at.unwrap_or_else(|| ts.clone());
@@ -1650,14 +1663,471 @@ impl HubDb {
     }
 
     pub async fn delete_agent(&self, uri: &str) -> Result<Value, HubError> {
-        let key = uri.trim();
+        let key = parse_runtime_uri(uri)
+            .map(|p| p.uri)
+            .unwrap_or_else(|_| uri.trim().to_string());
         let mut tx = self.begin_write().await?;
-        if sqlx::query("DELETE FROM runtime_agents WHERE uri = ?").bind(key).execute(&mut *tx).await?.rows_affected() == 0 {
+        if sqlx::query("DELETE FROM runtime_agents WHERE uri = ?").bind(&key).execute(&mut *tx).await?.rows_affected() == 0 {
             return Err(HubError::not_found("agent_not_found", format!("Runtime agent not found: {key}")));
         }
-        Self::log_event_tx(&mut tx, "agent.delete", Some("agent"), Some(key), None, None).await?;
+        Self::log_event_tx(&mut tx, "agent.delete", Some("agent"), Some(&key), None, None).await?;
         tx.commit().await?;
         Ok(json!({ "deleted": true, "uri": key }))
+    }
+
+    // ---------- Stage 3: Status, Cross-Runtime View, Agent Resolution & Handoff ----------
+
+    pub async fn get_status(&self, auth_required: bool) -> Result<HubStatusResponse, HubError> {
+        let (ok_val,): (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
+        let (journal,): (String,) = sqlx::query_as("PRAGMA journal_mode").fetch_one(&self.pool).await?;
+        let (schema_version,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let counts = self.get_counts().await?;
+
+        let open_row = sqlx::query(
+            "SELECT
+                (SELECT COUNT(*) FROM issues WHERE status = 'open') AS open_issues,
+                (SELECT COUNT(*) FROM todos WHERE state != 'done') AS open_todos,
+                (SELECT COUNT(*) FROM questions WHERE status = 'open') AS open_questions,
+                (SELECT COUNT(*) FROM docs
+                 WHERE COALESCE(LOWER(state), 'open') NOT IN (
+                     'closed', 'approved', 'confirmed', 'superseded', 'done', '확정', '승인', '대체됨'
+                 )
+                 OR (open_json IS NOT NULL AND open_json NOT IN ('[]', 'null', ''))
+                ) AS open_docs",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let open = OpenCounts {
+            issues: open_row.get("open_issues"),
+            todos: open_row.get("open_todos"),
+            questions: open_row.get("open_questions"),
+            docs: open_row.get("open_docs"),
+        };
+
+        let mut runtimes: BTreeMap<String, RuntimeAgentStats> = SUPPORTED_RUNTIMES
+            .iter()
+            .map(|rt| ((*rt).to_string(), RuntimeAgentStats::default()))
+            .collect();
+        let rt_rows = sqlx::query(
+            "SELECT runtime,
+                    COUNT(*) AS total,
+                    SUM(CASE
+                        WHEN COALESCE(LOWER(status), 'active') IN ('active', 'running', 'busy', 'working')
+                        THEN 1 ELSE 0
+                    END) AS active
+             FROM runtime_agents
+             GROUP BY runtime",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in rt_rows {
+            let rt: String = r.get("runtime");
+            let total: i64 = r.get("total");
+            let active: i64 = r.get::<Option<i64>, _>("active").unwrap_or(0);
+            runtimes.insert(rt, RuntimeAgentStats { total, active });
+        }
+
+        Ok(HubStatusResponse {
+            ok: ok_val == 1,
+            db: if ok_val == 1 { "ok".into() } else { "error".into() },
+            journal_mode: journal.to_ascii_lowercase(),
+            schema_version,
+            auth_required,
+            counts,
+            open,
+            runtimes,
+            time: now_iso(),
+        })
+    }
+
+    pub async fn resolve_agent(&self, raw_uri: &str) -> Result<AgentResolveResponse, HubError> {
+        let parsed = parse_runtime_uri(raw_uri)
+            .map_err(|e| HubError::bad_request("invalid_runtime_uri", e.to_string()))?;
+        let agent = sqlx::query("SELECT * FROM runtime_agents WHERE uri = ?")
+            .bind(&parsed.uri)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(Self::row_to_agent);
+
+        let legacy_alias: Option<&str> = if parsed.runtime == "herdr" {
+            Some(parsed.address.as_str())
+        } else {
+            None
+        };
+
+        let todo_rows = sqlx::query(
+            "SELECT t.*, i.title AS issue_title, i.status AS issue_status
+             FROM todos t
+             JOIN issues i ON i.id = t.issue_id
+             WHERE t.agent = ?1 OR (?2 IS NOT NULL AND t.agent = ?2)
+             ORDER BY t.issue_id ASC, t.n ASC",
+        )
+        .bind(&parsed.uri)
+        .bind(legacy_alias)
+        .fetch_all(&self.pool)
+        .await?;
+        let assigned_todos = todo_rows
+            .iter()
+            .map(|r| AgentTodoSummary {
+                issue_id: r.get("issue_id"),
+                issue_title: r.get("issue_title"),
+                issue_status: r.get("issue_status"),
+                todo: Self::row_to_todo(r),
+            })
+            .collect();
+
+        let question_rows = sqlx::query(
+            "SELECT * FROM questions
+             WHERE status = 'open'
+               AND (from_agent = ?1 OR (?2 IS NOT NULL AND from_agent = ?2))
+             ORDER BY id ASC",
+        )
+        .bind(&parsed.uri)
+        .bind(legacy_alias)
+        .fetch_all(&self.pool)
+        .await?;
+        let open_questions = question_rows.iter().map(Self::row_to_question).collect();
+
+        Ok(AgentResolveResponse {
+            parsed,
+            registered: agent.is_some(),
+            agent,
+            assigned_todos,
+            open_questions,
+        })
+    }
+
+    fn resolve_ref_uri(raw: &str, addr_to_uri: &HashMap<String, String>) -> Option<(String, String)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(parsed) = parse_runtime_uri(trimmed) {
+            return Some((parsed.uri, parsed.runtime));
+        }
+        addr_to_uri
+            .get(trimmed)
+            .and_then(|uri| parse_runtime_uri(uri).ok())
+            .map(|p| (p.uri, p.runtime))
+    }
+
+    fn event_matches_runtime(
+        ev: &EventRecord,
+        rt: &str,
+        addr_to_uri: &HashMap<String, String>,
+    ) -> bool {
+        if ev
+            .actor
+            .as_deref()
+            .and_then(|a| Self::resolve_ref_uri(a, addr_to_uri))
+            .is_some_and(|(_, r)| r == rt)
+        {
+            return true;
+        }
+        if ev
+            .entity_id
+            .as_deref()
+            .and_then(|id| Self::resolve_ref_uri(id, addr_to_uri))
+            .is_some_and(|(_, r)| r == rt)
+        {
+            return true;
+        }
+        if let Some(obj) = ev.payload.as_ref().and_then(Value::as_object) {
+            for key in ["runtime", "from_runtime", "to_runtime"] {
+                if obj.get(key).and_then(Value::as_str) == Some(rt) {
+                    return true;
+                }
+            }
+            for key in ["from_uri", "to_uri", "agent"] {
+                if obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|s| Self::resolve_ref_uri(s, addr_to_uri))
+                    .is_some_and(|(_, r)| r == rt)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub async fn get_cross_view(
+        &self,
+        runtime: Option<&str>,
+        docs_limit: i64,
+        events_limit: i64,
+    ) -> Result<CrossViewResponse, HubError> {
+        let rt_filter = match runtime.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => Some(
+                normalize_runtime(r)
+                    .map_err(|_| HubError::bad_request("invalid_runtime", format!("Unsupported runtime: {r}")))?,
+            ),
+            None => None,
+        };
+        let safe_docs_limit = docs_limit.clamp(1, 200);
+        let safe_events_limit = events_limit.clamp(1, 200);
+
+        let all_agents = self.list_agents(None, None).await?;
+        let mut addr_to_uri: HashMap<String, String> = HashMap::new();
+        for a in &all_agents {
+            if let Some(ref addr) = a.address {
+                addr_to_uri
+                    .entry(addr.clone())
+                    .and_modify(|existing| {
+                        if a.runtime == "herdr" {
+                            *existing = a.uri.clone();
+                        }
+                    })
+                    .or_insert_with(|| a.uri.clone());
+            }
+        }
+
+        let mut agents_by_runtime: BTreeMap<String, Vec<RuntimeAgent>> = match rt_filter.as_deref() {
+            Some(rt) => {
+                let mut m = BTreeMap::new();
+                m.insert(rt.to_string(), Vec::new());
+                m
+            }
+            None => SUPPORTED_RUNTIMES
+                .iter()
+                .map(|rt| ((*rt).to_string(), Vec::new()))
+                .collect(),
+        };
+        for agent in all_agents {
+            if let Some(ref rt) = rt_filter
+                && &agent.runtime != rt
+            {
+                continue;
+            }
+            agents_by_runtime
+                .entry(agent.runtime.clone())
+                .or_default()
+                .push(agent);
+        }
+
+        let raw_open_issues = self.list_issues(Some("open")).await?.items;
+        let mut open_issues = Vec::new();
+        let mut matched_issue_ids = HashSet::new();
+        for issue in raw_open_issues {
+            let mut uris = BTreeSet::new();
+            let mut runtimes = HashSet::new();
+            if let Some(ref by) = issue.by
+                && let Some((uri, rt)) = Self::resolve_ref_uri(by, &addr_to_uri)
+            {
+                uris.insert(uri);
+                runtimes.insert(rt);
+            }
+            for td in &issue.todos {
+                if let Some(ref ag) = td.agent
+                    && let Some((uri, rt)) = Self::resolve_ref_uri(ag, &addr_to_uri)
+                {
+                    uris.insert(uri);
+                    runtimes.insert(rt);
+                }
+            }
+            if let Some(ref rt) = rt_filter
+                && !runtimes.contains(rt)
+            {
+                continue;
+            }
+            matched_issue_ids.insert(issue.id);
+            open_issues.push(CrossViewIssue {
+                issue,
+                agent_uris: uris.into_iter().collect(),
+            });
+        }
+
+        let all_open_questions = self.list_questions(Some("open")).await?.items;
+        let open_questions = match rt_filter.as_deref() {
+            Some(rt) => all_open_questions
+                .into_iter()
+                .filter(|q| {
+                    q.from
+                        .as_deref()
+                        .and_then(|f| Self::resolve_ref_uri(f, &addr_to_uri))
+                        .is_some_and(|(_, r)| r == rt)
+                        || q.issue.is_some_and(|iid| matched_issue_ids.contains(&iid))
+                })
+                .collect(),
+            None => all_open_questions,
+        };
+
+        let doc_fetch_limit = if rt_filter.is_some() {
+            (safe_docs_limit * 5).clamp(50, 1000)
+        } else {
+            safe_docs_limit
+        };
+        let doc_rows = sqlx::query("SELECT * FROM docs ORDER BY updated_at DESC, path ASC LIMIT ?")
+            .bind(doc_fetch_limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut recent_docs: Vec<Doc> = doc_rows.iter().map(Self::row_to_doc).collect();
+        if let Some(ref rt) = rt_filter {
+            recent_docs.retain(|d| {
+                d.owner
+                    .as_deref()
+                    .and_then(|o| Self::resolve_ref_uri(o, &addr_to_uri))
+                    .is_some_and(|(_, r)| r == *rt)
+                    || d.author
+                        .as_deref()
+                        .and_then(|a| Self::resolve_ref_uri(a, &addr_to_uri))
+                        .is_some_and(|(_, r)| r == *rt)
+            });
+            recent_docs.truncate(safe_docs_limit as usize);
+        }
+
+        let event_fetch_limit = if rt_filter.is_some() {
+            (safe_events_limit * 5).clamp(50, 1000)
+        } else {
+            safe_events_limit
+        };
+        let mut recent_events = self.list_events(event_fetch_limit, None).await?;
+        if let Some(ref rt) = rt_filter {
+            recent_events.retain(|ev| Self::event_matches_runtime(ev, rt, &addr_to_uri));
+            recent_events.truncate(safe_events_limit as usize);
+        }
+
+        Ok(CrossViewResponse {
+            runtime: rt_filter,
+            agents_by_runtime,
+            open_issues,
+            open_questions,
+            recent_docs,
+            recent_events,
+            time: now_iso(),
+        })
+    }
+
+    pub async fn handoff(&self, input: HandoffRequest) -> Result<HandoffResponse, HubError> {
+        let from = parse_runtime_uri(&input.from_uri)
+            .map_err(|e| HubError::bad_request("invalid_runtime_uri", format!("Invalid from_uri: {e}")))?;
+        let to = parse_runtime_uri(&input.to_uri)
+            .map_err(|e| HubError::bad_request("invalid_runtime_uri", format!("Invalid to_uri: {e}")))?;
+        if input.todo_id.is_some() && input.issue_id.is_none() {
+            return Err(HubError::bad_request(
+                "invalid_handoff_target",
+                "issue_id is required when todo_id is specified",
+            ));
+        }
+        if let Some(iid) = input.issue_id
+            && iid <= 0
+        {
+            return Err(HubError::bad_request("invalid_issue_id", format!("Invalid issue_id: {iid}")));
+        }
+        if let Some(tid) = input.todo_id
+            && tid <= 0
+        {
+            return Err(HubError::bad_request("invalid_todo_id", format!("Invalid todo_id: {tid}")));
+        }
+
+        let note = input
+            .note
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cross_runtime = from.runtime != to.runtime;
+        let ts = now_iso();
+
+        let mut tx = self.pool.begin().await?;
+        if let Some(iid) = input.issue_id
+            && sqlx::query_as::<_, (i64,)>("SELECT id FROM issues WHERE id = ?")
+                .bind(iid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+        {
+            return Err(HubError::not_found("issue_not_found", format!("Issue #{iid} not found")));
+        }
+
+        let mut reassigned_todo: Option<TodoWithIssue> = None;
+        if let (Some(iid), Some(tid)) = (input.issue_id, input.todo_id) {
+            if sqlx::query_as::<_, (i64,)>("SELECT n FROM todos WHERE issue_id = ? AND n = ?")
+                .bind(iid)
+                .bind(tid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+            {
+                return Err(HubError::not_found("todo_not_found", format!("Todo #{iid}/{tid} not found")));
+            }
+
+            sqlx::query(
+                "UPDATE todos SET agent = ?, from_agent = ?, updated_at = ? WHERE issue_id = ? AND n = ?",
+            )
+            .bind(&to.uri)
+            .bind(&from.uri)
+            .bind(&ts)
+            .bind(iid)
+            .bind(tid)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
+                .bind(&ts)
+                .bind(iid)
+                .execute(&mut *tx)
+                .await?;
+
+            let row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
+                .bind(iid)
+                .bind(tid)
+                .fetch_one(&mut *tx)
+                .await?;
+            let (status,): (String,) = sqlx::query_as("SELECT status FROM issues WHERE id = ?")
+                .bind(iid)
+                .fetch_one(&mut *tx)
+                .await?;
+            reassigned_todo = Some(TodoWithIssue {
+                issue: iid,
+                status,
+                todo: Self::row_to_todo(&row),
+            });
+        }
+
+        let (entity_type, entity_id) = match (input.issue_id, input.todo_id) {
+            (Some(iid), Some(tid)) => ("todo", format!("{iid}/{tid}")),
+            (Some(iid), None) => ("issue", iid.to_string()),
+            _ => ("agent", to.uri.clone()),
+        };
+
+        let event_id = Self::log_event_tx(
+            &mut tx,
+            "agent.handoff",
+            Some(entity_type),
+            Some(&entity_id),
+            Some(&from.uri),
+            Some(json!({
+                "from_uri": from.uri,
+                "from_runtime": from.runtime,
+                "to_uri": to.uri,
+                "to_runtime": to.runtime,
+                "cross_runtime": cross_runtime,
+                "issue_id": input.issue_id,
+                "todo_id": input.todo_id,
+                "note": note,
+                "todo_reassigned": reassigned_todo.is_some(),
+            })),
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(HandoffResponse {
+            ok: true,
+            event_id,
+            from,
+            to,
+            cross_runtime,
+            issue_id: input.issue_id,
+            todo_id: input.todo_id,
+            note,
+            todo_reassigned: reassigned_todo.is_some(),
+            todo: reassigned_todo,
+            created_at: ts,
+        })
     }
 
     // ---------- Lossless Idempotent Herdr .state Import / Export ----------

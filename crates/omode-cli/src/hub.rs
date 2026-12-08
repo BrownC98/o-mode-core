@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use omode_common::{HerdrStateSnapshot, ImportResponse};
+use omode_common::{
+    AgentResolveResponse, CrossViewResponse, HandoffRequest, HandoffResponse, HerdrStateSnapshot,
+    HubStatusResponse, ImportResponse, RuntimeAgent, UpsertAgentRequest,
+};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -66,6 +69,24 @@ impl HubClient {
 
     pub async fn health(&self) -> Result<Value> {
         self.request(Method::GET, "/api/v1/health", None).await
+    }
+
+    pub async fn status(&self) -> Result<HubStatusResponse> {
+        self.request(Method::GET, "/api/v1/status", None).await
+    }
+
+    pub async fn cross_view(&self, runtime: Option<&str>) -> Result<CrossViewResponse> {
+        let path = match runtime.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => format!("/api/v1/cross-view?runtime={}", pct_encode(r)),
+            None => "/api/v1/cross-view".into(),
+        };
+        self.request(Method::GET, &path, None).await
+    }
+
+    pub async fn handoff(&self, req: &HandoffRequest) -> Result<HandoffResponse> {
+        let body = serde_json::to_value(req)?;
+        self.request(Method::POST, "/api/v1/handoff", Some(&body))
+            .await
     }
 
     pub async fn import_herdr_state(&self, snap: &HerdrStateSnapshot) -> Result<ImportResponse> {
@@ -208,20 +229,15 @@ impl HubClient {
         self.request(Method::GET, &path, None).await
     }
 
-    pub async fn register_agent(
-        &self,
-        uri: &str,
-        role: Option<&str>,
-        program: Option<&str>,
-        status: Option<&str>,
-    ) -> Result<Value> {
-        let body = json!({
-            "uri": uri,
-            "role": role,
-            "program": program,
-            "status": status.unwrap_or("active"),
-        });
+    pub async fn register_agent(&self, req: &UpsertAgentRequest) -> Result<RuntimeAgent> {
+        let body = serde_json::to_value(req)?;
         self.request(Method::POST, "/api/v1/agents", Some(&body))
+            .await
+    }
+
+    pub async fn resolve_agent(&self, uri: &str) -> Result<AgentResolveResponse> {
+        let encoded = pct_encode(uri);
+        self.request(Method::GET, &format!("/api/v1/agents/resolve?uri={encoded}"), None)
             .await
     }
 

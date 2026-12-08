@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use omode_common::{
-    CreateIssueRequest, HerdrStateSnapshot, TodoInput, UpdateIssueRequest, UpsertAgentRequest,
+    CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, TodoInput, UpdateIssueRequest,
+    UpsertAgentRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,6 +116,18 @@ struct AgentQuery {
 struct EventsQuery {
     limit: Option<i64>,
     kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CrossViewQuery {
+    runtime: Option<String>,
+    docs_limit: Option<i64>,
+    events_limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ResolveAgentQuery {
+    uri: Option<String>,
 }
 
 async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
@@ -392,8 +405,57 @@ async fn list_events(
     Ok(Json(json!({ "items": items })))
 }
 
+async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
+    let auth_required = state.token.as_deref().is_some_and(|t| !t.is_empty());
+    let summary = state.db.get_status(auth_required).await?;
+    let code = if summary.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    Ok((code, Json(summary)))
+}
+
+async fn cross_view(
+    State(state): State<AppState>,
+    Query(q): Query<CrossViewQuery>,
+) -> Result<Json<Value>, AppError> {
+    let view = state
+        .db
+        .get_cross_view(
+            q.runtime.as_deref(),
+            q.docs_limit.unwrap_or(20),
+            q.events_limit.unwrap_or(20),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(view).map_err(HubError::Json)?))
+}
+
+async fn resolve_agent(
+    State(state): State<AppState>,
+    Query(q): Query<ResolveAgentQuery>,
+) -> Result<Json<Value>, AppError> {
+    let uri = q
+        .uri
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| HubError::bad_request("missing_uri", "Query param ?uri=... is required"))?;
+    let resolved = state.db.resolve_agent(&uri).await?;
+    Ok(Json(serde_json::to_value(resolved).map_err(HubError::Json)?))
+}
+
+async fn handoff(
+    State(state): State<AppState>,
+    Json(input): Json<HandoffRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let res = state.db.handoff(input).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/api/v1/status", get(status))
+        .route("/api/v1/cross-view", get(cross_view))
+        .route("/api/v1/handoff", post(handoff))
         .route("/api/v1/policy/{name}", get(get_policy))
         .route("/api/v1/import/herdr-state", post(import_herdr_state))
         .route("/api/v1/export/herdr-state", get(export_herdr_state))
@@ -430,6 +492,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/agents",
             get(list_agents).post(upsert_agent).delete(delete_agent_query),
         )
+        .route("/api/v1/agents/resolve", get(resolve_agent))
         .route("/api/v1/agents/{*uri}", delete(delete_agent_path))
         .route("/api/v1/events", get(list_events))
         .route_layer(middleware::from_fn_with_state(state.clone(), bearer_auth));

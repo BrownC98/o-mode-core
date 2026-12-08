@@ -2,9 +2,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use omode_cli::hub::HubClient;
 use omode_cli::migrate::{MigrateMode, run_migrate};
 use omode_cli::public_check::{load_extra_denylist, scan_directory};
 use omode_cli::sync::{SyncMode, run_sync};
+use omode_common::{HandoffRequest, UpsertAgentRequest};
 use omode_hub::{AppState, HubDb, build_router};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -569,4 +571,154 @@ fn repo_passes_public_safety_scan_with_zero_findings() {
         "public-safe findings: {:?}",
         report.findings
     );
+}
+
+#[tokio::test]
+async fn hub_client_stage3_status_cross_view_agents_and_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let db = HubDb::connect(tmp.path().join("cli-stage3.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let app = build_router(AppState {
+        db,
+        data_dir: tmp.path().display().to_string(),
+        token: Some("stage3-cli-token".into()),
+        policy_dir: repo_root().join("policy"),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HubClient::new(&format!("http://{addr}"), Some("stage3-cli-token")).unwrap();
+
+    // Register agents across all 4 runtimes with full metadata
+    let herdr_agent = client
+        .register_agent(&UpsertAgentRequest {
+            uri: "herdr://wsl/t12".into(),
+            address: Some("wsl/t12".into()),
+            role: Some("lead".into()),
+            program: Some("grok".into()),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            status: Some("active".into()),
+            project: Some("o-mode-core".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(herdr_agent.runtime, "herdr");
+    assert_eq!(herdr_agent.model.as_deref(), Some("gemini-4-neon"));
+
+    let paseo_agent = client
+        .register_agent(&UpsertAgentRequest {
+            uri: "paseo://wsl/a1".into(),
+            role: Some("worker-mid".into()),
+            program: Some("codex".into()),
+            status: Some("active".into()),
+            parent_uri: Some("herdr://wsl/t12".into()),
+            project: Some("o-mode-core".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(paseo_agent.parent_uri.as_deref(), Some("herdr://wsl/t12"));
+
+    let _ = client
+        .register_agent(&UpsertAgentRequest {
+            uri: "loom://n1".into(),
+            role: Some("planner".into()),
+            program: Some("grok".into()),
+            status: Some("idle".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = client
+        .register_agent(&UpsertAgentRequest {
+            uri: "orca://ws/wt-1".into(),
+            role: Some("reviewer".into()),
+            program: Some("codex".into()),
+            status: Some("active".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Create issue + todo + question
+    let issue = client
+        .create_issue("CLI Stage 3 Integration", Some("herdr://wsl/t12"))
+        .await
+        .unwrap();
+    let iid = issue["id"].as_i64().unwrap();
+    let _ = client
+        .add_todo(&iid.to_string(), "Run cross-runtime handoff", Some("paseo://wsl/a1"))
+        .await
+        .unwrap();
+    let _ = client
+        .create_question("Ready for handoff?", Some("paseo://wsl/a1"), vec!["Yes".into(), "No".into()], Some(1))
+        .await
+        .unwrap();
+
+    // 1. hub status
+    let status = client.status().await.unwrap();
+    assert!(status.ok);
+    assert_eq!(status.open.issues, 1);
+    assert_eq!(status.open.todos, 1);
+    assert_eq!(status.open.questions, 1);
+    assert_eq!(status.runtimes["herdr"].active, 1);
+    assert_eq!(status.runtimes["paseo"].active, 1);
+    assert_eq!(status.runtimes["loom"].total, 1);
+    assert_eq!(status.runtimes["loom"].active, 0);
+    assert_eq!(status.runtimes["orca"].active, 1);
+
+    // 2. hub cross-view (unfiltered and filtered)
+    let all_view = client.cross_view(None).await.unwrap();
+    assert_eq!(all_view.open_issues.len(), 1);
+    assert!(all_view.open_issues[0].agent_uris.contains(&"paseo://wsl/a1".to_string()));
+    assert_eq!(all_view.agents_by_runtime.len(), 4);
+
+    let orca_view = client.cross_view(Some("orca")).await.unwrap();
+    assert_eq!(orca_view.runtime.as_deref(), Some("orca"));
+    assert_eq!(orca_view.agents_by_runtime["orca"].len(), 1);
+    assert!(orca_view.open_issues.is_empty());
+
+    // 3. hub agents get (resolve)
+    let resolved_before = client.resolve_agent("paseo://wsl/a1").await.unwrap();
+    assert!(resolved_before.registered);
+    assert_eq!(resolved_before.parsed.scope.as_deref(), Some("wsl"));
+    assert_eq!(resolved_before.parsed.target, "a1");
+    assert_eq!(resolved_before.assigned_todos.len(), 1);
+    assert_eq!(resolved_before.open_questions.len(), 1);
+
+    // 4. hub handoff
+    let ho = client
+        .handoff(&HandoffRequest {
+            from_uri: "paseo://wsl/a1".into(),
+            to_uri: "orca://ws/wt-1".into(),
+            issue_id: Some(iid),
+            todo_id: Some(1),
+            note: Some("Review in Orca".into()),
+        })
+        .await
+        .unwrap();
+    assert!(ho.ok);
+    assert!(ho.cross_runtime);
+    assert!(ho.todo_reassigned);
+    assert_eq!(ho.todo.as_ref().unwrap().todo.agent.as_deref(), Some("orca://ws/wt-1"));
+
+    // Verify via resolve_agent and cross_view(Some("orca"))
+    let resolved_paseo = client.resolve_agent("paseo://wsl/a1").await.unwrap();
+    assert!(resolved_paseo.assigned_todos.is_empty());
+    let resolved_orca = client.resolve_agent("orca://ws/wt-1").await.unwrap();
+    assert_eq!(resolved_orca.assigned_todos.len(), 1);
+    let orca_view_after = client.cross_view(Some("orca")).await.unwrap();
+    assert_eq!(orca_view_after.open_issues.len(), 1);
+
+    // Cleanup agent delete
+    let del = client.delete_agent("loom://n1").await.unwrap();
+    assert_eq!(del["deleted"], true);
+
+    server_handle.abort();
 }

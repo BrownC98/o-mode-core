@@ -18,6 +18,6 @@ pub enum CommonError {
     },
     #[error("Policy invariant violation:\n- {0}")]
     PolicyViolation(String),
-    #[error("Agent URI must use herdr://, paseo://, loom://, or orca:// scheme: {0}")]
+    #[error("Invalid runtime agent URI (expected herdr://, paseo://, loom://, or orca://[scope/]target): {0}")]
     InvalidRuntimeUri(String),
 }

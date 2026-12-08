@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 use chrono::{SecondsFormat, Utc};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::CommonError;
+
+pub const SUPPORTED_RUNTIMES: [&str; 4] = ["herdr", "paseo", "loom", "orca"];
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -16,25 +16,119 @@ pub fn normalize_doc_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub fn is_supported_runtime(runtime: &str) -> bool {
+    let lower = runtime.trim().to_ascii_lowercase();
+    SUPPORTED_RUNTIMES.iter().any(|r| *r == lower)
+}
+
+pub fn normalize_runtime(runtime: &str) -> Result<String, CommonError> {
+    let lower = runtime.trim().to_ascii_lowercase();
+    if SUPPORTED_RUNTIMES.iter().any(|r| *r == lower) {
+        Ok(lower)
+    } else {
+        Err(CommonError::InvalidRuntimeUri(runtime.trim().to_string()))
+    }
+}
+
+fn is_valid_uri_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '\\' | '?' | '#'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedAgentUri {
     pub uri: String,
     pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub target: String,
+    pub address: String,
+}
+
+impl ParsedAgentUri {
+    pub fn host(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    pub fn id(&self) -> &str {
+        &self.target
+    }
+
+    pub fn canonical_uri(&self) -> &str {
+        &self.uri
+    }
 }
 
 pub fn parse_runtime_uri(uri: &str) -> Result<ParsedAgentUri, CommonError> {
-    static URI_RE: OnceLock<Regex> = OnceLock::new();
-    let re = URI_RE.get_or_init(|| {
-        Regex::new(r"^(herdr|paseo|loom|orca)://\S+$").expect("valid runtime uri regex")
-    });
     let trimmed = uri.trim();
-    let caps = re
-        .captures(trimmed)
+    let (raw_scheme, body) = trimmed
+        .split_once("://")
         .ok_or_else(|| CommonError::InvalidRuntimeUri(trimmed.to_string()))?;
+    let runtime = normalize_runtime(raw_scheme)
+        .map_err(|_| CommonError::InvalidRuntimeUri(trimmed.to_string()))?;
+    if body.is_empty() || !body.split('/').all(is_valid_uri_segment) {
+        return Err(CommonError::InvalidRuntimeUri(trimmed.to_string()));
+    }
+    let (scope, target) = match body.split_once('/') {
+        Some((sc, tgt)) => (Some(sc.to_string()), tgt.to_string()),
+        None => (None, body.to_string()),
+    };
+    let canonical = format!("{runtime}://{body}");
     Ok(ParsedAgentUri {
-        uri: trimmed.to_string(),
-        runtime: caps[1].to_string(),
+        uri: canonical,
+        runtime,
+        scope,
+        target,
+        address: body.to_string(),
     })
+}
+
+pub fn format_runtime_uri(
+    runtime: &str,
+    scope: Option<&str>,
+    target: &str,
+) -> Result<String, CommonError> {
+    let rt = normalize_runtime(runtime)?;
+    let trimmed_target = target.trim();
+    if trimmed_target.is_empty() || !trimmed_target.split('/').all(is_valid_uri_segment) {
+        return Err(CommonError::InvalidRuntimeUri(format!(
+            "{rt}://{trimmed_target}"
+        )));
+    }
+    let body = match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => {
+            if !is_valid_uri_segment(sc) {
+                return Err(CommonError::InvalidRuntimeUri(format!(
+                    "{rt}://{sc}/{trimmed_target}"
+                )));
+            }
+            format!("{sc}/{trimmed_target}")
+        }
+        None => trimmed_target.to_string(),
+    };
+    Ok(format!("{rt}://{body}"))
+}
+
+pub fn canonicalize_runtime_uri(uri: &str) -> Result<String, CommonError> {
+    Ok(parse_runtime_uri(uri)?.uri)
+}
+
+pub fn runtime_uri_from_address(runtime: &str, address: &str) -> Result<ParsedAgentUri, CommonError> {
+    let rt = normalize_runtime(runtime)?;
+    let trimmed = address.trim();
+    if trimmed.contains("://") {
+        let parsed = parse_runtime_uri(trimmed)?;
+        if parsed.runtime != rt {
+            return Err(CommonError::InvalidRuntimeUri(trimmed.to_string()));
+        }
+        return Ok(parsed);
+    }
+    let normalized = trimmed.replace('\\', "/");
+    parse_runtime_uri(&format!("{rt}://{normalized}"))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -463,18 +557,195 @@ pub struct HerdrStateSnapshot {
     pub inquiry_intake: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeAgentStats {
+    pub total: i64,
+    pub active: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenCounts {
+    pub issues: i64,
+    pub todos: i64,
+    pub questions: i64,
+    pub docs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubStatusResponse {
+    pub ok: bool,
+    pub db: String,
+    pub journal_mode: String,
+    pub schema_version: i64,
+    #[serde(rename = "authRequired")]
+    pub auth_required: bool,
+    pub counts: TableCounts,
+    pub open: OpenCounts,
+    pub runtimes: BTreeMap<String, RuntimeAgentStats>,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossViewIssue {
+    #[serde(flatten)]
+    pub issue: Issue,
+    pub agent_uris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossViewResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    pub agents_by_runtime: BTreeMap<String, Vec<RuntimeAgent>>,
+    pub open_issues: Vec<CrossViewIssue>,
+    pub open_questions: Vec<Question>,
+    pub recent_docs: Vec<Doc>,
+    pub recent_events: Vec<EventRecord>,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTodoSummary {
+    pub issue_id: i64,
+    pub issue_title: String,
+    pub issue_status: String,
+    pub todo: Todo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentResolveResponse {
+    pub parsed: ParsedAgentUri,
+    pub registered: bool,
+    pub agent: Option<RuntimeAgent>,
+    pub assigned_todos: Vec<AgentTodoSummary>,
+    pub open_questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandoffRequest {
+    pub from_uri: String,
+    pub to_uri: String,
+    #[serde(default)]
+    pub issue_id: Option<i64>,
+    #[serde(default)]
+    pub todo_id: Option<i64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffResponse {
+    pub ok: bool,
+    pub event_id: i64,
+    pub from: ParsedAgentUri,
+    pub to: ParsedAgentUri,
+    pub cross_runtime: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub todo_reassigned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo: Option<TodoWithIssue>,
+    pub created_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn runtime_uri_accepts_four_schemes_and_rejects_others() {
-        for uri in ["herdr://t101", "paseo://wsl/a1", "loom://n1", "orca://wt-1"] {
-            let parsed = parse_runtime_uri(uri).expect("valid uri");
-            assert_eq!(parsed.uri, uri);
+    fn runtime_uri_accepts_four_schemes_and_parses_fields() {
+        let herdr_local = parse_runtime_uri("herdr://t101").expect("valid herdr uri");
+        assert_eq!(herdr_local.uri, "herdr://t101");
+        assert_eq!(herdr_local.runtime, "herdr");
+        assert_eq!(herdr_local.scope, None);
+        assert_eq!(herdr_local.host(), None);
+        assert_eq!(herdr_local.target, "t101");
+        assert_eq!(herdr_local.id(), "t101");
+        assert_eq!(herdr_local.address, "t101");
+
+        let herdr_wsl = parse_runtime_uri("  HERDR://wsl/t2  ").expect("canonicalized herdr uri");
+        assert_eq!(herdr_wsl.uri, "herdr://wsl/t2");
+        assert_eq!(herdr_wsl.runtime, "herdr");
+        assert_eq!(herdr_wsl.scope.as_deref(), Some("wsl"));
+        assert_eq!(herdr_wsl.target, "t2");
+        assert_eq!(herdr_wsl.address, "wsl/t2");
+
+        let paseo = parse_runtime_uri("paseo://wsl/a1").expect("valid paseo uri");
+        assert_eq!(paseo.runtime, "paseo");
+        assert_eq!(paseo.host(), Some("wsl"));
+        assert_eq!(paseo.id(), "a1");
+        assert_eq!(paseo.address, "wsl/a1");
+
+        let loom = parse_runtime_uri("loom://node-1/agent-7").expect("valid loom uri");
+        assert_eq!(loom.runtime, "loom");
+        assert_eq!(loom.scope.as_deref(), Some("node-1"));
+        assert_eq!(loom.target, "agent-7");
+
+        let orca = parse_runtime_uri("orca://proj/feat/wt-1").expect("valid orca uri");
+        assert_eq!(orca.runtime, "orca");
+        assert_eq!(orca.scope.as_deref(), Some("proj"));
+        assert_eq!(orca.target, "feat/wt-1");
+        assert_eq!(orca.address, "proj/feat/wt-1");
+    }
+
+    #[test]
+    fn runtime_uri_rejects_malformed_and_unknown_inputs() {
+        for bad in [
+            "",
+            "t101",
+            "http://example.com",
+            "unknown://x",
+            "herdr://",
+            "herdr:///t1",
+            "herdr://t1/",
+            "herdr://wsl//t1",
+            "herdr://../t1",
+            "herdr://wsl/..",
+            "herdr://./t1",
+            "herdr://has space",
+            "paseo://wsl/a1?x=1",
+            "loom://n1#frag",
+            "orca://a\\b",
+        ] {
+            assert!(parse_runtime_uri(bad).is_err(), "expected error for: {bad}");
         }
-        assert!(parse_runtime_uri("http://example.com").is_err());
-        assert!(parse_runtime_uri("herdr://has space").is_err());
-        assert!(parse_runtime_uri("unknown://x").is_err());
+    }
+
+    #[test]
+    fn runtime_uri_formatting_and_adapter_helpers() {
+        assert!(is_supported_runtime("herdr"));
+        assert!(is_supported_runtime("PASEO"));
+        assert!(is_supported_runtime("loom"));
+        assert!(is_supported_runtime("orca"));
+        assert!(!is_supported_runtime("cursor"));
+
+        assert_eq!(
+            format_runtime_uri("HERDR", Some("wsl"), "t12").unwrap(),
+            "herdr://wsl/t12"
+        );
+        assert_eq!(
+            format_runtime_uri("orca", None, "wt-1").unwrap(),
+            "orca://wt-1"
+        );
+        assert_eq!(
+            canonicalize_runtime_uri("  LOOM://n1  ").unwrap(),
+            "loom://n1"
+        );
+        assert!(format_runtime_uri("herdr", Some("bad/scope"), "t1").is_err());
+        assert!(format_runtime_uri("invalid", None, "t1").is_err());
+
+        let from_addr = runtime_uri_from_address("herdr", "wsl\\t9").unwrap();
+        assert_eq!(from_addr.uri, "herdr://wsl/t9");
+        assert_eq!(from_addr.scope.as_deref(), Some("wsl"));
+        assert_eq!(from_addr.target, "t9");
+
+        let from_uri = runtime_uri_from_address("paseo", "PASEO://wsl/a1").unwrap();
+        assert_eq!(from_uri.uri, "paseo://wsl/a1");
+
+        assert!(runtime_uri_from_address("paseo", "herdr://t1").is_err());
     }
 }
