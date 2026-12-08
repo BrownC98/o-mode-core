@@ -4,6 +4,30 @@ Herdr · Paseo · Loom · Orca 4개 도구에서 o-mode 정적 정책과 동적 
 
 Unified Single Source of Truth (SSOT) in Rust for o-mode static policy, cross-tool sync adapters, and the Dockerized HTTP/JSON + SQLite WAL runtime hub across Herdr, Paseo, Loom, and Orca.
 
+## 세팅법 / Quick Setup
+
+에이전트에게 아래 한 줄을 복사해서 입력하세요.
+
+```text
+https://github.com/BrownC98/o-mode-core 를 클론해 AGENTS.md와 docs/BOOTSTRAP.md 절차대로 이 머신에 o-mode를 세팅해 줘: Rust release 빌드 후 ~/.local/bin/omode-core 설치와 OMODE_CORE_ROOT 설정, ~/.grok/config.toml에 [ui] permission_mode="always-approve"·follow_up_behavior="steer" 적용, 설치된 도구만 탐지해 ~/.o-mode/local.json 생성, hub/compose.yml로 Docker omode-hub 기동, omode-core sync --apply && omode-core sync --check 실행(기존 Herdr .state가 있으면 migrate --apply && --verify), docs/BOOTSTRAP.md 8절 스모크 검증 6단계를 모두 통과한 뒤 결과를 보고해.
+```
+
+### 원격 허브 연결 (다른 머신에서 기존 `omode-hub` 공유)
+
+에이전트에게 아래 한 줄을 복사해서 입력하세요.
+
+```text
+docs/BOOTSTRAP.md 규칙대로 원격 omode-hub를 연결해 줘: 호스트는 OMODE_HUB_TOKEN을 켜고 공인 IP 직접 노출 없이 SSH 포트 포워딩이나 사설 Tailnet으로만 열고, 클라이언트는 OMODE_HUB_URL과 OMODE_HUB_TOKEN을 설정한 뒤 omode-core hub status와 omode-core hub cross-view로 연결을 확인해 보고해.
+```
+
+### 새 도구 연동 (IDE · 오케스트레이터 어댑터 추가)
+
+에이전트에게 아래 한 줄을 복사해서 입력하세요.
+
+```text
+o-mode-core의 docs/BOOTSTRAP.md 7절 규약대로 새 도구 어댑터를 연동해 줘: 표준 런타임 URI(<tool>://<host>/<id>)와 허브 REST 브리지(오프라인 로컬 폴백 포함)를 붙이고, crates/omode-cli/src/sync.rs에 투영 타깃과 통합 테스트를 추가한 뒤 cargo test --workspace·cargo clippy --workspace --all-targets -- -D warnings·omode-core check-public 0건을 모두 통과시켜 보고해.
+```
+
 ## 문서 / Documentation
 
 - [`AGENTS.md`](AGENTS.md) — 에이전트·개발자 공용 개발 지침 (저장소 구조, 불변 정책, 병렬 협업, Public 보안 및 표준 검증 명령)
@@ -22,13 +46,13 @@ Rust Cargo Workspace (단일 언어 코드베이스):
 2. **`crates/omode-hub`** (`axum`, `tokio`, `tower-http`, `sqlx` SQLite WAL + `migrations/*.sql`, `tracing`)
    - WSL Docker Engine에서 `hub/compose.yml`로 실행하는 단일 소유자 SQLite WAL HTTP/JSON 데몬(`127.0.0.1:47721`).
    - ext4 Named Volume(`omode_hub_data:/data`) + `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`.
-   - REST API: `/api/v1/health`, `/api/v1/policy/{roles|baton|programs}`, `/api/v1/issues`, `/api/v1/issues/{id}/todos`, `/api/v1/questions`, `/api/v1/docs`, `/api/v1/baton/log`, `/api/v1/inquiries`, `/api/v1/agents`, `/api/v1/events`, `/api/v1/import/herdr-state`, `/api/v1/export/herdr-state`.
+   - REST API: `/api/v1/health`, `/api/v1/status`, `/api/v1/cross-view`, `/api/v1/handoff`, `/api/v1/policy/{roles|baton|programs}`, `/api/v1/issues`, `/api/v1/issues/{id}/todos`, `/api/v1/questions`, `/api/v1/docs`, `/api/v1/baton/log`, `/api/v1/inquiries`, `/api/v1/agents`, `/api/v1/agents/resolve`, `/api/v1/events`, `/api/v1/import/herdr-state`, `/api/v1/export/herdr-state`.
    - `OMODE_HUB_TOKEN` 설정 시 `Authorization: Bearer <token>` 인증을 강제하고 `/api/v1/health`는 헬스체크용으로 유지한다.
    - 자체 `--healthcheck` 플래그로 `debian:bookworm-slim` 비루트 컨테이너에서 외부 도구 없이 헬스체크한다.
 3. **`crates/omode-cli`** (`omode-core` 단일 바이너리: `clap`, `reqwest`, `sqlx`)
    - `omode-core sync`: Herdr · Paseo · Loom · Orca 4개 도구 단방향 투영 + 자동 백업(`--dry-run` / `--apply` / `--check`).
    - `omode-core migrate`: Herdr `.state/*.json` 읽기 전용 멱등 이관 및 무손실 검증(`--dry-run` / `--apply` / `--verify`).
-   - `omode-core hub`: 허브 조회·갱신 CLI(`health`, `issues`, `todos`, `questions`, `docs`, `agents`).
+   - `omode-core hub`: 허브 조회·갱신 CLI(`health`, `status`, `cross-view`, `handoff`, `issues`, `todos`, `questions`, `docs`, `agents`).
    - `omode-core check-public`: Public 저장소 보안 스캔(0 findings 강제).
 
 ## 사용법 / Usage
@@ -59,8 +83,11 @@ omode-core migrate --verify
 
 # 5. 공용 허브 CLI
 omode-core hub health
-omode-core hub issues list --status open
+omode-core hub status
+omode-core hub cross-view
 omode-core hub agents list
+omode-core hub issues list --status open
+omode-core hub handoff --from herdr://win/t101 --to paseo://wsl/a1 --issue 1 --todo 1
 ```
 
 ## 테스트 및 Public 보안 검사 / Tests & Public Safety Check

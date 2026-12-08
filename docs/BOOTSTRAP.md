@@ -199,6 +199,9 @@ omode-core migrate --verify
 | 용도 | 메서드와 경로 |
 |---|---|
 | 헬스체크 (인증 면제) | `GET /api/v1/health` |
+| 허브 요약 상태 | `GET /api/v1/status` |
+| 런타임 통합 뷰 | `GET /api/v1/cross-view` (`?runtime=...&status=...&project=...`) |
+| 런타임 간 인계 | `POST /api/v1/handoff` |
 | 정적 정책 조회 | `GET /api/v1/policy/{roles\|baton\|programs}` |
 | 이슈 CRUD | `GET / POST /api/v1/issues`, `GET / PATCH /api/v1/issues/{id}` |
 | TODO CRUD | `POST /api/v1/issues/{id}/todos`, `POST / PATCH / DELETE /api/v1/issues/{id}/todos/{todo_id}` |
@@ -206,7 +209,7 @@ omode-core migrate --verify
 | 문서 · 답변 | `GET / POST /api/v1/docs`, `GET /api/v1/docs/{id}`, `GET / POST /api/v1/docs/{id}/answers` |
 | 바통 로그 | `GET / POST /api/v1/baton` (별칭 `/api/v1/baton/log`), `DELETE /api/v1/baton/{id}` |
 | 문의 이력 | `GET / POST /api/v1/inquiries` (별칭 `/api/v1/inquiries/seen`), `DELETE /api/v1/inquiries/{iid}` |
-| 런타임 에이전트 | `GET / POST / DELETE /api/v1/agents` (`DELETE`는 `?uri=...` 또는 `/api/v1/agents/{*uri}`) |
+| 런타임 에이전트 | `GET / POST / DELETE /api/v1/agents` (`DELETE`는 `?uri=...` 또는 `/api/v1/agents/{*uri}`), `GET /api/v1/agents/resolve?uri=...` |
 | 감사 이벤트 | `GET /api/v1/events` (`?limit=...&kind=...`) |
 | 상태 스냅샷 | `POST /api/v1/import/herdr-state`, `GET /api/v1/export/herdr-state` |
 
@@ -237,13 +240,15 @@ omode-core --help
 # 2. Docker 허브 헬스 및 SQLite WAL 확인 (ok=true, journal_mode=wal)
 curl -fsS http://127.0.0.1:47721/api/v1/health
 
-# 3. CLI -> 허브 통신 (OMODE_HUB_TOKEN 설정 시 인증 포함) 확인
+# 3. CLI -> 허브 통신 및 상태 요약 (OMODE_HUB_TOKEN 설정 시 인증 포함) 확인
 omode-core hub health
+omode-core hub status
 
 # 4. 활성 타깃 정책 드리프트 0건 확인
 omode-core sync --check
 
-# 5. 허브 주요 도메인 API 읽기 검증
+# 5. 허브 통합 뷰 및 주요 도메인 API 읽기 검증
+omode-core hub cross-view
 omode-core hub agents list
 omode-core hub issues list --status open
 
