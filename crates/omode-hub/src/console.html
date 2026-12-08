@@ -897,17 +897,17 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     const t = node.type;
 
     if (k === 'panel_issues' && t === 'stack') {
-      const d = el('div', `ox${viewportMode() === 'wide' ? ' w-wide' : ''}`);
+      const d = el('div', 'ox');
       d.dataset.nodeKey = k;
       for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
       return d;
     }
 
-    if (k.startsWith('seg_') && t === 'stack') {
+    if (k === 'seg_layout' && t === 'stack') {
       const d = el('div', 'ox-seg');
       d.dataset.nodeKey = k;
       d.setAttribute('role', 'group');
-      d.setAttribute('aria-label', k === 'seg_density' ? '카드 밀도' : '배치');
+      d.setAttribute('aria-label', '배치');
       for (const ch of (node.children || [])) {
         const b = el('button', '', ch.label || '');
         b.type = 'button';

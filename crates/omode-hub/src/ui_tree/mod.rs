@@ -644,6 +644,19 @@ pub(crate) fn agent_role_kr(role: &str) -> &str {
     }
 }
 
+pub(crate) fn question_part_id(part: &Value, idx: usize) -> String {
+    ["id", "key"]
+        .into_iter()
+        .find_map(|field| {
+            part.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("p{}", idx + 1))
+}
+
 pub(crate) fn short_doc_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1098,5 +1111,20 @@ mod tests {
         assert_eq!(short_doc_label("MOCK-123abc.html"), "MOCK-123abc");
         assert_eq!(short_doc_label("   "), "문서");
         assert_eq!(short_doc_label(".html"), "문서");
+    }
+
+    #[test]
+    fn question_part_id_prefers_non_empty_id_or_key_and_falls_back_to_p_index() {
+        assert_eq!(question_part_id(&json!({ "id": "D1" }), 0), "D1");
+        assert_eq!(question_part_id(&json!({ "key": "D2" }), 1), "D2");
+        assert_eq!(
+            question_part_id(&json!({ "id": "  ", "key": " D3 " }), 2),
+            "D3"
+        );
+        assert_eq!(
+            question_part_id(&json!({ "text": "색상 테마", "opts": ["라이트", "다크"] }), 0),
+            "p1"
+        );
+        assert_eq!(question_part_id(&json!({ "id": "", "key": null }), 1), "p2");
     }
 }

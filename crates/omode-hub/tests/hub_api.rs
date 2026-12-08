@@ -5206,6 +5206,183 @@ async fn hub_api_mock006_v3_array_answer_parts_questions_log_and_docs_conclusion
     );
 }
 
+#[tokio::test]
+async fn hub_api_mock006_v3_unnamed_question_parts_pick_submit_and_cleanup() {
+    let tok = "mock006-unnamed-parts-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    fn find_node_by_key<'a>(node: &'a Value, target: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(target) {
+            return Some(node);
+        }
+        for field in ["children", "header_extra", "summary"] {
+            if let Some(arr) = node.get(field).and_then(Value::as_array) {
+                for ch in arr {
+                    if let Some(found) = find_node_by_key(ch, target) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // 1. Register a 2-part question whose parts omit both `id` and `key`
+    let (st, q_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "무기명 파트 질문 테스트",
+            "from": "herdr://wsl/t15n",
+            "issue": 136,
+            "parts": [
+                { "text": "색상 테마", "opts": ["라이트", "다크"], "rec": 1 },
+                { "text": "강조 색", "opts": ["파랑", "초록"], "rec": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q_res["id"].as_i64().unwrap();
+
+    // 2. Initial questions tree must use unified p1/p2 fallback keys (not D1/D2)
+    let (st, init_tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=questions&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        find_node_by_key(&init_tree["body"], &format!("m6_qtab:{qid}:p1:todo")).is_some(),
+        "unnamed part 1 must use p1 tab key: {}",
+        init_tree["body"]
+    );
+    assert!(
+        find_node_by_key(&init_tree["body"], &format!("m6_qtab:{qid}:p2:todo")).is_some(),
+        "unnamed part 2 must use p2 tab key: {}",
+        init_tree["body"]
+    );
+    let opt2 = find_node_by_key(&init_tree["body"], "m6_opt:2")
+        .expect("option 2 button present on p1");
+    assert_eq!(opt2["action"]["set"][format!("qpick:{qid}:p1")], json!(2));
+    assert_eq!(opt2["action"]["set"][format!("qtab:{qid}")], json!("p2"));
+
+    // 3. Review tab (__submit) with user picking option 2 on p1 and custom text on p2
+    let review_state = json!({
+        format!("qpick:{qid}:p1"): 2,
+        format!("qpick:{qid}:p2"): "own",
+        format!("qown:{qid}:p2"): "커스텀 시안",
+        format!("qown_open:{qid}:p2"): false,
+        format!("qtab:{qid}"): "__submit"
+    });
+    let (st, rev_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=questions&viewport=compact&state={}",
+            urlencoding_simple(&serde_json::to_string(&review_state).unwrap())
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let send_btn = find_node_by_key(&rev_tree["body"], &format!("m6_qsend:{qid}"))
+        .expect("submit button present on review tab");
+    assert!(
+        !send_btn["disabled"].as_bool().unwrap_or(false),
+        "submit button must be enabled once all unnamed parts are picked: {send_btn}"
+    );
+    let submit_payload = send_btn["action"]["payload"].clone();
+    assert_eq!(submit_payload["parts"]["p1"], json!(2));
+    assert_eq!(submit_payload["part_texts"]["p2"], json!("커스텀 시안"));
+
+    // 4. Execute answer_question using the exact submit payload emitted by the UI tree
+    let (st, act_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "answer_question",
+            "payload": submit_payload,
+            "fields": {},
+            "tab": "questions",
+            "viewport": "compact",
+            "state": review_state
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(act_res["ok"], json!(true));
+    let clear_keys: Vec<&str> = act_res["clear_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        format!("qpick:{qid}:p1"),
+        format!("qown:{qid}:p1"),
+        format!("qown_open:{qid}:p1"),
+        format!("q_ptxt_{qid}_p1"),
+        format!("qpick:{qid}:p2"),
+        format!("qown:{qid}:p2"),
+        format!("qown_open:{qid}:p2"),
+        format!("q_ptxt_{qid}_p2"),
+        format!("qtab:{qid}"),
+    ] {
+        assert!(
+            clear_keys.contains(&expected.as_str()),
+            "missing `{expected}` in clear_keys: {clear_keys:?}"
+        );
+    }
+
+    // 5. Stored question answer must preserve user pick (choice 2 = 다크, NOT rec 1 = 라이트)
+    let (st, q_saved) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/questions/{qid}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q_saved["status"], "answered");
+    assert_eq!(q_saved["answer"]["parts"]["p1"]["choice"], json!(2));
+    assert_eq!(q_saved["answer"]["parts"]["p1"]["label"], json!("다크"));
+    assert!(q_saved["answer"]["parts"]["p2"]["choice"].is_null());
+    assert_eq!(q_saved["answer"]["parts"]["p2"]["text"], json!("커스텀 시안"));
+    assert_eq!(
+        q_saved["answer"]["parts"]["p2"]["label"],
+        json!("기타 — 커스텀 시안")
+    );
+
+    // 6. Decision log renders both unnamed parts cleanly
+    let log_state = serde_json::to_string(&json!({ "q_filter": "log" })).unwrap();
+    let (st, log_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/ui/tree?tab=questions&viewport=compact&state={}",
+            urlencoding_simple(&log_state)
+        ),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let log_s = serde_json::to_string(&log_tree["body"]).unwrap();
+    assert!(log_s.contains(&format!("\"key\":\"m6_lr:{qid}:0\"")), "missing p1 log row: {log_s}");
+    assert!(log_s.contains(&format!("\"key\":\"m6_lr:{qid}:1\"")), "missing p2 log row: {log_s}");
+    assert!(log_s.contains("다크") && log_s.contains("커스텀 시안"), "log labels missing: {log_s}");
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

@@ -15,7 +15,7 @@ use crate::server::{
 
 use super::{
     UiTreeResponse, auth_meta_for, build_ui_tree, mask_finding_match, normalize_runtime_opt,
-    normalize_tab, normalize_viewport,
+    normalize_tab, normalize_viewport, question_part_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -91,12 +91,7 @@ pub async fn post_ui_action(
                 let payload_parts = req.payload.get("parts").and_then(Value::as_object);
                 let payload_part_texts = req.payload.get("part_texts").and_then(Value::as_object);
                 for (idx, part) in parts.iter().enumerate() {
-                    let pid = part
-                        .get("id")
-                        .or_else(|| part.get("key"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("p{}", idx + 1));
+                    let pid = question_part_id(part, idx);
                     let p_opts = part.get("opts").and_then(Value::as_array);
                     let p_txt_key = format!("q_ptxt_{qid}_{pid}");
                     let p_text = payload_part_texts

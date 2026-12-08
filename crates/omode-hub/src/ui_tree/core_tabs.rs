@@ -13,7 +13,7 @@ use crate::server::AppState;
 use super::{
     Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, agent_role_kr,
     badge_node, effective_agent_role, empty_card, hms_time, hstack, is_permanent_agent,
-    pct_encode_query, rel_time, short_agent, short_doc_label, text_node, vstack,
+    pct_encode_query, question_part_id, rel_time, short_agent, short_doc_label, text_node, vstack,
 };
 
 fn filter_chip(label: &str, pressed: bool, action: super::UiAction) -> UiNode {
@@ -324,14 +324,7 @@ fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
         }
         Value::Array(arr) => {
             for (i, v) in arr.iter().enumerate() {
-                let pid = v
-                    .get("key")
-                    .or_else(|| v.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("p{}", i + 1));
+                let pid = question_part_id(v, i);
                 entries.push((pid, v));
             }
         }
@@ -344,14 +337,7 @@ fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
     let mut part_order: Vec<(String, Vec<String>)> = Vec::new();
     if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
         for (i, p) in p_arr.iter().enumerate() {
-            let pid = p
-                .get("id")
-                .or_else(|| p.get("key"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("p{}", i + 1));
+            let pid = question_part_id(p, i);
             part_order.push((pid, extract_opt_labels(p.get("opts"))));
         }
     }
@@ -676,12 +662,7 @@ fn render_open_question_card(ctx: &UiContext, item: &Question) -> UiNode {
 
         let mut specs: Vec<PartSpec> = Vec::with_capacity(parts.len());
         for (idx, part) in parts.iter().enumerate() {
-            let pid = part
-                .get("id")
-                .or_else(|| part.get("key"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("D{}", idx + 1));
+            let pid = question_part_id(part, idx);
             let p_text = part
                 .get("text")
                 .or_else(|| part.get("title"))
