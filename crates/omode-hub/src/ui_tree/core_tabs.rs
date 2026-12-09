@@ -11,7 +11,7 @@ use crate::db::HubError;
 use crate::server::AppState;
 
 use super::{
-    Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, agent_role_kr,
+    Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many,
     badge_node, effective_agent_role, empty_card, hms_time, hstack, is_permanent_agent,
     pct_encode_query, question_part_id, short_agent, short_doc_label, text_node, vstack,
 };
@@ -1150,6 +1150,8 @@ struct AgentViewInfo {
     kind: M6AgentKind,
     status_pill: String,
     line2: String,
+    job_label: String,
+    meta_line: String,
     prog_code: &'static str,
 }
 
@@ -1435,37 +1437,130 @@ fn prog_code_for(a: &RuntimeAgent) -> &'static str {
     }
 }
 
-fn prog_display_name(code: &str, raw: Option<&str>) -> String {
+fn agent_display_name(code: &str, raw: Option<&str>) -> String {
     match code {
-        "claude" => "Claude".to_string(),
+        "claude" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
         "grok" => "Grok".to_string(),
-        "gemini" => "Gemini".to_string(),
         _ => raw
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_default(),
+            .unwrap_or("—")
+            .to_string(),
     }
 }
 
-fn short_model_label(raw: Option<&str>) -> String {
+const EFFORT_SUFFIXES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Split `-low|-medium|-high|-xhigh|-max` off a model id: `(base, Some(effort))`.
+fn split_effort_suffix(model: &str) -> (&str, Option<&str>) {
+    for e in EFFORT_SUFFIXES {
+        if let Some(base) = model.strip_suffix(e).and_then(|b| b.strip_suffix('-')) {
+            return (base, Some(e));
+        }
+    }
+    (model, None)
+}
+
+fn title_word(w: &str) -> String {
+    let mut c = w.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+fn model_display_name(raw: Option<&str>) -> String {
     let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return String::new();
+        return "—".to_string();
     };
     let low = m.to_ascii_lowercase();
-    if low.contains("opus") {
-        "Opus".to_string()
-    } else if low.contains("sonnet") {
-        "Sonnet".to_string()
-    } else if low.contains("haiku") {
-        "Haiku".to_string()
-    } else if low.contains("neon") {
-        "Neon".to_string()
-    } else if low.contains("gpt") || low.contains("codex") {
-        "Codex".to_string()
-    } else {
-        truncate(m, 16)
+    let (base, _) = split_effort_suffix(&low);
+    let base = base.strip_prefix("claude-").unwrap_or(base);
+    let parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        ["opus" | "sonnet" | "haiku" | "fable", rest @ ..] => {
+            let ver: Vec<&str> = rest
+                .iter()
+                .take_while(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+                .copied()
+                .collect();
+            if ver.len() == rest.len() {
+                let name = title_word(parts[0]);
+                if ver.is_empty() {
+                    name
+                } else {
+                    format!("{name} {}", ver.join("."))
+                }
+            } else {
+                m.to_string()
+            }
+        }
+        ["gemini", rest @ ..] if !rest.is_empty() => {
+            format!("Gemini {}", rest.iter().map(|w| title_word(w)).collect::<Vec<_>>().join(" "))
+        }
+        ["gpt", ver, rest @ ..] => {
+            let tail: Vec<String> = rest.iter().map(|w| title_word(w)).collect();
+            if tail.is_empty() {
+                format!("GPT-{ver}")
+            } else {
+                format!("GPT-{ver} {}", tail.join(" "))
+            }
+        }
+        _ => m.to_string(),
+    }
+}
+
+fn effort_display_name(effort: Option<&str>, model: Option<&str>) -> String {
+    effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            model
+                .map(str::trim)
+                .and_then(|m| split_effort_suffix(m).1)
+        })
+        .unwrap_or("—")
+        .to_string()
+}
+
+/// Job badge text for the node card (MOCK-008 D3). Differs from `agent_role_kr`, which the 이슈 tab uses.
+fn agent_job_badge(role: &str) -> String {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "root" | "중앙" => "루트".to_string(),
+        "lead" | "총괄" => "총괄".to_string(),
+        "planner" => "기획".to_string(),
+        "designer" => "디자인".to_string(),
+        "reviewer" => "리뷰".to_string(),
+        "inquiry-resolver" => "문의".to_string(),
+        "worker-easy" => "워커 초급".to_string(),
+        "worker-mid" => "워커 중급".to_string(),
+        "worker-high" => "워커 상급".to_string(),
+        "worker" => "워커".to_string(),
+        _ => role.trim().to_string(),
+    }
+}
+
+fn runtime_display_name(rt: &str) -> String {
+    match rt {
+        "herdr" => "Herdr".to_string(),
+        "paseo" => "Paseo".to_string(),
+        other => title_word(other),
+    }
+}
+
+fn runtime_color(rt: &str) -> &'static str {
+    match rt {
+        "herdr" => "#62bdec",
+        "paseo" => "#bba2f5",
+        _ => "#b3b8c0",
+    }
+}
+
+fn runtime_rank(rt: &str) -> u8 {
+    match rt {
+        "herdr" => 0,
+        "paseo" => 1,
+        _ => 2,
     }
 }
 
@@ -1512,7 +1607,16 @@ impl<'a> RelTreeData<'a> {
 
         UiNode::Button {
             key: Some(format!("m6_ag:{row_cls}:{}:{uri}", info.prog_code)),
-            label: format!("{addr}\n{}", info.line2),
+            label: format!(
+                "{}\n{}\n{}",
+                if info.job_label.is_empty() {
+                    addr
+                } else {
+                    format!("{addr}\t{}", info.job_label)
+                },
+                info.line2,
+                info.meta_line
+            ),
             variant: Some("agent_row".to_string()),
             size: Some(if is_ancestor_only { "muted" } else { "md" }.to_string()),
             pressed: false,
@@ -1661,8 +1765,31 @@ pub(crate) fn build_agents_tab(
     all_questions: &[Question],
 ) -> UiNode {
     let agent_state = ctx.str_val("agent_state", "all");
+    let agent_env = ctx.str_val("agent_env", "all");
 
-    let all_agents: Vec<&RuntimeAgent> = cross.agents_by_runtime.values().flatten().collect();
+    // Environment chips (MOCK-008 D2): one per runtime that holds agents, plus the selected one.
+    let mut env_counts: Vec<(&str, usize)> = cross
+        .agents_by_runtime
+        .iter()
+        .filter(|(rt, v)| !v.is_empty() || rt.as_str() == agent_env)
+        .map(|(rt, v)| (rt.as_str(), v.len()))
+        .collect();
+    env_counts.sort_by(|a, b| runtime_rank(a.0).cmp(&runtime_rank(b.0)).then(a.0.cmp(b.0)));
+    let total_agents: usize = cross.agents_by_runtime.values().map(Vec::len).sum();
+
+    let mut rt_of: HashMap<&str, &str> = HashMap::new();
+    let all_agents: Vec<&RuntimeAgent> = cross
+        .agents_by_runtime
+        .iter()
+        .filter(|(rt, _)| agent_env == "all" || rt.as_str() == agent_env)
+        .flat_map(|(rt, v)| {
+            v.iter().map(move |a| (rt.as_str(), a))
+        })
+        .map(|(rt, a)| {
+            rt_of.insert(a.uri.as_str(), rt);
+            a
+        })
+        .collect();
 
     let mut by_uri: HashMap<&str, &RuntimeAgent> = HashMap::new();
     let mut addr_to_uri: HashMap<String, &str> = HashMap::new();
@@ -1753,7 +1880,6 @@ pub(crate) fn build_agents_tab(
         let prog_code = prog_code_for(a);
         let eff_role = effective_agent_role(a);
         let eff_role_low = eff_role.unwrap_or("").to_ascii_lowercase();
-        let role_label = eff_role.map(agent_role_kr).unwrap_or("");
         let is_root = eff_role_low == "root"
             || (parent_of.get(u).copied().flatten().is_none() && has_children.contains(u));
         let is_permanent = is_permanent_agent(a) || is_root;
@@ -1816,29 +1942,12 @@ pub(crate) fn build_agents_tab(
             .or(Some(a.updated_at.as_str()));
         let dur_s = fmt_dur_short(age_secs(ref_ts));
 
-        let model_bit = short_model_label(a.model.as_deref());
-        let suffix_bits = |extra_role: bool| -> String {
-            let mut bits = Vec::new();
-            if extra_role && !role_label.is_empty() {
-                bits.push(role_label.to_string());
-            }
-            if !model_bit.is_empty() {
-                bits.push(model_bit.clone());
-            }
-            bits.join(" · ")
-        };
-
+        let is_root_node = eff_role_low == "root" || is_root;
         let (kind, status_pill, line2) = if is_err {
             let task = best_todo
                 .map(|(iss_id, t)| format!("#{iss_id} {}", truncate(t.text.trim(), 34)))
                 .unwrap_or_else(|| "오류 발생".to_string());
-            let suf = suffix_bits(true);
-            let l2 = if suf.is_empty() {
-                task
-            } else {
-                format!("{task} · {suf}")
-            };
-            (M6AgentKind::Err, "오류".to_string(), l2)
+            (M6AgentKind::Err, "오류".to_string(), task)
         } else if is_ask {
             let q_dur = open_q
                 .map(|q| fmt_dur_short(age_secs(Some(&q.created))))
@@ -1851,61 +1960,34 @@ pub(crate) fn build_agents_tab(
             } else {
                 "사용자 답 기다림".to_string()
             };
-            let suf = suffix_bits(true);
-            let l2 = if suf.is_empty() {
-                task
-            } else {
-                format!("{task} · {suf}")
-            };
             let ask_pill = if q_dur == "방금" {
                 "답 기다림".to_string()
             } else {
                 format!("답 기다림 {q_dur}")
             };
-            (M6AgentKind::Ask, ask_pill, l2)
+            (M6AgentKind::Ask, ask_pill, task)
         } else if is_stl {
             let mins = (age_secs(ref_ts) / 60).max(1);
             let task = best_todo
                 .map(|(iss_id, t)| format!("#{iss_id} {}", truncate(t.text.trim(), 34)))
                 .unwrap_or_else(|| "새 소식 없음".to_string());
-            let suf = suffix_bits(true);
-            let l2 = if suf.is_empty() {
-                task
-            } else {
-                format!("{task} · {suf}")
-            };
-            (M6AgentKind::Stl, format!("{mins}분째 그대로"), l2)
+            (M6AgentKind::Stl, format!("{mins}분째 그대로"), task)
         } else if is_working {
             let task = if let Some((iss_id, t)) = best_todo {
                 format!("#{iss_id} {}", truncate(t.text.trim(), 34))
-            } else if eff_role_low == "root" || is_root {
-                let prog = prog_display_name(prog_code, a.program.as_deref());
-                if prog.is_empty() {
-                    "루트 · 일을 나눠 맡김".to_string()
-                } else {
-                    format!("루트 · 일을 나눠 맡김 · {prog}")
-                }
+            } else if is_root_node {
+                "일을 나눠 맡김".to_string()
             } else if let Some(tn) = tab_name {
                 truncate(tn, 38)
             } else {
                 "작업 중".to_string()
-            };
-            let l2 = if (eff_role_low == "root" || is_root) && best_todo.is_none() {
-                task
-            } else {
-                let suf = suffix_bits(true);
-                if suf.is_empty() {
-                    task
-                } else {
-                    format!("{task} · {suf}")
-                }
             };
             let pill = if dur_s == "방금" {
                 "작업 중".to_string()
             } else {
                 format!("작업 중 {dur_s}")
             };
-            (M6AgentKind::Run, pill, l2)
+            (M6AgentKind::Run, pill, task)
         } else if !is_permanent {
             // Non-permanent worker with 0 open TODOs and idle/done -> auto-reaped after 90s
             let task = if let Some((iss_id, t, _)) = last_done_todo.get(u) {
@@ -1918,45 +2000,31 @@ pub(crate) fn build_agents_tab(
             } else {
                 "할 일 끝냄".to_string()
             };
-            let l2 = if role_label.is_empty() {
-                task
-            } else {
-                format!("{task} · {role_label}")
-            };
-            (M6AgentKind::Fin, "끝남 · 곧 닫힘".to_string(), l2)
+            (M6AgentKind::Fin, "끝남 · 곧 닫힘".to_string(), task)
         } else {
-            let prog = prog_display_name(prog_code, a.program.as_deref());
-            let l2 = if eff_role_low == "root" || (is_root && eff_role_low != "lead") {
-                if prog.is_empty() {
-                    "루트 · 일을 나눠 맡김".to_string()
-                } else {
-                    format!("루트 · 일을 나눠 맡김 · {prog}")
-                }
+            let l2 = if is_root_node && eff_role_low != "lead" {
+                "일을 나눠 맡김".to_string()
             } else if eff_role_low == "lead" {
-                let base = match tab_name {
-                    Some(tn) if tn.contains("총괄") => truncate(tn, 38),
-                    Some(tn) => format!("{} · 총괄", truncate(tn, 30)),
-                    None => "총괄".to_string(),
-                };
-                if prog.is_empty() {
-                    base
-                } else {
-                    format!("{base} · {prog}")
-                }
+                tab_name
+                    .map(|tn| truncate(tn, 38))
+                    .unwrap_or_else(|| "상주".to_string())
             } else {
-                let base = if role_label.is_empty() {
-                    "상주".to_string()
-                } else {
-                    format!("{role_label} · 상주")
-                };
-                if prog.is_empty() {
-                    base
-                } else {
-                    format!("{base} · {prog}")
-                }
+                "상주".to_string()
             };
             (M6AgentKind::Idle, "대기".to_string(), l2)
         };
+
+        let job_label = if is_root_node && eff_role_low != "lead" {
+            "루트".to_string()
+        } else {
+            eff_role.map(agent_job_badge).unwrap_or_default()
+        };
+        let meta_line = format!(
+            "{} · {} · 추론 {}",
+            agent_display_name(prog_code, a.program.as_deref()),
+            model_display_name(a.model.as_deref()),
+            effort_display_name(a.effort.as_deref(), a.model.as_deref()),
+        );
 
         infos.insert(
             u,
@@ -1964,6 +2032,8 @@ pub(crate) fn build_agents_tab(
                 kind,
                 status_pill,
                 line2,
+                job_label,
+                meta_line,
                 prog_code,
             },
         );
@@ -2095,6 +2165,49 @@ pub(crate) fn build_agents_tab(
         children: health_items,
     };
 
+    let env_chip = |value: &str, label: String, n: usize| UiNode::Button {
+        key: Some(format!("m6_agenv:{value}")),
+        label,
+        variant: Some("pill".to_string()),
+        size: Some("sm".to_string()),
+        pressed: agent_env == value,
+        disabled: false,
+        write_gated: false,
+        badge: Some(n.to_string()),
+        tone: None,
+        action: act_set("agent_env", json!(value)),
+    };
+    let mut env_items = vec![env_chip("all", "전체".to_string(), total_agents)];
+    env_items.extend(
+        env_counts
+            .iter()
+            .map(|&(rt, n)| env_chip(rt, runtime_display_name(rt), n)),
+    );
+    let env_strip = UiNode::Stack {
+        key: Some("m6_ag_env".to_string()),
+        dir: "h".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: true,
+        align: Some("center".to_string()),
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: env_items,
+    };
+    let tools = UiNode::Stack {
+        key: Some("m6_ag_tools".to_string()),
+        dir: "v".to_string(),
+        gap: Some("xs".to_string()),
+        wrap: false,
+        align: None,
+        justify: None,
+        pad: None,
+        tone: None,
+        indent: None,
+        children: vec![health_strip, env_strip],
+    };
+
     let tree_nodes = if roots.is_empty() {
         vec![keyed_text(
             "m6_empty",
@@ -2102,6 +2215,17 @@ pub(crate) fn build_agents_tab(
             Some(Tone::Muted),
         )]
     } else {
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for &(rt, _) in &env_counts {
+            let rs: Vec<&str> = roots
+                .iter()
+                .copied()
+                .filter(|u| rt_of.get(u) == Some(&rt))
+                .collect();
+            if !rs.is_empty() {
+                groups.push((rt, rs));
+            }
+        }
         let data = RelTreeData {
             by_uri,
             locs,
@@ -2109,7 +2233,51 @@ pub(crate) fn build_agents_tab(
             children_of,
             matched,
         };
-        data.render_siblings(ctx, &roots, None, None, 0)
+        let sections: Vec<UiNode> = groups
+            .iter()
+            .map(|(rt, rs)| {
+                let key = format!("envsec:{rt}");
+                let is_open = ctx.bool_val(&key, true);
+                let children = if is_open {
+                    data.render_siblings(ctx, rs, None, None, 0)
+                } else {
+                    vec![]
+                };
+                UiNode::Collapsible {
+                    key: Some(key.clone()),
+                    title: "개발환경".to_string(),
+                    subtitle: None,
+                    open: is_open,
+                    tone: None,
+                    badge: Some(format!("{}명", data.count_subtree_nodes(rs))),
+                    badge_tone: Some(Tone::Muted),
+                    color: None,
+                    header_extra: vec![UiNode::Badge {
+                        key: Some(format!("m6_rt:{rt}")),
+                        label: runtime_display_name(rt),
+                        tone: None,
+                        dot: false,
+                        color: Some(runtime_color(rt).to_string()),
+                        mono: false,
+                    }],
+                    summary: vec![],
+                    on_toggle: act_set(&key, json!(!is_open)),
+                    children,
+                }
+            })
+            .collect();
+        vec![UiNode::Stack {
+            key: Some("m6_env_grid".to_string()),
+            dir: "v".to_string(),
+            gap: Some("sm".to_string()),
+            wrap: false,
+            align: None,
+            justify: None,
+            pad: None,
+            tone: None,
+            indent: None,
+            children: sections,
+        }]
     };
 
     UiNode::Stack {
@@ -2122,7 +2290,7 @@ pub(crate) fn build_agents_tab(
         pad: None,
         tone: None,
         indent: None,
-        children: vec![health_strip, vstack("sm", tree_nodes)],
+        children: vec![tools, vstack("sm", tree_nodes)],
     }
 }
 

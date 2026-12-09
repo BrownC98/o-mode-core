@@ -403,6 +403,22 @@ button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: v
 .m6-ag.fin .m6-a2 { color: var(--c-mute); }
 .m6-ag.fin .m6-st.mute { color: #b4b6ba; background: var(--sub); }
 
+/* Agents: job badge, exec-info line, env chips, env sections (MOCK-008) */
+.m6-job { flex: none; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 4px; background: var(--sub); color: var(--fg); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.m6-meta { font-size: 11px; color: var(--c-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m6-ag-tools { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.m6-ag-env { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.m6-ag-env .s-btn[data-node-key="m6_agenv:herdr"][aria-pressed="true"] { background: color-mix(in srgb, #62bdec 18%, var(--card)); border-color: #62bdec; color: var(--fg); }
+.m6-ag-env .s-btn[data-node-key="m6_agenv:paseo"][aria-pressed="true"] { background: color-mix(in srgb, #bba2f5 18%, var(--card)); border-color: #bba2f5; color: var(--fg); }
+.m6-rt { --rt: #b3b8c0; flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 700; color: var(--rt); background: color-mix(in srgb, var(--rt) 13%, transparent); border: 1px solid color-mix(in srgb, var(--rt) 55%, transparent); }
+.m6-env-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start; }
+.s-col[data-node-key^="envsec:"] { background: var(--card); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+@media (min-width: 1024px) {
+  html:not(.embed) .m6-ag-tools { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 10px; }
+  html:not(.embed) .m6-ag-env { padding-left: 10px; border-left: 1px solid var(--c-line); }
+  html:not(.embed) .m6-env-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* Docs (문서) */
 .m6-dl { display: grid; gap: 1px; min-width: 0; }
 .m6-dr { display: grid; gap: 2px; width: 100%; padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; background: none; text-align: left; color: var(--fg); min-width: 0; }
@@ -1741,6 +1757,32 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     if (k === 'm6_lr_meta' && t === 'text') return el('span', '', node.text || '');
 
     // ---- Agents tab (관계) ----
+    if (k === 'm6_ag_tools' && t === 'stack') {
+      const d = el('div', 'm6-ag-tools');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_ag_env' && t === 'stack') {
+      const d = el('div', 'm6-ag-env');
+      d.dataset.nodeKey = k;
+      d.setAttribute('role', 'group');
+      d.setAttribute('aria-label', '개발환경 거르기');
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k === 'm6_env_grid' && t === 'stack') {
+      const d = el('div', 'm6-env-grid');
+      d.dataset.nodeKey = k;
+      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
+      return d;
+    }
+    if (k.startsWith('m6_rt:') && t === 'badge') {
+      const sp = el('span', 'm6-rt', node.label || '');
+      sp.dataset.nodeKey = k;
+      if (node.color) sp.style.setProperty('--rt', node.color);
+      return sp;
+    }
     if (k === 'm6_ag_health' && t === 'stack') {
       const d = el('div', 'm6-health');
       d.dataset.nodeKey = k;
@@ -1783,8 +1825,9 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       const stCls = rCls === 'att' ? ' bad' : rCls === 'att_warn' ? ' warn' : (rCls === 'fin' || rCls === 'idle') ? ' mute' : '';
       const logo = progLogoInfo(prog);
       const lines = String(node.label || '').split('\n');
-      const addr = lines[0] || '';
+      const [addr = '', jobLabel = ''] = (lines[0] || '').split('\t');
       const line2 = lines[1] || '';
+      const metaLine = lines[2] || '';
 
       const b = el('button', `m6-ag${rowMod}`);
       b.type = 'button';
@@ -1799,9 +1842,11 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       const ab = el('span', 'm6-ab');
       const a1 = el('span', 'm6-a1');
       a1.appendChild(el('span', 'm6-ad', addr));
+      if (jobLabel) a1.appendChild(el('span', 'm6-job', jobLabel));
       if (node.badge) a1.appendChild(el('span', `m6-st${stCls}`, node.badge));
       ab.appendChild(a1);
       if (line2) ab.appendChild(el('span', 'm6-a2', line2));
+      if (metaLine) ab.appendChild(el('span', 'm6-meta', metaLine));
       b.appendChild(ab);
       b.addEventListener('click', () => dispatchAction(node.action));
       return b;

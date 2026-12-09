@@ -4755,6 +4755,120 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
 }
 
 #[tokio::test]
+async fn hub_api_mock008_env_sections_filter_and_card_meta() {
+    let tok = "mock008-tok";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    for body in [
+        json!({ "uri": "herdr://t1", "role": "root", "program": "claude", "model": "claude-opus-5-5", "effort": "xhigh", "status": "idle" }),
+        json!({ "uri": "herdr://wsl/w1", "parent_uri": "herdr://t1", "role": "worker-mid", "program": "claude", "model": "claude-sonnet-5-5", "effort": "high", "status": "working", "meta": { "job": "worker-mid" } }),
+        json!({ "uri": "herdr://wsl/w2", "parent_uri": "herdr://t1", "role": "reviewer", "program": "codex", "model": "gpt-6.2-sol", "status": "working" }),
+        json!({ "uri": "paseo://wsl/p1", "role": "worker-high", "program": "grok", "model": "gemini-4-neon-high", "status": "idle", "meta": { "keep": true } }),
+        json!({ "uri": "paseo://wsl/p2", "role": "planner", "program": "claude", "status": "idle" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let tree = |state: Value| {
+        let app = app.clone();
+        async move {
+            let (st, t) = send_json(
+                &app,
+                Method::GET,
+                &format!(
+                    "/api/v1/ui/tree?tab=agents&viewport=compact&state={}",
+                    urlencoding_simple(&state.to_string())
+                ),
+                Some(tok),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            t["body"].clone()
+        }
+    };
+    fn find<'a>(n: &'a Value, key: &str) -> Option<&'a Value> {
+        if n["key"].as_str() == Some(key) {
+            return Some(n);
+        }
+        ["children", "header_extra"]
+            .iter()
+            .filter_map(|f| n[*f].as_array())
+            .flatten()
+            .find_map(|c| find(c, key))
+    }
+
+    // All environments: chips, both sections, grid wrapper.
+    let all = tree(json!({})).await;
+    let env = find(&all, "m6_ag_env").expect("m6_ag_env");
+    assert!(find(&all, "m6_ag_tools").is_some());
+    assert_eq!(env["wrap"], true);
+    for (k, n, pressed) in [("all", "5", true), ("herdr", "3", false), ("paseo", "2", false)] {
+        let chip = find(env, &format!("m6_agenv:{k}")).unwrap_or_else(|| panic!("chip {k}"));
+        assert_eq!(chip["badge"], n, "chip {k} count");
+        assert_eq!(chip["pressed"].as_bool().unwrap_or(false), pressed, "chip {k} pressed");
+        assert_eq!(chip["action"]["set"]["agent_env"], k, "chip {k} sets agent_env");
+    }
+    assert!(find(&all, "m6_env_grid").is_some());
+    let herdr_sec = find(&all, "envsec:herdr").expect("envsec:herdr");
+    let paseo_sec = find(&all, "envsec:paseo").expect("envsec:paseo");
+    assert_eq!(herdr_sec["title"], "개발환경");
+    assert_eq!(herdr_sec["badge"], "3명");
+    assert_eq!(find(herdr_sec, "m6_rt:herdr").unwrap()["color"], "#62bdec");
+    assert_eq!(find(paseo_sec, "m6_rt:paseo").unwrap()["color"], "#bba2f5");
+    assert_eq!(paseo_sec["badge"], "2명");
+    assert!(find(&all, "m6_rt:paseo").is_some_and(|b| b["label"] == "Paseo"));
+
+    // Card label: line 1 `addr\tjob`, clean line 2, line 3 `agent · model · 추론 raw`.
+    let label_of = |tree: &Value, uri: &str| -> String {
+        fn walk(n: &Value, uri: &str) -> Option<String> {
+            if n["key"].as_str().is_some_and(|k| k.starts_with("m6_ag:") && k.ends_with(uri)) {
+                return n["label"].as_str().map(str::to_string);
+            }
+            ["children"].iter().filter_map(|f| n[*f].as_array()).flatten().find_map(|c| walk(c, uri))
+        }
+        walk(tree, uri).unwrap_or_else(|| panic!("no card for {uri}"))
+    };
+    let w1 = label_of(&all, "herdr://wsl/w1");
+    let l: Vec<&str> = w1.split('\n').collect();
+    assert_eq!(l.len(), 3, "3-line card: {w1:?}");
+    assert!(l[0].ends_with("\t워커 중급"), "job badge: {w1:?}");
+    assert!(!l[1].contains("Sonnet") && !l[1].contains("워커"), "line 2 must stay clean: {w1:?}");
+    assert_eq!(l[2], "Claude Code · Sonnet 5.5 · 추론 high");
+    let root = label_of(&all, "herdr://t1");
+    assert!(root.split('\n').next().unwrap().ends_with("\t루트"), "{root:?}");
+    assert!(root.ends_with("Claude Code · Opus 5.5 · 추론 xhigh"), "{root:?}");
+    let w2 = label_of(&all, "herdr://wsl/w2");
+    assert!(w2.ends_with("Codex · GPT-6.2 Sol · 추론 —"), "missing effort shows 추론 —: {w2:?}");
+    let p1 = label_of(&all, "paseo://wsl/p1");
+    assert!(p1.ends_with("Grok · Gemini 4 Neon · 추론 high"), "effort falls back to model suffix: {p1:?}");
+    let p2 = label_of(&all, "paseo://wsl/p2");
+    assert!(p2.ends_with("Claude Code · — · 추론 —"), "{p2:?}");
+    assert!(p2.split('\n').next().unwrap().ends_with("\t기획"), "{p2:?}");
+
+    // Filter env=paseo: only Paseo section and cards; counts follow the filter.
+    let pas = tree(json!({ "agent_env": "paseo" })).await;
+    assert!(find(&pas, "envsec:paseo").is_some());
+    assert!(find(&pas, "envsec:herdr").is_none(), "herdr section must vanish");
+    assert_eq!(find(&pas, "m6_agenv:paseo").unwrap()["pressed"], true);
+    assert!(find(&pas, "m6_agenv:all").unwrap()["pressed"].is_null());
+    assert_eq!(find(&pas, "m6_agenv:all").unwrap()["badge"], "5", "chip counts stay global");
+    assert_eq!(find(&pas, "m6_agf:run").unwrap()["badge"], "0", "작업 count follows env filter");
+    let pas_s = pas.to_string();
+    assert!(!pas_s.contains("herdr://"), "no herdr card under paseo filter");
+    let her = tree(json!({ "agent_env": "herdr" })).await;
+    assert_eq!(find(&her, "m6_agf:run").unwrap()["badge"], "2");
+    assert!(find(&her, "envsec:paseo").is_none());
+
+    // Collapsed section drops its children but keeps header.
+    let col = tree(json!({ "envsec:herdr": false })).await;
+    let sec = find(&col, "envsec:herdr").unwrap();
+    assert!(!sec["open"].as_bool().unwrap_or(false));
+    assert!(sec["children"].as_array().is_none_or(Vec::is_empty));
+}
+
+#[tokio::test]
 async fn hub_api_mock006_v3_review_fixes_regression() {
     let tok = "mock006-fix-tok";
     let (_tmp, app) = test_app(Some(tok)).await;
@@ -4851,12 +4965,12 @@ async fn hub_api_mock006_v3_review_fixes_regression() {
         "meta.keep=true agent must be idle (permanent), not fin: {ag_s}"
     );
     assert!(
-        ag_s.contains("\"key\":\"m6_ag:run:codex:herdr://wsl/t15g\"") && ag_s.contains("리뷰어"),
-        "meta.job=reviewer must render 리뷰어: {ag_s}"
+        ag_s.contains("\"key\":\"m6_ag:run:codex:herdr://wsl/t15g\"") && ag_s.contains("\\t리뷰\\n"),
+        "meta.job=reviewer must render 리뷰 badge: {ag_s}"
     );
     assert!(
-        ag_s.contains("\"key\":\"m6_ag:fin:claude:herdr://wsl/t15d\"") && ag_s.contains("디자이너"),
-        "idle non-permanent meta.job=designer must render 디자이너: {ag_s}"
+        ag_s.contains("\"key\":\"m6_ag:fin:claude:herdr://wsl/t15d\"") && ag_s.contains("\\t디자인\\n"),
+        "idle non-permanent meta.job=designer must render 디자인 badge: {ag_s}"
     );
 
     let iss_state = serde_json::to_string(&json!({ "open:401": true })).unwrap();
