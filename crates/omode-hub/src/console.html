@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <script>
-(function(){var q=new URLSearchParams(location.search).get('theme'),k='omode_console_theme',v=['system','dark','light'],m=v.indexOf(q)>=0?q:(localStorage.getItem(k)||'system');if(v.indexOf(m)<0)m='system';var d=m==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):m;var r=document.documentElement;r.dataset.themeMode=m;r.dataset.theme=d;r.style.colorScheme=d;})();
+(function(){var q=new URLSearchParams(location.search).get('theme'),k='omode_console_theme',v=['system','dark','light'],m=v.indexOf(q)>=0?q:(function(){try{return localStorage.getItem(k)}catch(_){return null}})()||'system';if(v.indexOf(m)<0)m='system';var d=m==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):m;var r=document.documentElement;r.dataset.themeMode=m;r.dataset.theme=d;r.style.colorScheme=d;})();
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -28,7 +28,6 @@
   --working: #e5923f;
   --blocked: #ef7d73;
   --done: #6fbf8a;
-  --info: #61afef;
   --warn-bg: rgba(229, 146, 63, 0.13);
   --warn-fg: #f0b36e;
   --warn-bd: rgba(229, 146, 63, 0.36);
@@ -88,7 +87,6 @@
   --working: #8f4500;
   --blocked: #b02218;
   --done: #116329;
-  --info: #0550ae;
   --warn-bg: rgba(143, 69, 0, 0.1);
   --warn-fg: #8f4500;
   --warn-bd: rgba(143, 69, 0, 0.38);
@@ -353,11 +351,11 @@ span.m6-pl { cursor: default; color: var(--c-mute); }
 .m6-health .m6-pl.idle { margin-left: auto; font-size: 11.5px; padding: 0 8px; }
 
 .m6-drawer { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--c-line); }
-.m6-drawer input[type="search"], .m6-drawer select, .m6-search { height: 28px; min-width: 0; padding: 0 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); font: 12.5px inherit; caret-color: var(--acc); }
+.m6-drawer input[type="search"], .m6-drawer select, .m6-search { height: 28px; min-width: 0; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-in); background: var(--bg); color: var(--fg); font: 12.5px inherit; caret-color: var(--acc); }
 .m6-drawer input[type="search"] { flex: 1 1 140px; }
 .m6-search { width: 100%; }
 .m6-drawer input::placeholder, .m6-search::placeholder, .m6-memo::placeholder { color: var(--c-mute); }
-.m6-memo { width: 100%; min-width: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--bg); color: var(--fg); font: 12.5px/1.45 inherit; resize: vertical; caret-color: var(--acc); }
+.m6-memo { width: 100%; min-width: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--line-in); background: var(--bg); color: var(--fg); font: 12.5px/1.45 inherit; resize: vertical; caret-color: var(--acc); }
 .m6-memo:focus { border-color: var(--acc); outline: 2px solid var(--acc); outline-offset: 2px; }
 
 .m6-btn { display: inline-flex; align-items: center; justify-content: center; height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--c-line); background: var(--sub); color: var(--fg); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
@@ -624,10 +622,10 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
 .thm-seg button[aria-checked="true"] { background: var(--sel); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line-in); }
 .thm-seg svg { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .thm-now { font-size: 11px; font-weight: 500; color: var(--mute); }
-html.thm-lock .thm-seg { display: none; }
 @media (max-width: 1023px) {
-  .thm-seg button { width: 34px; height: 24px; padding: 0; }
-  .thm-seg .thm-lb, .thm-seg .thm-now { display: none; }
+  .thm-seg { height: auto; }
+  .thm-seg button { width: 34px; min-width: 34px; height: 32px; padding: 0; }
+  .thm-seg .thm-lb { display: none; }
 }
 html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: none !important; }
 @media (prefers-reduced-motion: reduce) {
@@ -642,7 +640,7 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
     <span class="ttl">콘솔</span>
     <div class="hdr-slot" id="hdr-slot"></div>
     <span class="s-badge tone-muted" id="sse-badge" role="status"><span class="s-dot"></span>SSE 연결 중</span>
-    <div class="thm-seg" id="thm-seg" role="radiogroup" aria-label="화면 테마"><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="system" title="시스템"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg><span class="thm-lb">시스템</span><span class="thm-now" id="thm-now"></span></button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="dark" title="다크"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1z"/></svg><span class="thm-lb">다크</span></button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="light" title="라이트"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg><span class="thm-lb">라이트</span></button></div>
+    <div class="thm-seg" id="thm-seg" role="radiogroup" aria-label="화면 테마"><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="system" aria-label="시스템" title="시스템"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg><span class="thm-lb">시스템</span></button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="dark" aria-label="다크" title="다크"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1z"/></svg><span class="thm-lb">다크</span></button><button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="light" aria-label="라이트" title="라이트"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg><span class="thm-lb">라이트</span></button></div><span class="thm-now" id="thm-now" aria-live="polite"></span>
   </header>
 
   <div>
@@ -695,7 +693,8 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
   }
   function applyTheme(mode) {
     const r = document.documentElement;
-    const eff = mode === 'system' ? (themeMq.matches ? 'light' : 'dark') : mode;
+    const osTheme = themeMq.matches ? 'light' : 'dark';
+    const eff = mode === 'system' ? osTheme : mode;
     r.classList.add('thm-swap');
     r.dataset.themeMode = mode;
     r.dataset.theme = eff;
@@ -706,7 +705,7 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
       const on = b.dataset.mode === mode;
       b.setAttribute('aria-checked', on ? 'true' : 'false');
       b.tabIndex = on ? 0 : -1;
-      b.title = b.dataset.mode === 'system' ? `OS 설정을 따름 · 지금 ${THEME_LABEL[eff]}` : `${THEME_LABEL[b.dataset.mode]} 테마`;
+      b.title = b.dataset.mode === 'system' ? `OS 설정을 따름 · 지금 ${THEME_LABEL[osTheme]}` : `${THEME_LABEL[b.dataset.mode]} 테마`;
     });
     const now = $('#thm-now');
     if (now) now.textContent = mode === 'system' ? `지금 ${THEME_LABEL[eff]}` : '';
@@ -718,7 +717,6 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
   }
   (() => {
     const seg = $('#thm-seg');
-    if (themeUrl && themeUrl !== 'system') document.documentElement.classList.add('thm-lock');
     seg.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-mode]');
       if (b) pickTheme(b.dataset.mode);
@@ -727,11 +725,12 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
       const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
       if (!d) return;
       e.preventDefault();
+      e.stopPropagation();
       const next = THEME_MODES[(THEME_MODES.indexOf(themeMode()) + d + THEME_MODES.length) % THEME_MODES.length];
       pickTheme(next);
       seg.querySelector(`button[data-mode="${next}"]`).focus();
     });
-    themeMq.addEventListener('change', () => { if (themeMode() === 'system') applyTheme('system'); });
+    themeMq.addEventListener('change', () => applyTheme(themeMode()));
     applyTheme(themeMode());
   })();
 
@@ -2466,7 +2465,7 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
   $('#btn-toast-close').addEventListener('click', () => { $('#toast-banner').hidden = true; });
 
   document.addEventListener('keydown', (ev) => {
-    if (S.tab !== 'questions') return;
+    if (S.tab !== 'questions' || ev.defaultPrevented) return;
     if (ev.isComposing || ev.keyCode === 229) return;
     const active = document.activeElement;
     const tag = active ? active.tagName : '';

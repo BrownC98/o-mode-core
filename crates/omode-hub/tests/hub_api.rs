@@ -1667,9 +1667,9 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     assert!(html.contains("/api/v1/events/stream"));
     // MOCK-009 theme toggle: control, FOUC head script before styles, light tokens
     assert!(html.contains(r#"role="radiogroup" aria-label="화면 테마""#));
-    for mode in ["system", "dark", "light"] {
+    for (mode, label) in [("system", "시스템"), ("dark", "다크"), ("light", "라이트")] {
         assert!(html.contains(&format!(
-            r#"role="radio" aria-checked="false" tabindex="-1" data-mode="{mode}""#
+            r#"role="radio" aria-checked="false" tabindex="-1" data-mode="{mode}" aria-label="{label}""#
         )));
     }
     let fouc = html.find("omode_console_theme").expect("FOUC script");
