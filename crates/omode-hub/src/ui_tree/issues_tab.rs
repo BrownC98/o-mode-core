@@ -571,6 +571,18 @@ fn sort_dones_chrono(iss: &IssueTracking) -> Vec<&Todo> {
     v
 }
 
+/// Count distinct non-empty agents across active TODOs (canonicalized via `short_agent` + ASCII lowercase).
+fn distinct_active_agent_count(actives: &[&Todo]) -> usize {
+    let mut seen: Vec<String> = Vec::new();
+    for t in actives {
+        let key = short_agent(t.agent.as_deref()).to_ascii_lowercase();
+        if !key.is_empty() && !seen.contains(&key) {
+            seen.push(key);
+        }
+    }
+    seen.len()
+}
+
 fn sort_actives_urgency<'a>(
     iss: &'a IssueTracking,
     alerts: Option<&HashMap<i64, &'a TrackingAlert>>,
@@ -1370,7 +1382,8 @@ fn render_timeline(
     }
 
     if !actives.is_empty() {
-        if actives.len() >= 2 {
+        let parallel_agents = distinct_active_agent_count(&actives);
+        if parallel_agents >= 2 {
             let (mut doing_n, mut answer_n, mut check_n) = (0, 0, 0);
             for t in &actives {
                 let live = todo_live_info(t, alerts, stale_sec);
@@ -1411,7 +1424,7 @@ fn render_timeline(
                 key: Some(format!("tl_pb:{}", iss.id)),
                 title: Some(title),
                 subtitle: None,
-                badge: Some(format!("병렬 {}", actives.len())),
+                badge: Some(format!("병렬 {parallel_agents}")),
                 badge_tone: Some(Tone::Info),
                 tone: Some(Tone::Warn),
                 header_extra: vec![],
@@ -1428,19 +1441,13 @@ fn render_timeline(
                 pad: None,
                 tone: None,
                 indent: None,
-                children: vec![
-                    keyed_text("tl_act_hd", "작업 중", Some(Tone::Warn)),
-                    render_todo_card(
-                        ctx,
-                        actives[0],
-                        iss.id,
-                        alerts,
-                        questions,
-                        agents,
-                        stale_sec,
-                        false,
-                    ),
-                ],
+                children: std::iter::once(keyed_text("tl_act_hd", "작업 중", Some(Tone::Warn)))
+                    .chain(actives.iter().map(|t| {
+                        render_todo_card(
+                            ctx, t, iss.id, alerts, questions, agents, stale_sec, false,
+                        )
+                    }))
+                    .collect(),
             });
         }
     }
@@ -1765,12 +1772,12 @@ fn render_m6_run_card(
     let open = ctx.opt_bool(&open_key).unwrap_or(density == "full");
     let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
     let actives = sort_actives_urgency(iss, alerts);
-    let doing_n = actives.len();
+    let parallel_agents = distinct_active_agent_count(&actives);
 
     let mut stage_bits: Vec<String> = Vec::new();
     stage_bits.push(format!("{}/{}", stages.done_n, stages.total));
-    if doing_n >= 2 {
-        stage_bits.push(format!("병렬 {doing_n}"));
+    if parallel_agents >= 2 {
+        stage_bits.push(format!("병렬 {parallel_agents}"));
     } else if let Some(first_phase) = stages.cur.first() {
         stage_bits.push(first_phase.clone());
     } else if let Some(first_t) = actives.first()
@@ -1887,7 +1894,10 @@ fn render_wide_kanban_card(
     });
 
     let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
-    let doing_n = iss.working.iter().filter(|t| t.state == "doing").count();
+    let parallel_agents = {
+        let doing: Vec<&Todo> = iss.working.iter().filter(|t| t.state == "doing").collect();
+        distinct_active_agent_count(&doing)
+    };
     let card_kind = if iss.status == "closed" {
         "closed"
     } else if let Some((_, ref info)) = att {
@@ -1937,10 +1947,10 @@ fn render_wide_kanban_card(
             children: pj_items,
         });
     }
-    if doing_n >= 2 {
+    if parallel_agents >= 2 {
         header_extra.push(keyed_badge(
             "ix_par",
-            format!("병렬 {doing_n}"),
+            format!("병렬 {parallel_agents}"),
             Some(Tone::Info),
             false,
         ));

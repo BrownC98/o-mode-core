@@ -3726,7 +3726,7 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
         Method::POST,
         "/api/v1/issues/201/todos",
         Some(tok),
-        Some(json!({ "text": long_text, "state": "doing", "agent": "herdr://wsl/t201" })),
+        Some(json!({ "text": long_text, "state": "doing", "agent": "herdr://wsl/t202" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -6003,15 +6003,17 @@ fn issue150_buttons(v: &Value, out: &mut Vec<(String, Value)>) {
 async fn issue150_issue_tree(status: &str, todos: Vec<Value>, query: &str) -> Value {
     let tok = "issue150-token";
     let (_tmp, app) = test_app(Some(tok)).await;
-    let (st, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/agents",
-        Some(tok),
-        Some(json!({ "uri": "herdr://wsl/t402", "role": "worker-mid", "program": "claude", "status": status, "project": "/path/to/o-mode-core" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    for uri in ["herdr://wsl/t402", "herdr://wsl/t403"] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/agents",
+            Some(tok),
+            Some(json!({ "uri": uri, "role": "worker-mid", "program": "claude", "status": status, "project": "/path/to/o-mode-core" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -6099,7 +6101,7 @@ async fn hub_api_parallel_header_splits_answer_terminal_and_working() {
         "working",
         vec![
             json!({ "text": "Work todo", "state": "doing", "agent": "herdr://wsl/t402" }),
-            json!({ "text": "Ask todo", "state": "ask", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "Ask todo", "state": "ask", "agent": "herdr://wsl/t403" }),
         ],
         "viewport=wide",
     )
@@ -6123,7 +6125,7 @@ async fn hub_api_parallel_header_splits_answer_terminal_and_working() {
         "blocked",
         vec![
             json!({ "text": "One", "state": "doing", "agent": "herdr://wsl/t402" }),
-            json!({ "text": "Two", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "Two", "state": "doing", "agent": "herdr://wsl/t403" }),
         ],
         "viewport=wide",
     )
@@ -6133,6 +6135,67 @@ async fn hub_api_parallel_header_splits_answer_terminal_and_working() {
         s.contains("병렬 실행 · 0 작업 중 · 2 터미널 확인"),
         "blocked title: {s}"
     );
+}
+
+#[tokio::test]
+async fn hub_api_same_agent_multiple_doing_todos_not_parallel() {
+    let compact = "viewport=compact&state=%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22compact%22%7D";
+    let not_parallel = |s: &str| {
+        for bad in ["병렬 실행", "병렬 2", "tl_pb:", "ix_par"] {
+            assert!(!s.contains(bad), "unexpected {bad}: {s}");
+        }
+    };
+
+    // One agent, two spellings (prefix + case): not parallel; both TODOs render.
+    let todos = || {
+        vec![
+            json!({ "text": "Umbrella todo", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "Step todo", "state": "doing", "agent": "WSL/T402" }),
+        ]
+    };
+    let open = "viewport=wide&state=%7B%22open%3A402%22%3Atrue%7D";
+    let s = issue150_issue_tree("working", todos(), open)
+        .await
+        .to_string();
+    not_parallel(&s);
+    assert!(s.contains("tl_act_one:"), "single-agent block: {s}");
+    assert!(s.contains("Umbrella todo") && s.contains("Step todo"), "{s}");
+    let s = issue150_issue_tree("working", todos(), compact)
+        .await
+        .to_string();
+    not_parallel(&s);
+    assert!(s.contains("m6_ic_run"), "compact run card: {s}");
+
+    // Two unassigned doing TODOs: not parallel.
+    let s = issue150_issue_tree(
+        "working",
+        vec![
+            json!({ "text": "Free one", "state": "doing" }),
+            json!({ "text": "Free two", "state": "doing" }),
+        ],
+        "viewport=wide",
+    )
+    .await
+    .to_string();
+    assert!(!s.contains("병렬"), "unassigned: {s}");
+
+    // Two agents, three doing TODOs: parallel, counted by agent.
+    let three = || {
+        vec![
+            json!({ "text": "A one", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "A two", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "B one", "state": "doing", "agent": "herdr://wsl/t403" }),
+        ]
+    };
+    for q in [open, compact] {
+        let s = issue150_issue_tree("working", three(), q).await.to_string();
+        assert!(s.contains("병렬 2"), "{q}: {s}");
+        assert!(!s.contains("병렬 3"), "{q}: {s}");
+    }
+    let s = issue150_issue_tree("working", three(), open)
+        .await
+        .to_string();
+    assert!(s.contains("병렬 실행"), "{s}");
 }
 
 #[tokio::test]
