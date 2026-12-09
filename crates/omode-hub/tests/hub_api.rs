@@ -3903,6 +3903,85 @@ async fn hub_api_legitimate_wait_is_not_unreported_idle() {
 }
 
 #[tokio::test]
+async fn hub_api_stop_hook_idle_overridden_by_active_child_and_waiting_evidence() {
+    let tok = "stop149-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    for payload in [
+        json!({ "uri": "herdr://wsl/s1", "role": "lead", "status": "working" }),
+        json!({ "uri": "herdr://wsl/s1c", "role": "worker-mid", "status": "working",
+               "parent_uri": "herdr://wsl/s1" }),
+        json!({ "uri": "herdr://wsl/s2", "role": "lead", "status": "working" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let mut ids = Vec::new();
+    for (name, evidence) in [("s1", Value::Null), ("s2", json!({ "waiting": "agent" }))] {
+        let mut todo = json!({
+            "n": 1, "text": format!("stop case {name}"),
+            "agent": format!("herdr://wsl/{name}"), "state": "doing"
+        });
+        if !evidence.is_null() {
+            todo["evidence"] = evidence;
+        }
+        let (st, iss) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "title": format!("stop {name}"), "todos": [todo] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        ids.push(iss["id"].as_i64().unwrap());
+    }
+
+    // Stop hook: s1 (child only) is forced to unreported_idle; s2 (waiting evidence) keeps liveness.
+    for name in ["s1", "s2"] {
+        let (st, r) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/hooks/ingest",
+            Some(tok),
+            Some(json!({ "event": "Stop", "cli": "claude", "agent_uri": format!("herdr://wsl/{name}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if name == "s1" {
+            assert_eq!(r["liveness"], "unreported_idle", "hook result for {name}");
+        } else {
+            assert_ne!(r["liveness"], "unreported_idle", "hook result for {name}");
+        }
+    }
+
+    // Tracking: stale stored unreported_idle + live lead + active child -> active.
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    for i in 0..2 {
+        assert_eq!(tr["issues"][i]["working"][0]["liveness"], "active", "issue index {i}");
+    }
+    assert_eq!(tr["unreported_idle_todos"].as_array().unwrap().len(), 0);
+    assert_eq!(tr["stalled_todos"].as_array().unwrap().len(), 0);
+
+    // Child finishes -> s1 is reported again.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({ "uri": "herdr://wsl/s1c", "status": "done", "parent_uri": "herdr://wsl/s1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let idle = tr["unreported_idle_todos"].as_array().unwrap();
+    assert_eq!(idle.len(), 1);
+    assert_eq!(idle[0]["issue_id"].as_i64().unwrap(), ids[0]);
+}
+
+#[tokio::test]
 async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     fn collect_open_url_buttons<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
         if let Some(obj) = v.as_object() {

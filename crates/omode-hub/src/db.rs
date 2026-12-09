@@ -346,6 +346,13 @@ fn todo_has_waiting_evidence(td: &Todo) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn todo_phase_is_waiting(td: &Todo) -> bool {
+    td.phase
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("waiting"))
+}
+
 fn todo_has_error_evidence(td: &Todo) -> bool {
     td.evidence
         .as_ref()
@@ -2228,10 +2235,15 @@ impl HubDb {
                             (liv, Some(ts.clone()), note)
                         }
                         "Stop" | "StopCancelled" | "SessionEnd" => {
-                            let liv = if matches!(
-                                existing.liveness,
-                                Some(TodoLiveness::Errored | TodoLiveness::WaitingHuman)
-                            ) {
+                            let declares_wait = canonical_event != "SessionEnd"
+                                && (todo_has_waiting_evidence(&existing)
+                                    || todo_phase_is_waiting(&existing));
+                            let liv = if declares_wait
+                                || matches!(
+                                    existing.liveness,
+                                    Some(TodoLiveness::Errored | TodoLiveness::WaitingHuman)
+                                )
+                            {
                                 existing.liveness
                             } else if existing.state == "doing" {
                                 Some(TodoLiveness::UnreportedIdle)
@@ -4497,14 +4509,9 @@ impl HubDb {
                         // A live agent that waits on a child, a background job or a baton is healthy.
                         let is_legitimate_wait = matched_agent
                             .is_some_and(|a| !is_agent_exited_status(a.status.as_deref()))
-                            && td.liveness != Some(TodoLiveness::UnreportedIdle)
                             && (todo_has_waiting_evidence(&td)
                                 || agent_has_active_child
-                                || td
-                                    .phase
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .is_some_and(|p| p.eq_ignore_ascii_case("waiting")));
+                                || todo_phase_is_waiting(&td));
 
                         if issue.status == "open" {
                             if td.liveness == Some(TodoLiveness::Errored)
@@ -4557,11 +4564,11 @@ impl HubDb {
                                     .is_some_and(|a| is_agent_blocked_status(a.status.as_deref()))
                             {
                                 td.liveness = Some(TodoLiveness::WaitingHuman);
-                            } else if td.liveness == Some(TodoLiveness::UnreportedIdle)
-                                || (has_agent
-                                    && !is_legitimate_wait
-                                    && matched_agent
-                                        .is_none_or(|a| !is_agent_active_status(a.status.as_deref())))
+                            } else if !is_legitimate_wait
+                                && (td.liveness == Some(TodoLiveness::UnreportedIdle)
+                                    || (has_agent
+                                        && matched_agent
+                                            .is_none_or(|a| !is_agent_active_status(a.status.as_deref()))))
                             {
                                 td.liveness = Some(TodoLiveness::UnreportedIdle);
                                 let reason = match matched_agent {
