@@ -1665,6 +1665,22 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     assert!(html.contains("/api/v1/ui/tree"));
     assert!(html.contains("/api/v1/ui/action"));
     assert!(html.contains("/api/v1/events/stream"));
+    // MOCK-009 theme toggle: control, FOUC head script before styles, light tokens
+    assert!(html.contains(r#"role="radiogroup" aria-label="화면 테마""#));
+    for (mode, label) in [("system", "시스템"), ("dark", "다크"), ("light", "라이트")] {
+        assert!(html.contains(&format!(
+            r#"role="radio" aria-checked="false" tabindex="-1" data-mode="{mode}" aria-label="{label}""#
+        )));
+    }
+    let fouc = html.find("omode_console_theme").expect("FOUC script");
+    assert!(
+        fouc < html.find("<style>").unwrap(),
+        "theme script must run before styles"
+    );
+    assert!(html.contains(r#"<meta name="theme-color""#));
+    assert!(html.contains(r#":root[data-theme="light"]"#));
+    assert!(html.contains("--bg: #f6f8fa;"));
+    assert!(!html.contains(r#"style="color-scheme: dark""#));
 
     // 2. D3=2 auth status: reads stay open, writes require Bearer token
     let (st, auth_anon) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
