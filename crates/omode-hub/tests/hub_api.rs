@@ -3593,20 +3593,22 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     }
 
     // 2. Seed agent + issue with done fold, parallel errored/asking todos, sub-steps, remaining todo, open question
-    let (st, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/agents",
-        Some(tok),
-        Some(json!({
-            "uri": "herdr://wsl/t201",
-            "role": "worker-high",
-            "status": "working",
-            "project": "/path/to/o-mode-core"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    for uri in ["herdr://wsl/t201", "herdr://wsl/t203", "herdr://wsl/t204", "herdr://wsl/t205"] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/agents",
+            Some(tok),
+            Some(json!({
+                "uri": uri,
+                "role": "worker-high",
+                "status": "working",
+                "project": "/path/to/o-mode-core"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
 
     let (st, _) = send_json(
         &app,
@@ -3732,13 +3734,17 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert_eq!(st, StatusCode::CREATED);
 
     // Active #9 stalled, #10 idle (unreported), #11 errored without error_reason
-    for (text, liv) in [("Stalled task", "stalled"), ("Idle task", "unreported_idle"), ("Errored no reason", "errored")] {
+    for (text, liv, ag) in [
+        ("Stalled task", "stalled", "herdr://wsl/t203"),
+        ("Idle task", "unreported_idle", "herdr://wsl/t204"),
+        ("Errored no reason", "errored", "herdr://wsl/t205"),
+    ] {
         let (st, _) = send_json(
             &app,
             Method::POST,
             "/api/v1/issues/201/todos",
             Some(tok),
-            Some(json!({ "text": text, "state": "doing", "agent": "herdr://wsl/t201", "liveness": liv })),
+            Some(json!({ "text": text, "state": "doing", "agent": ag, "liveness": liv })),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
@@ -4211,9 +4217,9 @@ async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    for (text, doc) in [
-        ("Standard mockup evidence", mock_path),
-        ("Korean doc evidence", custom_path),
+    for (text, doc, ag) in [
+        ("Standard mockup evidence", mock_path, "herdr://wsl/t159"),
+        ("Korean doc evidence", custom_path, "herdr://wsl/t160"),
     ] {
         let (st, _) = send_json(
             &app,
@@ -4223,7 +4229,7 @@ async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
             Some(json!({
                 "text": text,
                 "state": "doing",
-                "agent": "herdr://wsl/t159",
+                "agent": ag,
                 "evidence": { "doc": doc }
             })),
         )
@@ -6146,7 +6152,9 @@ async fn hub_api_same_agent_multiple_doing_todos_not_parallel() {
         }
     };
 
-    // One agent, two spellings (prefix + case): not parallel; both TODOs render.
+    // One agent, two spellings (prefix + case): starting the 2nd doing TODO demotes the 1st
+    // to queued (`todo`), so only 1 active card renders under `tl_act_one:` and the 1st stays
+    // visible under `아직 안 한 일`.
     let todos = || {
         vec![
             json!({ "text": "Umbrella todo", "state": "doing", "agent": "herdr://wsl/t402" }),
@@ -6160,6 +6168,11 @@ async fn hub_api_same_agent_multiple_doing_todos_not_parallel() {
     not_parallel(&s);
     assert!(s.contains("tl_act_one:"), "single-agent block: {s}");
     assert!(s.contains("Umbrella todo") && s.contains("Step todo"), "{s}");
+    assert!(
+        s.contains("\"key\":\"todo:402:2:doing\"") && !s.contains("\"key\":\"todo:402:1:doing\""),
+        "only one active card for same agent: {s}"
+    );
+    assert!(s.contains("아직 안 한 일 1"), "demoted todo visible in remaining: {s}");
     let s = issue150_issue_tree("working", todos(), compact)
         .await
         .to_string();
@@ -6179,7 +6192,7 @@ async fn hub_api_same_agent_multiple_doing_todos_not_parallel() {
     .to_string();
     assert!(!s.contains("병렬"), "unassigned: {s}");
 
-    // Two agents, three doing TODOs: parallel, counted by agent.
+    // Two agents, three doing TODOs: same-agent 1st TODO demotes to remaining; parallel shows 2.
     let three = || {
         vec![
             json!({ "text": "A one", "state": "doing", "agent": "herdr://wsl/t402" }),
@@ -6195,7 +6208,67 @@ async fn hub_api_same_agent_multiple_doing_todos_not_parallel() {
     let s = issue150_issue_tree("working", three(), open)
         .await
         .to_string();
-    assert!(s.contains("병렬 실행"), "{s}");
+    assert!(s.contains("병렬 실행 · 2 작업 중"), "counts 2 active cards: {s}");
+    assert!(s.contains("아직 안 한 일 1"), "A one visible in remaining: {s}");
+}
+
+#[tokio::test]
+async fn hub_api_update_todo_demotes_same_agent_other_doing_todos() {
+    let tok = "issue165-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 501, "title": "single agent patch", "by": "herdr://wsl/t501" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    for (text, state, agent) in [
+        ("First", "doing", "herdr://wsl/t501"),
+        ("Second", "todo", "wsl/t501"),
+        ("Other agent", "doing", "herdr://wsl/t502"),
+        ("Asking", "ask", "herdr://wsl/t501"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/501/todos",
+            Some(tok),
+            Some(json!({ "text": text, "state": state, "agent": agent })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // PATCH todo #2 to doing -> demotes #1 (same agent doing), preserves #3 (other agent) and #4 (ask).
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/issues/501/todos/2",
+        Some(tok),
+        Some(json!({ "state": "doing" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, iss) = send_json(&app, Method::GET, "/api/v1/issues/501", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let todos = iss["todos"].as_array().expect("todos");
+    let state_of = |n: i64| {
+        todos
+            .iter()
+            .find(|t| t["n"].as_i64() == Some(n))
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(state_of(1), "todo");
+    assert_eq!(state_of(2), "doing");
+    assert_eq!(state_of(3), "doing");
+    assert_eq!(state_of(4), "ask");
 }
 
 #[tokio::test]

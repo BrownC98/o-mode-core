@@ -30,6 +30,19 @@ const ISSUE_KNOWN: &[&str] = &[
     "id", "title", "status", "by", "created", "updated", "closed", "acked_at", "ackedAt",
     "allDone", "todos",
 ];
+
+pub(crate) fn canonical_agent_key(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    for p in ["herdr://", "paseo://", "loom://", "orca://"] {
+        let pb = p.as_bytes();
+        if s.len() >= pb.len() && s.as_bytes()[..pb.len()].eq_ignore_ascii_case(pb) {
+            return s[pb.len()..].to_ascii_lowercase();
+        }
+    }
+    s.to_ascii_lowercase()
+}
 const TODO_KNOWN: &[&str] = &[
     "n",
     "text",
@@ -1346,6 +1359,41 @@ impl HubDb {
             .ok_or_else(|| HubError::not_found("issue_not_found", format!("Issue #{id} not found")))
     }
 
+    async fn demote_same_agent_doing_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        issue_id: i64,
+        keep_n: i64,
+        agent: Option<&str>,
+        ts: &str,
+    ) -> Result<usize, HubError> {
+        let key = canonical_agent_key(agent);
+        if key.is_empty() {
+            return Ok(0);
+        }
+        let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT n, agent FROM todos WHERE issue_id = ? AND n != ? AND state = 'doing' AND agent IS NOT NULL",
+        )
+        .bind(issue_id)
+        .bind(keep_n)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut demoted = 0usize;
+        for (other_n, other_agent) in rows {
+            if canonical_agent_key(other_agent.as_deref()) == key {
+                sqlx::query(
+                    "UPDATE todos SET state = 'todo', liveness = 'queued', updated_at = ? WHERE issue_id = ? AND n = ?",
+                )
+                .bind(ts)
+                .bind(issue_id)
+                .bind(other_n)
+                .execute(&mut **tx)
+                .await?;
+                demoted += 1;
+            }
+        }
+        Ok(demoted)
+    }
+
     pub async fn upsert_todo(
         &self,
         raw_issue: &str,
@@ -1388,22 +1436,25 @@ impl HubDb {
         let ts = input.updated.clone().unwrap_or_else(now_iso);
         let val = serde_json::to_value(&input)?;
         Self::upsert_todo_row_tx(&mut tx, issue_id, n, val.as_object().unwrap(), Some(&ts)).await?;
+        let row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
+            .bind(issue_id)
+            .bind(n)
+            .fetch_one(&mut *tx)
+            .await?;
+        let todo = Self::row_to_todo(&row);
+        if todo.state == "doing" && todo.agent.is_some() {
+            Self::demote_same_agent_doing_tx(&mut tx, issue_id, n, todo.agent.as_deref(), &ts).await?;
+        }
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
             .bind(&ts)
             .bind(issue_id)
             .execute(&mut *tx)
             .await?;
         Self::settle_issue_tx(&mut tx, issue_id).await?;
-        let row = sqlx::query("SELECT * FROM todos WHERE issue_id = ? AND n = ?")
-            .bind(issue_id)
-            .bind(n)
-            .fetch_one(&mut *tx)
-            .await?;
         let (status,): (String,) = sqlx::query_as("SELECT status FROM issues WHERE id = ?")
             .bind(issue_id)
             .fetch_one(&mut *tx)
             .await?;
-        let todo = Self::row_to_todo(&row);
         let ev = Self::log_event_tx(
             &mut tx,
             "todo.upsert",
@@ -1617,6 +1668,13 @@ impl HubDb {
         .bind(todo_n)
         .execute(&mut *tx)
         .await?;
+        if next_state == "doing"
+            && next_agent.is_some()
+            && (obj.contains_key("state") || obj.contains_key("agent"))
+        {
+            Self::demote_same_agent_doing_tx(&mut tx, issue_id, todo_n, next_agent.as_deref(), &ts)
+                .await?;
+        }
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
             .bind(&ts)
             .bind(issue_id)
@@ -1855,6 +1913,17 @@ impl HubDb {
         .bind(todo_n)
         .execute(&mut *tx)
         .await?;
+
+        if !is_passive && req.state.as_deref() == Some("doing") && existing.agent.is_some() {
+            Self::demote_same_agent_doing_tx(
+                &mut tx,
+                issue_id,
+                todo_n,
+                existing.agent.as_deref(),
+                &ts,
+            )
+            .await?;
+        }
 
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
             .bind(&ts)

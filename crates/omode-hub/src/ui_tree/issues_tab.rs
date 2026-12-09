@@ -571,16 +571,55 @@ fn sort_dones_chrono(iss: &IssueTracking) -> Vec<&Todo> {
     v
 }
 
-/// Count distinct non-empty agents across active TODOs (canonicalized via `short_agent` + ASCII lowercase).
+/// Count distinct non-empty agents across active TODOs (canonicalized via `canonical_agent_key`).
 fn distinct_active_agent_count(actives: &[&Todo]) -> usize {
     let mut seen: Vec<String> = Vec::new();
     for t in actives {
-        let key = short_agent(t.agent.as_deref()).to_ascii_lowercase();
+        let key = crate::db::canonical_agent_key(t.agent.as_deref());
         if !key.is_empty() && !seen.contains(&key) {
             seen.push(key);
         }
     }
     seen.len()
+}
+
+/// Ensure each non-empty canonical agent renders at most one active card in a timeline.
+/// Priority within the same agent: higher urgency first, then concrete work (steps/phase),
+/// then fresher timestamp, then higher `n` (e.g. step #4 beats umbrella #2).
+fn collapse_same_agent_actives<'a>(
+    actives: &[&'a Todo],
+    alerts: Option<&HashMap<i64, &'a TrackingAlert>>,
+) -> (Vec<&'a Todo>, Vec<&'a Todo>) {
+    let mut ranked: Vec<&'a Todo> = actives.to_vec();
+    ranked.sort_by(|a, b| {
+        let ua = todo_urgency(a, alerts);
+        let ub = todo_urgency(b, alerts);
+        let concrete = |t: &Todo| -> u8 {
+            let has_steps = t.steps.as_ref().is_some_and(|s| !s.is_empty());
+            let has_phase = t.phase.as_deref().is_some_and(|p| !p.trim().is_empty());
+            u8::from(has_steps || has_phase)
+        };
+        ua.cmp(&ub)
+            .then_with(|| concrete(b).cmp(&concrete(a)))
+            .then_with(|| {
+                let da = ts_ms(a.last_heartbeat.as_deref().or(Some(a.updated.as_str())));
+                let db = ts_ms(b.last_heartbeat.as_deref().or(Some(b.updated.as_str())));
+                db.cmp(&da)
+            })
+            .then_with(|| b.n.cmp(&a.n))
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut primary: Vec<&'a Todo> = Vec::new();
+    let mut overflow: Vec<&'a Todo> = Vec::new();
+    for t in ranked {
+        let key = crate::db::canonical_agent_key(t.agent.as_deref());
+        if t.state != "doing" || key.is_empty() || seen.insert(key) {
+            primary.push(t);
+        } else {
+            overflow.push(t);
+        }
+    }
+    (primary, overflow)
 }
 
 fn sort_actives_urgency<'a>(
@@ -1272,8 +1311,13 @@ fn render_timeline(
     stale_sec: i64,
 ) -> UiNode {
     let dones = sort_dones_chrono(iss);
-    let actives = sort_actives_urgency(iss, alerts);
-    let remaining = sort_remaining(iss);
+    let actives_raw = sort_actives_urgency(iss, alerts);
+    let (actives, overflow_actives) = collapse_same_agent_actives(&actives_raw, alerts);
+    let mut remaining = sort_remaining(iss);
+    if !overflow_actives.is_empty() {
+        remaining.extend(overflow_actives);
+        remaining.sort_by_key(|t| t.n);
+    }
     let mut parts: Vec<UiNode> = Vec::new();
 
     let done_row = |t: &Todo| -> UiNode {
@@ -2747,5 +2791,59 @@ pub(crate) fn build_issues_tab(
         tone: None,
         indent: None,
         children: panel_children,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omode_common::TodoStep;
+
+    fn mk_todo(n: i64, agent: Option<&str>, text: &str, with_step: bool) -> Todo {
+        Todo {
+            n,
+            text: text.to_string(),
+            agent: agent.map(str::to_string),
+            state: "doing".to_string(),
+            updated: "2026-12-09T05:00:00Z".to_string(),
+            qid: None,
+            dropped: None,
+            from: None,
+            from_state: None,
+            phase: None,
+            progress_note: None,
+            steps: with_step.then(|| {
+                vec![TodoStep {
+                    id: "s1".to_string(),
+                    text: "Step 1".to_string(),
+                    done: false,
+                    at: "2026-12-09T05:00:00Z".to_string(),
+                }]
+            }),
+            summary: None,
+            evidence: None,
+            last_heartbeat: Some("2026-12-09T05:00:00Z".to_string()),
+            liveness: Some(TodoLiveness::Active),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn collapse_same_agent_actives_keeps_single_concrete_card_per_agent() {
+        let umbrella = mk_todo(2, Some("herdr://wsl/t16j"), "Umbrella", false);
+        let step_work = mk_todo(4, Some("WSL/T16J"), "Concrete step", true);
+        let other = mk_todo(5, Some("herdr://wsl/t16k"), "Other agent", false);
+        let unassigned_a = mk_todo(6, None, "Unassigned A", false);
+        let unassigned_b = mk_todo(7, None, "Unassigned B", false);
+
+        let all = vec![&umbrella, &step_work, &other, &unassigned_a, &unassigned_b];
+        let (primary, overflow) = collapse_same_agent_actives(&all, None);
+        let primary_ns: Vec<i64> = primary.iter().map(|t| t.n).collect();
+        let overflow_ns: Vec<i64> = overflow.iter().map(|t| t.n).collect();
+
+        assert!(primary_ns.contains(&4), "concrete step #4 wins: {primary_ns:?}");
+        assert!(primary_ns.contains(&5), "other agent #5 stays: {primary_ns:?}");
+        assert!(primary_ns.contains(&6) && primary_ns.contains(&7), "unassigned stay: {primary_ns:?}");
+        assert_eq!(overflow_ns, vec![2], "umbrella #2 moves to overflow");
     }
 }
