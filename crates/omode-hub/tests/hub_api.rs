@@ -1717,10 +1717,11 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     let (st, mut roles_doc) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
     assert_eq!(st, StatusCode::OK);
 
-    // Reject Grok invariant violation (designer must stay claude-opus-5-5 / medium)
+    // Reject Grok invariant violation (Grok designer must stay claude-opus-5-5 / medium)
     let mut bad_roles = roles_doc.clone();
     for r in bad_roles["roles"].as_array_mut().unwrap() {
         if r["key"] == "designer" {
+            r["program"] = json!("grok");
             r["model"] = json!("gemini-4-neon");
         }
     }

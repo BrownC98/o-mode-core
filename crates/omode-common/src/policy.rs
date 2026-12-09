@@ -287,11 +287,6 @@ pub fn validate_role_invariants(
             "role {role_key}: program \"cursor\" is forbidden (must be \"grok\")"
         ));
     }
-    if program == "claude" {
-        return Err(format!(
-            "role {role_key}: program \"claude\" is forbidden for default roles (use --force-program on explicit human order)"
-        ));
-    }
     if program == "grok" {
         if role_key == "designer" {
             if model != GROK_DESIGNER_MODEL || effort != GROK_DESIGNER_EFFORT {
@@ -548,7 +543,7 @@ mod tests {
         assert_eq!(policy.roles.len(), 8);
 
         let designer = policy.role_by_key("designer").expect("designer role");
-        assert_eq!(designer.program, "grok");
+        assert_eq!(designer.program, "claude");
         assert_eq!(designer.model, GROK_DESIGNER_MODEL);
         assert_eq!(designer.effort, GROK_DESIGNER_EFFORT);
 
@@ -572,24 +567,26 @@ mod tests {
         assert!(validate_policy(&bad_cursor).unwrap_err().to_string().contains("forbidden"));
 
         let mut bad_planner = valid.clone();
-        bad_planner
+        let planner = bad_planner
             .roles
             .iter_mut()
             .find(|r| r.key == "planner")
-            .unwrap()
-            .model = GROK_DESIGNER_MODEL.into();
+            .unwrap();
+        planner.program = "grok".into();
+        planner.model = GROK_DESIGNER_MODEL.into();
         assert!(validate_policy(&bad_planner)
             .unwrap_err()
             .to_string()
             .contains("non-designer Grok role"));
 
         let mut bad_designer = valid.clone();
-        bad_designer
+        let designer = bad_designer
             .roles
             .iter_mut()
             .find(|r| r.key == "designer")
-            .unwrap()
-            .effort = "high".into();
+            .unwrap();
+        designer.program = "grok".into();
+        designer.effort = "high".into();
         assert!(validate_policy(&bad_designer)
             .unwrap_err()
             .to_string()

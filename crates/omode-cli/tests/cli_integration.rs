@@ -177,9 +177,9 @@ async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
 
     // Verify Herdr
     let hp = fs::read_to_string(herdr_roles.join("planner.md")).unwrap();
-    assert!(hp.contains("program: grok") && hp.contains("model: gemini-4-neon"));
+    assert!(hp.contains("program: claude") && hp.contains("model: claude-opus-5-5") && hp.contains("effort: medium"));
     let hd = fs::read_to_string(herdr_roles.join("designer.md")).unwrap();
-    assert!(hd.contains("model: claude-opus-5-5") && hd.contains("effort: medium"));
+    assert!(hd.contains("program: claude") && hd.contains("model: claude-opus-5-5") && hd.contains("effort: medium"));
     let herdr_intro = fs::read_to_string(herdr_roles.parent().unwrap().join("intro.md")).unwrap();
     assert!(herdr_intro.contains("{{role}}") && herdr_intro.contains("Raptor-3:"));
     let progs: Value = serde_json::from_str(&fs::read_to_string(&herdr_programs).unwrap()).unwrap();
@@ -198,7 +198,7 @@ async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
         .iter()
         .find(|p| p["name"] == "기획자")
         .unwrap();
-    assert_eq!(planner["provider"], "grok");
+    assert_eq!(planner["provider"], "claude");
     assert_eq!(planner["ids"], json!({ "WIN": "win-p", "WSL": "wsl-p" }));
 
     let baton: Value = serde_json::from_str(
@@ -234,13 +234,13 @@ async fn sync_dry_run_apply_with_backup_and_zero_drift_check() {
     assert_eq!(loom_settings["alwaysOn"]["oMode"], true);
     let roles = loom_settings["roles"].as_array().unwrap();
     assert!(roles.iter().find(|r| r["name"] == "총괄").unwrap()["agent"].is_null());
-    assert_eq!(roles.iter().find(|r| r["name"] == "코디").unwrap()["model"], "gemini-4-neon");
+    assert_eq!(roles.iter().find(|r| r["name"] == "코디").unwrap()["model"], "claude-opus-5-5");
     assert_eq!(roles.iter().find(|r| r["name"] == "디자이너").unwrap()["model"], "claude-opus-5-5");
 
     // Verify Orca
     let orca_jobs = fs::read_to_string(orca_dir.join("src/jobs.ts")).unwrap();
-    assert!(orca_jobs.contains("planner: { program: 'grok', model: 'gemini-4-neon', effort: 'high' }"));
-    assert!(orca_jobs.contains("designer: { program: 'grok', model: 'claude-opus-5-5', effort: 'medium' }"));
+    assert!(orca_jobs.contains("planner: { program: 'claude', model: 'claude-opus-5-5', effort: 'medium' }"));
+    assert!(orca_jobs.contains("designer: { program: 'claude', model: 'claude-opus-5-5', effort: 'medium' }"));
 
     // 4. Check passes with 0 drift
     let check_after = run_sync(&repo_root(), Some(cfg_str), SyncMode::Check, None)
