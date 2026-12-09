@@ -224,7 +224,7 @@ button { cursor: pointer; }
 .ox-td.doing{border-color:color-mix(in srgb,var(--c-working) 55%,transparent)}
 .ox-td.ask{border-color:color-mix(in srgb,var(--c-blocked) 55%,transparent)}
 .ox-td.stl{border-color:color-mix(in srgb,var(--c-warn) 70%,transparent)}
-.ox-td.idl,.ox-td.err{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent)}
+.ox-td.err{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent)}
 .ox-tdh{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
 .ox-bd{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
 .ox-bd.doing{color:var(--c-working);background:color-mix(in srgb,var(--c-working) 16%,transparent)}
@@ -257,7 +257,7 @@ button { cursor: pointer; }
 .ox-ev.err{color:var(--c-bad);border-color:color-mix(in srgb,var(--c-bad) 45%,transparent)}
 button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
 .ix-card{background:var(--c-card);border:1px solid var(--c-line);border-radius:9px;min-width:0}
-.ix-card.att.err,.ix-card.att.idl{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent);background:color-mix(in srgb,var(--c-bad) 6%,var(--c-card))}
+.ix-card.att.err{border-color:color-mix(in srgb,var(--c-bad) 70%,transparent);background:color-mix(in srgb,var(--c-bad) 6%,var(--c-card))}
 .ix-card.att.stl{border-color:color-mix(in srgb,var(--c-warn) 70%,transparent);background:color-mix(in srgb,var(--c-warn) 6%,var(--c-card))}
 .ix-card.att.ask{border-color:color-mix(in srgb,var(--c-blocked) 65%,transparent);background:color-mix(in srgb,var(--c-blocked) 5%,var(--c-card))}
 .ix-hd{display:grid;gap:3px;width:100%;padding:8px 10px 6px;background:none;border:0;border-radius:9px;text-align:left;color:var(--c-fg);cursor:pointer}
@@ -273,7 +273,7 @@ button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
 .ix-stage b{font-variant-numeric:tabular-nums}
 .ix-stage.ok{color:var(--c-done);background:color-mix(in srgb,var(--c-done) 14%,transparent)}
 .ix-stage.none{color:var(--c-mute);background:var(--c-sub)}
-.ix-stage.err,.ix-stage.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}
+.ix-stage.err{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}
 .ix-stage.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}
 .ix-stage.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
 .ix-tt{font-size:13.5px;font-weight:600;line-height:1.4;text-wrap:pretty;word-break:keep-all;overflow-wrap:anywhere}
@@ -288,7 +288,7 @@ button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
 .sg .p{color:var(--c-fg);white-space:nowrap}.sg .p::before{content:"✓ ";color:var(--c-done);font-weight:700}
 .sg .sep{color:var(--c-mute)}
 .sg .c{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:999px;font-weight:700;white-space:nowrap;color:var(--c-working);background:color-mix(in srgb,var(--c-working) 15%,transparent)}
-.sg .c.err,.sg .c.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}.sg .c.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}.sg .c.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
+.sg .c.err{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 14%,transparent)}.sg .c.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}.sg .c.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
 .sg .par{font-weight:500;color:var(--c-mute)}
 .sg .nx{white-space:nowrap}.sg .nxl{font-weight:700;color:var(--c-mute)}
 .sg .more{font-style:normal;white-space:nowrap}
@@ -347,6 +347,13 @@ span.m6-pl { cursor: default; color: var(--c-mute); }
 .m6-pl[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 600; }
 .m6-pl[aria-pressed="true"] b { color: var(--bg); }
 .m6-pl.icon { margin-left: auto; width: 30px; padding: 0; justify-content: center; font-size: 15px; flex: none; }
+.m6-inbox { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--info-bd); background: var(--info-bg); color: var(--info-fg); font-size: 12.5px; font-weight: 600; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m6-inbox > i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--info-fg); }
+.m6-inbox:hover { border-color: var(--info-fg); }
+.m6-inbox[aria-expanded="true"] { border-color: var(--info-fg); }
+[data-node-key="m6_inbox_hd"] { align-items: center; min-height: 32px; }
+[data-node-key="m6_inbox_hd"] > .m6-sh { margin: 0; }
+[data-node-key="m6_ack_all"] { flex: none; }
 .m6-pl.icon[aria-expanded="true"] { border-color: var(--acc); color: var(--acc); }
 .m6-health .m6-pl.idle { margin-left: auto; font-size: 11.5px; padding: 0 8px; }
 
@@ -373,7 +380,7 @@ span.m6-pl { cursor: default; color: var(--c-mute); }
 .m6-sh { display: flex; align-items: center; gap: 6px; margin: 2px 0 0; font-size: 12px; font-weight: 700; color: var(--c-mute); }
 .m6-sh::after { content: ""; flex: 1; height: 1px; background: var(--c-line); }
 .m6-sh.att { color: var(--blocked); }
-.m6-sh.new { color: var(--done); }
+.m6-sh.new { color: var(--info-fg); }
 .m6-sh.run { color: var(--working); }
 .m6-sh.warn { color: var(--c-warn); }
 .m6-proj { margin: 2px 0 0; font-size: 12px; font-weight: 600; color: var(--c-mute); }
@@ -1006,7 +1013,7 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
   function makeStageBadge(badgeText, cardKind) {
     let cls = '';
     if (cardKind === 'closed') cls = 'ok';
-    else if (cardKind === 'err' || cardKind === 'idl' || cardKind === 'stl' || cardKind === 'ask') cls = cardKind;
+    else if (cardKind === 'err' || cardKind === 'stl' || cardKind === 'ask') cls = cardKind;
     else if (String(badgeText || '').startsWith('TODO ')) cls = 'none';
     const sp = el('span', `ix-stage${cls ? ` ${cls}` : ''}`);
     const m = String(badgeText || '').match(/^(.*?)(\d+\/\d+)$/);
@@ -1102,9 +1109,9 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
       const parts = k.split(':');
       const issId = parts[1] || '';
       const kind = parts[2] || 'run';
-      const isAtt = kind === 'err' || kind === 'idl' || kind === 'stl' || kind === 'ask';
+      const isAtt = kind === 'err' || kind === 'stl' || kind === 'ask';
       const dotCls = kind === 'closed' ? 'done'
-        : (kind === 'err' || kind === 'idl') ? 'gone'
+        : kind === 'err' ? 'gone'
         : kind === 'stl' ? 'warn'
         : kind === 'ask' ? 'blocked'
         : 'working';
@@ -1516,7 +1523,7 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
 
     if (k.startsWith('m6_pf:') && t === 'button') {
       const fk = k.slice(6);
-      const cls = fk === 'att' ? 'bad' : fk === 'new' ? 'ok' : 'run';
+      const cls = fk === 'att' ? 'bad' : 'run';
       const b = el('button', `m6-pl ${cls}`);
       b.type = 'button';
       b.dataset.nodeKey = k;
@@ -1526,6 +1533,19 @@ html.thm-swap *, html.thm-swap *::before, html.thm-swap *::after { transition: n
       b.appendChild(dot);
       b.appendChild(document.createTextNode(`${node.label || ''} `));
       b.appendChild(el('b', '', node.badge ?? '0'));
+      b.addEventListener('click', () => dispatchAction(node.action));
+      return b;
+    }
+
+    if (k === 'm6_inbox' && t === 'button') {
+      const b = el('button', 'm6-inbox');
+      b.type = 'button';
+      b.dataset.nodeKey = k;
+      b.setAttribute('aria-expanded', node.pressed ? 'true' : 'false');
+      const dot = el('i');
+      dot.setAttribute('aria-hidden', 'true');
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(node.label || ''));
       b.addEventListener('click', () => dispatchAction(node.action));
       return b;
     }

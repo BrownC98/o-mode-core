@@ -64,13 +64,28 @@ pub async fn post_ui_action(
 
     let message = match action_name {
         "ack_issue" => {
-            let id_str = req
-                .payload
-                .get("id")
-                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| HubError::bad_request("missing_issue_id", "Missing issue id"))?;
-            state.db.ack_issue(&id_str, Some("console")).await?;
+            let as_id = |v: &Value| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let ids: Vec<String> = match req.payload.get("ids") {
+                Some(Value::Array(a)) => a.iter().filter_map(as_id).collect(),
+                Some(_) => Vec::new(),
+                None => req.payload.get("id").and_then(as_id).into_iter().collect(),
+            };
+            if ids.is_empty() {
+                return Err(HubError::bad_request("missing_issue_id", "Missing issue id").into());
+            }
+            for id in &ids {
+                state.db.ack_issue(id, Some("console")).await?;
+            }
+            // Collapse the inbox once no closed issue waits for ack, so it starts closed next time.
+            let left = state.db.list_issues(Some("closed")).await?;
+            if !left.items.iter().any(|i| i.acked_at.as_deref().is_none_or(|s| s.trim().is_empty())) {
+                clear_keys.push("issue_inbox_open".to_string());
+            }
             String::new()
         }
         "answer_question" => {

@@ -4934,7 +4934,7 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // 5. Verify actionable tab badges & Issues tab strict ordering (att -> new -> run)
+    // 5. Verify actionable tab badges & Issues tab strict ordering (inbox -> att -> run)
     let (st, iss_tree) = send_json(
         &app,
         Method::GET,
@@ -4958,11 +4958,35 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert_eq!(tabs[3]["id"], "docs");
     assert!(tabs[3]["badge"].is_null(), "문서 tab must omit pending-review badge (belongs to 질문 tab)");
 
+    // MOCK-010: default = collapsed inbox button, no inline list, no `새 완료` pulse button.
     let iss_s = serde_json::to_string(&iss_tree["body"]).unwrap();
+    assert!(iss_s.contains("\"key\":\"m6_inbox\""), "unacked closed issue must show m6_inbox");
+    assert!(iss_s.contains("방금 끝남 · 1건 확인 ▸"));
+    assert!(!iss_s.contains("\"key\":\"m6_grp:new\""), "inbox list hidden while collapsed");
+    assert!(!iss_s.contains("\"key\":\"m6_sh:new\""));
+    assert!(!iss_s.contains("m6_nc:302"));
+    assert!(!iss_s.contains("m6_pf:new"), "새 완료 pulse button is gone");
+
+    // Open inbox: inbox list (under its button) -> att -> run.
+    let open_state = urlencoding_simple(&serde_json::to_string(&json!({ "issue_inbox_open": true })).unwrap());
+    let (st, open_tree) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={open_state}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iss_s = serde_json::to_string(&open_tree["body"]).unwrap();
     let pos_att = iss_s.find("\"key\":\"m6_grp:att\"").expect("missing m6_grp:att");
     let pos_new = iss_s.find("\"key\":\"m6_grp:new\"").expect("missing m6_grp:new");
     let pos_run = iss_s.find("\"key\":\"m6_grp:run\"").expect("missing m6_grp:run");
-    assert!(pos_att < pos_new && pos_new < pos_run, "order must be att -> new -> run");
+    assert!(pos_new < pos_att && pos_att < pos_run, "order must be inbox -> att -> run");
+    assert!(iss_s.contains("방금 끝남 · 1건 확인 ▾"));
+    assert!(iss_s.contains("\"pressed\":true"));
+    assert!(iss_s.contains("방금 끝남 1건 · 최근순"));
+    assert!(iss_s.contains("\"key\":\"m6_ack_all\""));
     assert!(!iss_s.contains("\"key\":\"m6_grp:past\""), "past issues hidden by default");
     assert!(iss_s.contains("4탭 모두 400px 사이드바에 맞췄습니다"));
     assert!(!iss_s.contains("deadbeef99"), "D1: new-done card must not show commit hash");
@@ -4992,6 +5016,11 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert!(after_tabs[0].get("dot").is_none(), "green dot must disappear after ack");
     let after_iss_s = serde_json::to_string(&ack_res["tree"]["body"]).unwrap();
     assert!(!after_iss_s.contains("\"key\":\"m6_grp:new\""));
+    assert!(!after_iss_s.contains("\"key\":\"m6_inbox\""), "0 unacked -> no inbox button");
+    assert!(
+        ack_res["clear_keys"].as_array().unwrap().iter().any(|k| k == "issue_inbox_open"),
+        "last ack must reset issue_inbox_open"
+    );
 
     // 7. Questions tab: multi-part tabs -> review -> single batch submit -> decision log option text
     let q_state = serde_json::to_string(&json!({
@@ -6462,4 +6491,133 @@ async fn hub_api_roles_sdui_create_save_delete() {
     let (st, _) = send_json(&app, Method::GET, "/api/v1/roles/qa-bot", None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     drop(tmp);
+}
+
+#[tokio::test]
+async fn hub_api_mock010_new_done_inbox_batch_ack() {
+    let tok = "tok-m10";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let tree = |state: Value| {
+        let app = app.clone();
+        async move {
+            let enc = urlencoding_simple(&serde_json::to_string(&state).unwrap());
+            let (st, v) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={enc}"),
+                Some(tok),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            serde_json::to_string(&v["body"]).unwrap()
+        }
+    };
+
+    // 0 unacked closed issues: no inbox node at all (even if state says open).
+    let s = tree(json!({ "issue_inbox_open": true })).await;
+    assert!(!s.contains("m6_inbox") && !s.contains("m6_grp:new"));
+
+    for id in [401, 402] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "id": id, "title": format!("끝난 이슈 {id}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/issues/{id}/todos"),
+            Some(tok),
+            Some(json!({ "text": "done work", "state": "done", "summary": "끝" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Collapsed (default): button only.
+    let s = tree(json!({})).await;
+    assert!(s.contains("방금 끝남 · 2건 확인 ▸"));
+    assert!(!s.contains("\"pressed\":true"));
+    assert!(!s.contains("m6_grp:new") && !s.contains("m6_nc:") && !s.contains("m6_pf:new"));
+
+    // Expanded: header, ack-all button, one card per issue.
+    let s = tree(json!({ "issue_inbox_open": true })).await;
+    assert!(s.contains("방금 끝남 · 2건 확인 ▾"));
+    assert!(s.contains("방금 끝남 2건 · 최근순"));
+    assert!(s.contains("\"key\":\"m6_ack_all\"") && s.contains("모두 확인"));
+    assert!(s.contains("m6_nc:401") && s.contains("m6_nc:402"));
+
+    // Legacy fleet value `new` behaves like `all`.
+    let s = tree(json!({ "issue_fleet": "new" })).await;
+    assert!(s.contains("m6_inbox"));
+
+    // Bad `ids` payloads are rejected.
+    for payload in [json!({ "ids": [] }), json!({ "ids": "x" }), json!({})] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/ui/action",
+            Some(tok),
+            Some(json!({ "action": "ack_issue", "payload": payload, "tab": "issues", "viewport": "compact" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    // Single ack keeps the inbox state while another issue still waits.
+    let (st, res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "ack_issue", "payload": { "id": 401 }, "tab": "issues", "viewport": "compact",
+            "state": { "issue_inbox_open": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(res.get("clear_keys").is_none(), "no reset while another issue waits");
+    assert!(serde_json::to_string(&res["tree"]["body"]).unwrap().contains("방금 끝남 · 1건 확인"));
+
+    // Batch ack: all listed ids in one call; inbox vanishes and state resets.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 403, "title": "끝난 이슈 403" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/403/todos",
+        Some(tok),
+        Some(json!({ "text": "done work", "state": "done", "summary": "끝" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ui/action",
+        Some(tok),
+        Some(json!({
+            "action": "ack_issue", "payload": { "ids": [402, 403] }, "tab": "issues", "viewport": "compact",
+            "state": { "issue_inbox_open": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["message"].as_str(), Some(""));
+    assert!(res["clear_keys"].as_array().unwrap().iter().any(|k| k == "issue_inbox_open"));
+    let body = serde_json::to_string(&res["tree"]["body"]).unwrap();
+    assert!(!body.contains("m6_inbox") && !body.contains("m6_grp:new"));
 }

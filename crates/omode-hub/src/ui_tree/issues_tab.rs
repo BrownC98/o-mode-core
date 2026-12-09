@@ -2034,7 +2034,11 @@ pub(crate) fn build_issues_tab(
     tr: &TrackingOverview,
     all_questions: &[Question],
 ) -> UiNode {
-    let fleet = ctx.str_val("issue_fleet", "all");
+    // Legacy `new` fleet (MOCK-006 pulse button) is gone; unknown values behave like `all`.
+    let fleet = match ctx.str_val("issue_fleet", "all").as_str() {
+        f @ ("att" | "run" | "done") => f.to_string(),
+        _ => "all".to_string(),
+    };
     let sort = ctx.str_val("issue_sort", "urg");
     let density = ctx.str_val("issue_density", "compact");
     let show_past = ctx.bool_val("issue_past", false) || ctx.str_val("issue_status", "") == "all";
@@ -2139,7 +2143,6 @@ pub(crate) fn build_issues_tab(
 
     let cnt_att = vis.iter().filter(|e| e.bk == "att").count();
     let cnt_run = vis.iter().filter(|e| e.bk == "run").count();
-    let cnt_new = vis.iter().filter(|e| e.bk == "new").count();
     let cnt_past = vis.iter().filter(|e| e.bk == "past").count();
 
     // 1. MOCK-006 v3 1-row 30px pulse bar
@@ -2163,9 +2166,6 @@ pub(crate) fn build_issues_tab(
         pulse_btn("att", "확인", cnt_att, Tone::Bad),
         pulse_btn("run", "진행", cnt_run, Tone::Warn),
     ];
-    if cnt_new > 0 || fleet == "new" {
-        pulse_items.push(pulse_btn("new", "새 완료", cnt_new, Tone::Ok));
-    }
     pulse_items.push(UiNode::Button {
         key: Some("m6_drawer_btn".to_string()),
         label: "⌕".to_string(),
@@ -2193,6 +2193,78 @@ pub(crate) fn build_issues_tab(
     };
 
     let mut panel_children = vec![pulse_bar];
+
+    // 1b. MOCK-010 "방금 끝남" inbox: 1-line button, inline list only while open.
+    let mut new_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "new").collect();
+    new_list.sort_by(|a, b| {
+        ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
+            .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
+    });
+    if !new_list.is_empty() {
+        let inbox_open = ctx.bool_val("issue_inbox_open", false);
+        panel_children.push(UiNode::Button {
+            key: Some("m6_inbox".to_string()),
+            label: format!(
+                "방금 끝남 · {}건 확인 {}",
+                new_list.len(),
+                if inbox_open { "▾" } else { "▸" }
+            ),
+            variant: Some("default".to_string()),
+            size: Some("sm".to_string()),
+            pressed: inbox_open,
+            disabled: false,
+            write_gated: false,
+            badge: None,
+            tone: Some(Tone::Info),
+            action: act_set("issue_inbox_open", json!(!inbox_open)),
+        });
+        if inbox_open {
+            let new_ids: Vec<i64> = new_list.iter().map(|e| e.iss.id).collect();
+            let mut items = vec![UiNode::Stack {
+                key: Some("m6_inbox_hd".to_string()),
+                dir: "h".to_string(),
+                gap: Some("sm".to_string()),
+                wrap: false,
+                align: Some("center".to_string()),
+                justify: Some("between".to_string()),
+                pad: None,
+                tone: None,
+                indent: None,
+                children: vec![
+                    keyed_text(
+                        "m6_sh:new",
+                        format!("방금 끝남 {}건 · 최근순", new_list.len()),
+                        Some(Tone::Info),
+                    ),
+                    UiNode::Button {
+                        key: Some("m6_ack_all".to_string()),
+                        label: "모두 확인".to_string(),
+                        variant: Some("default".to_string()),
+                        size: Some("sm".to_string()),
+                        pressed: false,
+                        disabled: !ctx.can_write,
+                        write_gated: true,
+                        badge: None,
+                        tone: None,
+                        action: act_server("ack_issue", json!({ "ids": new_ids }), vec![], None),
+                    },
+                ],
+            }];
+            items.extend(new_list.iter().map(|e| render_m6_new_done_card(ctx, e.iss)));
+            panel_children.push(UiNode::Stack {
+                key: Some("m6_grp:new".to_string()),
+                dir: "v".to_string(),
+                gap: Some("xs".to_string()),
+                wrap: false,
+                align: None,
+                justify: None,
+                pad: None,
+                tone: None,
+                indent: None,
+                children: items,
+            });
+        }
+    }
 
     // 2. Collapsible ⌕ drawer (search, sort, past issues toggle, wide layout toggle)
     if drawer_open {
@@ -2322,8 +2394,11 @@ pub(crate) fn build_issues_tab(
             .iter()
             .copied()
             .filter(|e| {
+                if e.bk == "new" {
+                    return false;
+                }
                 if fleet != "all" {
-                    return e.bk == fleet || (fleet == "done" && (e.bk == "new" || e.bk == "past"));
+                    return e.bk == fleet || (fleet == "done" && e.bk == "past");
                 }
                 e.bk != "past" || show_past || !q_low.is_empty()
             })
@@ -2367,7 +2442,7 @@ pub(crate) fn build_issues_tab(
                         .iter()
                         .filter(|x| {
                             if k == "done" {
-                                x.bk == "new" || x.bk == "past"
+                                x.bk == "past"
                             } else {
                                 x.bk == k
                             }
@@ -2424,27 +2499,23 @@ pub(crate) fn build_issues_tab(
                         .iter()
                         .filter(|x| {
                             if k == "done" {
-                                x.bk == "new" || x.bk == "past"
+                                x.bk == "past"
                             } else {
                                 x.bk == k
                             }
                         })
                         .map(|x| {
-                            if x.bk == "new" {
-                                render_m6_new_done_card(ctx, x.iss)
-                            } else {
-                                render_wide_kanban_card(
-                                    ctx,
-                                    x.iss,
-                                    &x.meta,
-                                    alerts_by_issue.get(&x.iss.id),
-                                    all_questions,
-                                    &all_agents,
-                                    stale_sec,
-                                    &p,
-                                    &density,
-                                )
-                            }
+                            render_wide_kanban_card(
+                                ctx,
+                                x.iss,
+                                &x.meta,
+                                alerts_by_issue.get(&x.iss.id),
+                                all_questions,
+                                &all_agents,
+                                stale_sec,
+                                &p,
+                                &density,
+                            )
                         })
                         .collect();
                     swim_children.push(UiNode::Stack {
@@ -2471,17 +2542,12 @@ pub(crate) fn build_issues_tab(
             }
         }
     } else {
-        // MOCK-006 v3 strict section order: 확인 필요 -> 방금 끝남 · 확인 전 -> 진행 -> 지난 이슈
+        // Section order: 확인 필요 -> 진행 -> 지난 이슈 (방금 끝남 lives in the `m6_inbox` button above)
         let mut att_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "att").collect();
-        let mut new_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "new").collect();
         let mut run_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "run").collect();
         let mut past_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "past").collect();
 
         att_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
-        new_list.sort_by(|a, b| {
-            ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
-                .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
-        });
         run_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
         past_list.sort_by(|a, b| {
             ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
@@ -2522,31 +2588,7 @@ pub(crate) fn build_issues_tab(
             });
         }
 
-        // Section 2: 방금 끝남 · 확인 전
-        if (fleet == "all" || fleet == "new") && !new_list.is_empty() {
-            let mut items = vec![keyed_text(
-                "m6_sh:new",
-                format!("방금 끝남 · 확인 전 {}", new_list.len()),
-                Some(Tone::Ok),
-            )];
-            for e in &new_list {
-                items.push(render_m6_new_done_card(ctx, e.iss));
-            }
-            sections.push(UiNode::Stack {
-                key: Some("m6_grp:new".to_string()),
-                dir: "v".to_string(),
-                gap: Some("xs".to_string()),
-                wrap: false,
-                align: None,
-                justify: None,
-                pad: None,
-                tone: None,
-                indent: None,
-                children: items,
-            });
-        }
-
-        // Section 3: 진행 (grouped by project when sort is urg/proj)
+        // Section 2: 진행 (grouped by project when sort is urg/proj)
         if (fleet == "all" || fleet == "run") && !run_list.is_empty() {
             let mut items = vec![keyed_text(
                 "m6_sh:run",
