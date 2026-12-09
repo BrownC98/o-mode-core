@@ -344,6 +344,13 @@ fn todo_error_reason(t: &Todo) -> Option<String> {
         .map(str::to_string)
 }
 
+fn hb_ts(t: &Todo) -> Option<&str> {
+    t.last_heartbeat
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(Some(t.updated.as_str()))
+}
+
 fn todo_urgency(t: &Todo, alerts: Option<&HashMap<i64, &TrackingAlert>>) -> u8 {
     if t.state == "done" {
         return 20;
@@ -943,7 +950,6 @@ fn render_todo_card(
     is_parallel: bool,
 ) -> UiNode {
     let live = todo_live_info(t, alerts, stale_sec);
-    let al = alerts.and_then(|m| m.get(&t.n)).copied();
     let is_err =
         live.as_ref().is_some_and(|l| l.kind == "err") || t.liveness == Some(TodoLiveness::Errored);
     let is_ask = live.as_ref().is_some_and(|l| l.kind == "ask")
@@ -986,7 +992,7 @@ fn render_todo_card(
             key: Some("ox_hb".to_string()),
             text: format!(
                 "마지막 소식 {}",
-                rel_time(t.last_heartbeat.as_deref().or(Some(t.updated.as_str())))
+                rel_time(hb_ts(t))
             ),
             variant: Some("body".to_string()),
             tone: Some(Tone::Muted),
@@ -1022,9 +1028,9 @@ fn render_todo_card(
 
     if state_cls == "doing" {
         if is_err || is_idl || is_stl {
-            let ts = t.last_heartbeat.as_deref().or(Some(t.updated.as_str()));
+            let ts = hb_ts(t);
             let (tone, title, hint) = if is_err {
-                let hint = match todo_error_reason(t).or_else(|| al.map(|a| a.reason.clone())) {
+                let hint = match todo_error_reason(t) {
                     Some(r) => format!("{r} 단계에서 멈췄습니다."),
                     None => "터미널에서 오류 내용을 확인해 주세요.".to_string(),
                 };

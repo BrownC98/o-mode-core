@@ -159,7 +159,7 @@ button { cursor: pointer; }
 .ox-btn.pri{background:var(--c-acc);border-color:var(--c-acc);color:var(--c-bg);font-weight:600}
 .ox-ph{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:700;color:var(--c-working);border:1px solid color-mix(in srgb,var(--c-working) 50%,transparent);white-space:nowrap}
 .ox-hp{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
-.ox-hp.wait,.ox-hp.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
+.ox-hp.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
 .ox-td{display:grid;gap:5px;padding:8px 9px;border-radius:7px;border:1px solid var(--c-line);background:var(--c-bg);min-width:0;align-content:start}
 .ox-td.doing{border-color:color-mix(in srgb,var(--c-working) 55%,transparent)}
 .ox-td.ask{border-color:color-mix(in srgb,var(--c-blocked) 55%,transparent)}
@@ -1309,7 +1309,6 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       b.addEventListener('click', () => dispatchAction(node.action));
       return b;
     }
-    if (k === 'ox_code' && t === 'text') return el('code', '', node.text || '');
     if (k === 'ox_note' && t === 'text') return el('span', 'ox-note', node.text || '');
     if (k === 'ix_gc' && t === 'badge') return el('span', 'ix-gc', node.label || '');
     if (k === 'ix_gn' && t === 'text') return el('span', 'ix-gn', node.text || '');

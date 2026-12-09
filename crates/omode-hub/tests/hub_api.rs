@@ -3715,6 +3715,19 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
+    // Active #9 stalled, #10 idle (unreported), #11 errored without error_reason
+    for (text, liv) in [("Stalled task", "stalled"), ("Idle task", "unreported_idle"), ("Errored no reason", "errored")] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/201/todos",
+            Some(tok),
+            Some(json!({ "text": text, "state": "doing", "agent": "herdr://wsl/t201", "liveness": liv })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
     // 3. Wide Kanban (default board) emits unified .ix-swim 3-col grid + project dedup
     let (st, kanban_tree) = send_json(
         &app,
@@ -3748,6 +3761,11 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert!(kanban_s.contains("\"key\":\"ox_lt\""), "problem box must emit bold title ox_lt");
     assert!(kanban_s.contains(long_text), "long TODO text must render in full");
     assert!(kanban_s.contains("\"key\":\"ox_hb\""), "healthy active TODO must emit ox_hb heartbeat text");
+    assert!(kanban_s.contains("분째 새 소식이 없습니다"), "stalled TODO must show stl title");
+    assert!(kanban_s.contains("에이전트가 보고 없이 끝났습니다"), "idle TODO must show idl title");
+    assert!(kanban_s.contains("터미널에서 오류 내용을 확인해 주세요."), "err without error_reason must use Korean fallback");
+    assert!(!kanban_s.contains("Todo marked errored"), "raw English alert reason must not leak");
+    assert!(kanban_s.contains("\"key\":\"ox_hb\""), "healthy act TODO keeps ox_hb");
     for gone in ["ox_lk", "ix_wt", "ox_hp:act", "ix_warn", "ox_wtxt"] {
         assert!(!kanban_s.contains(&format!("\"key\":\"{gone}")), "MOCK-007 removed node {gone}");
     }
