@@ -5834,6 +5834,316 @@ async fn hub_api_mock006_v3_unnamed_question_parts_pick_submit_and_cleanup() {
     assert!(log_s.contains("다크") && log_s.contains("커스텀 시안"), "log labels missing: {log_s}");
 }
 
+/// Seed one issue #401 with one active TODO on agent t401 (status `blocked` or `working`).
+/// With `question` the TODO is `ask` and an open question exists. Return the Issues-tab
+/// JSON (wide, then compact list) and the Relations-tab JSON, plus the question id.
+async fn issue150_trees(question: bool) -> (String, String, String, i64) {
+    let tok = "issue150-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let status = if question { "working" } else { "blocked" };
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({ "uri": "herdr://wsl/t401", "role": "worker-mid", "program": "claude", "status": status, "project": "/path/to/o-mode-core" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 401, "title": "issue 150 case", "by": "herdr://wsl/t401" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let todo_state = if question { "ask" } else { "doing" };
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/401/todos",
+        Some(tok),
+        Some(json!({ "text": "Case todo", "state": todo_state, "agent": "herdr://wsl/t401" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mut qid = 0;
+    if question {
+        let (st, q) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/questions",
+            Some(tok),
+            Some(json!({ "text": "범위 확인", "from": "herdr://wsl/t401", "issue": 401, "todo": 1, "opts": ["예", "아니오"], "rec": 0 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        qid = q["id"].as_i64().unwrap();
+    }
+    let list = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
+    let mut out = Vec::new();
+    for uri in [
+        "/api/v1/ui/tree?tab=issues&viewport=wide".to_string(),
+        format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={list}"),
+        "/api/v1/ui/tree?tab=agents&viewport=compact".to_string(),
+    ] {
+        let (st, tree) = send_json(&app, Method::GET, &uri, Some(tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        out.push(serde_json::to_string(&tree["body"]).unwrap());
+    }
+    let rel = out.pop().unwrap();
+    let list_s = out.pop().unwrap();
+    let wide = out.pop().unwrap();
+    (wide, list_s, rel, qid)
+}
+
+#[tokio::test]
+async fn hub_api_terminal_block_without_question_shows_terminal_cta_not_question() {
+    let (wide, list, rel, _) = issue150_trees(false).await;
+    // Expanded card: badge, pill, and terminal button. No question copy or question button.
+    assert!(wide.contains("⚠ 터미널 확인"), "expanded card badge");
+    assert!(wide.contains("터미널 확인 대기"), "expanded card pill");
+    assert!(wide.contains("터미널 열기"), "expanded card terminal button");
+    // Collapsed attention row.
+    assert!(list.contains("터미널 확인 필요"), "collapsed row text");
+    assert!(list.contains("터미널 열기"), "collapsed row terminal button");
+    for (name, s) in [("wide", &wide), ("list", &list), ("relations", &rel)] {
+        assert!(!s.contains("질문 열기"), "{name}: no 질문 열기 without an open question");
+        assert!(!s.contains("답 필요"), "{name}: no 답 필요 without an open question");
+        assert!(!s.contains("답 기다림"), "{name}: no 답 기다림 without an open question");
+    }
+    assert!(rel.contains("터미널 확인"), "relations tab shows 터미널 확인");
+}
+
+#[tokio::test]
+async fn hub_api_open_question_keeps_answer_copy_and_question_cta() {
+    let (wide, list, rel, qid) = issue150_trees(true).await;
+    assert!(wide.contains("? 답 필요"), "expanded card badge");
+    assert!(wide.contains("? 답 기다림"), "expanded card pill");
+    assert!(wide.contains(&format!("질문 열기 · Q{qid}")), "expanded card question button");
+    assert!(list.contains("답 기다림 · "), "collapsed row text");
+    assert!(list.contains(&format!("질문 열기 · Q{qid}")), "collapsed row question button");
+    assert!(rel.contains("답 기다림"), "relations tab keeps 답 기다림");
+    for (name, s) in [("wide", &wide), ("list", &list), ("relations", &rel)] {
+        assert!(!s.contains("터미널 확인"), "{name}: no terminal-check copy when a question is open");
+    }
+}
+
+/// Collect every `button` node (label, action) in a UI tree JSON value.
+fn issue150_buttons(v: &Value, out: &mut Vec<(String, Value)>) {
+    match v {
+        Value::Object(m) => {
+            if m.get("type").and_then(Value::as_str) == Some("button")
+                && let Some(l) = m.get("label").and_then(Value::as_str)
+            {
+                out.push((
+                    l.to_string(),
+                    m.get("action").cloned().unwrap_or(Value::Null),
+                ));
+            }
+            m.values().for_each(|c| issue150_buttons(c, out));
+        }
+        Value::Array(a) => a.iter().for_each(|c| issue150_buttons(c, out)),
+        _ => {}
+    }
+}
+
+/// Seed #402 with the given TODO payloads, then return the issues-tab tree body for `query`.
+async fn issue150_issue_tree(status: &str, todos: Vec<Value>, query: &str) -> Value {
+    let tok = "issue150-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({ "uri": "herdr://wsl/t402", "role": "worker-mid", "program": "claude", "status": status, "project": "/path/to/o-mode-core" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 402, "title": "issue 150 extra", "by": "herdr://wsl/t402" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    for t in todos {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues/402/todos",
+            Some(tok),
+            Some(t),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, tree) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ui/tree?tab=issues&{query}"),
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tree["body"].clone()
+}
+
+#[tokio::test]
+async fn hub_api_terminal_cta_focuses_agent_and_falls_back_when_agent_absent() {
+    // Focus action carries the agent URI.
+    let body = issue150_issue_tree(
+        "blocked",
+        vec![json!({ "text": "Case todo", "state": "doing", "agent": "herdr://wsl/t402" })],
+        "viewport=wide",
+    )
+    .await;
+    let mut btns = Vec::new();
+    issue150_buttons(&body, &mut btns);
+    let (_, act) = btns
+        .iter()
+        .find(|(l, _)| l == "터미널 열기")
+        .expect("terminal button");
+    let act_s = act.to_string();
+    assert!(act_s.contains("focus_agent"), "focus_agent action: {act_s}");
+    assert!(
+        act_s.contains("herdr://wsl/t402"),
+        "agent uri in action: {act_s}"
+    );
+
+    // Compact collapsed list row, TODO has no agent: expand button, no question button.
+    let compact = "viewport=compact&state=%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22compact%22%7D";
+    let body = issue150_issue_tree(
+        "working",
+        vec![json!({ "text": "Case todo", "state": "ask" })],
+        compact,
+    )
+    .await;
+    let mut btns = Vec::new();
+    issue150_buttons(&body, &mut btns);
+    let s = body.to_string();
+    assert!(s.contains("터미널 확인 필요"), "collapsed row text: {s}");
+    assert!(
+        btns.iter().any(|(l, _)| l == "펼쳐서 확인"),
+        "fold_check_btn: {btns:?}"
+    );
+    assert!(
+        btns.iter().all(|(l, _)| !l.starts_with("질문 열기")),
+        "no question button"
+    );
+    assert!(
+        !s.contains("터미널 열기"),
+        "no terminal button without agent"
+    );
+}
+
+#[tokio::test]
+async fn hub_api_parallel_header_splits_answer_terminal_and_working() {
+    // One free doing TODO, one ask TODO with no open question: 1 작업 중 + 1 터미널 확인.
+    let body = issue150_issue_tree(
+        "working",
+        vec![
+            json!({ "text": "Work todo", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "Ask todo", "state": "ask", "agent": "herdr://wsl/t402" }),
+        ],
+        "viewport=wide",
+    )
+    .await;
+    let s = body.to_string();
+    assert!(
+        s.contains("병렬 실행 · 1 작업 중 · 1 터미널 확인"),
+        "parallel title: {s}"
+    );
+    assert!(
+        !s.contains("답 필요 ·") && !s.contains(" 답 필요\""),
+        "no answer count: {s}"
+    );
+    assert!(
+        !s.contains("\"? "),
+        "stage glyph/badge `?` needs an open question"
+    );
+
+    // Blocked agent: its doing TODOs are not counted as 작업 중.
+    let body = issue150_issue_tree(
+        "blocked",
+        vec![
+            json!({ "text": "One", "state": "doing", "agent": "herdr://wsl/t402" }),
+            json!({ "text": "Two", "state": "doing", "agent": "herdr://wsl/t402" }),
+        ],
+        "viewport=wide",
+    )
+    .await;
+    let s = body.to_string();
+    assert!(
+        s.contains("병렬 실행 · 0 작업 중 · 2 터미널 확인"),
+        "blocked title: {s}"
+    );
+}
+
+#[tokio::test]
+async fn hub_api_agents_tab_links_root_raised_question_through_todo() {
+    let tok = "issue150-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({ "uri": "herdr://wsl/t403", "role": "worker-mid", "program": "claude", "status": "working", "project": "/path/to/o-mode-core" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 403, "title": "root raised", "by": "herdr://wsl/t403" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/403/todos",
+        Some(tok),
+        Some(json!({ "text": "Case todo", "state": "ask", "agent": "herdr://wsl/t403" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // Question raised by root: `from` is not the todo agent.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({ "text": "범위 확인", "from": "herdr://wsl/root", "issue": 403, "todo": 1, "opts": ["예", "아니오"], "rec": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=agents&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let s = tree["body"].to_string();
+    assert!(s.contains("답 기다림"), "agents tab shows 답 기다림: {s}");
+    assert!(
+        !s.contains("터미널 확인"),
+        "agents tab has no terminal-check copy: {s}"
+    );
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

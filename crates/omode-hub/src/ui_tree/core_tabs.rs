@@ -1905,7 +1905,6 @@ pub(crate) fn build_agents_tab(
             .to_ascii_lowercase();
 
         let todos = active_todos.get(u).map(Vec::as_slice).unwrap_or(&[]);
-        let open_q = open_q_by_agent.get(u).copied();
         let best_todo = todos.iter().min_by_key(|(_, t)| match t.liveness {
             Some(TodoLiveness::Errored) => 0u8,
             Some(TodoLiveness::UnreportedIdle) => 1,
@@ -1913,6 +1912,18 @@ pub(crate) fn build_agents_tab(
             Some(TodoLiveness::WaitingHuman) => 3,
             _ if t.state == "ask" => 3,
             _ => 5,
+        });
+
+        // Root-raised questions carry no agent `from`: link them through the todo or issue.
+        let open_q = open_q_by_agent.get(u).copied().or_else(|| {
+            let (iss_id, t) = best_todo?;
+            let waits = t.state == "ask" || t.liveness == Some(TodoLiveness::WaitingHuman);
+            let mut open = all_questions
+                .iter()
+                .filter(|q| q.status == "open" && q.issue == Some(*iss_id));
+            open.clone()
+                .find(|q| q.todo == Some(t.n))
+                .or_else(|| if waits { open.next() } else { None })
         });
 
         let is_err = matches!(raw_st.as_str(), "error" | "errored" | "failed" | "crashed")
@@ -1958,12 +1969,14 @@ pub(crate) fn build_agents_tab(
             } else if let Some((iss_id, t)) = best_todo {
                 format!("#{iss_id} {}", truncate(t.text.trim(), 34))
             } else {
-                "사용자 답 기다림".to_string()
+                "터미널 확인 필요".to_string()
             };
+            // Open question -> waits for an answer; else a terminal permission/block prompt.
+            let ask_word = if open_q.is_some() { "답 기다림" } else { "터미널 확인" };
             let ask_pill = if q_dur == "방금" {
-                "답 기다림".to_string()
+                ask_word.to_string()
             } else {
-                format!("답 기다림 {q_dur}")
+                format!("{ask_word} {q_dur}")
             };
             (M6AgentKind::Ask, ask_pill, task)
         } else if is_stl {
