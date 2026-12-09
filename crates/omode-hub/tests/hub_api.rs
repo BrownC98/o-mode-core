@@ -6684,3 +6684,115 @@ async fn hub_api_mock010_new_done_inbox_batch_ack() {
     let body = serde_json::to_string(&res["tree"]["body"]).unwrap();
     assert!(!body.contains("m6_inbox") && !body.contains("m6_grp:new"));
 }
+
+#[tokio::test]
+async fn hub_api_decision_log_shows_presented_options() {
+    let tok = "dlog-opts-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    async fn ask(app: &axum::Router, tok: &str, body: Value) -> i64 {
+        let (st, q) = send_json(app, Method::POST, "/api/v1/questions", Some(tok), Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED);
+        q["id"].as_i64().unwrap()
+    }
+    async fn answer(app: &axum::Router, tok: &str, qid: i64, body: Value) {
+        let (st, _) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/v1/questions/{qid}/answer"),
+            Some(tok),
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    async fn log_tree(app: &axum::Router, tok: &str, search: &str) -> String {
+        let state = serde_json::to_string(&json!({ "q_filter": "log", "q_search": search })).unwrap();
+        let (st, tree) = send_json(
+            app,
+            Method::GET,
+            &format!(
+                "/api/v1/ui/tree?tab=questions&viewport=compact&state={}",
+                urlencoding_simple(&state)
+            ),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        serde_json::to_string(&tree["body"]).unwrap()
+    }
+
+    // 1. Single-part, 3 options, rec 1, choice 2
+    let q1 = ask(
+        &app,
+        tok,
+        json!({ "from": "wsl/t1", "text": "배포 방식", "opts": ["점진 배포", "한 번에 배포", "수동 승인 배포"], "rec": 1 }),
+    )
+    .await;
+    answer(&app, tok, q1, json!({ "choice": 2, "by": "user" })).await;
+    // 2. Multi-part
+    let q2 = ask(
+        &app,
+        tok,
+        json!({ "from": "wsl/t1", "text": "다중 결정", "parts": [
+            { "id": "D1", "text": "밀도", "opts": ["간략", "자세히"], "rec": 1 },
+            { "id": "D2", "text": "묶기", "opts": ["상태별", "프로젝트별"], "rec": 2 }
+        ] }),
+    )
+    .await;
+    answer(
+        &app,
+        tok,
+        q2,
+        json!({ "parts": { "D1": { "choice": 2 }, "D2": { "choice": 2 } }, "by": "user" }),
+    )
+    .await;
+    // 3. Custom free text with options present
+    let q3 = ask(&app, tok, json!({ "from": "wsl/t1", "text": "색상", "opts": ["빨강", "파랑"] })).await;
+    answer(&app, tok, q3, json!({ "text": "초록으로 한다", "by": "user" })).await;
+    // 4. No options
+    let q4 = ask(&app, tok, json!({ "from": "wsl/t1", "text": "자유 질문", "opts": [] })).await;
+    answer(&app, tok, q4, json!({ "text": "그냥 진행", "by": "user" })).await;
+
+    let s = log_tree(&app, tok, "").await;
+
+    // 1
+    for k in ["m6_lr_opt:1:dim:rec", "m6_lr_opt:2:sel", "m6_lr_opt:3:dim"] {
+        assert!(s.contains(&format!("\"key\":\"{k}\"")), "missing {k}: {s}");
+    }
+    for t in ["1. 점진 배포", "2. 한 번에 배포", "3. 수동 승인 배포"] {
+        assert!(s.contains(t), "missing option text {t}: {s}");
+    }
+    let hit = log_tree(&app, tok, "수동 승인").await;
+    assert!(
+        hit.contains(&format!("\"key\":\"m6_lr:{q1}:0\"")),
+        "search by unchosen option text must find row: {hit}"
+    );
+
+    // 2
+    assert!(s.contains(&format!("\"key\":\"m6_lr:{q2}:0\"")) && s.contains(&format!("\"key\":\"m6_lr:{q2}:1\"")));
+    assert!(s.contains("\"key\":\"m6_lr_opt:2:sel\"") && s.contains("\"key\":\"m6_lr_opt:1:dim:rec\""));
+    assert!(s.contains("2. 자세히") && s.contains("2. 프로젝트별"));
+    assert!(
+        s.contains("\"key\":\"m6_lr_opt:2:sel:rec\""),
+        "D2 chosen option 2 is also rec: {s}"
+    );
+
+    // 3: custom text -> no sel
+    assert!(s.contains("초록으로 한다"));
+    assert!(s.contains("1. 빨강") && s.contains("2. 파랑"));
+    let q3_start = s.find(&format!("\"key\":\"m6_lr:{q3}:0\"")).expect("q3 row");
+    let q3_end = s[q3_start + 1..].find("\"key\":\"m6_lr:").map_or(s.len(), |i| q3_start + 1 + i);
+    let q3_seg = &s[q3_start..q3_end];
+    assert!(q3_seg.contains("m6_lr_opt:1:dim") && q3_seg.contains("m6_lr_opt:2:dim"));
+    assert!(!q3_seg.contains(":sel"), "custom answer must select no option: {q3_seg}");
+
+    // 4: no opts -> no m6_lr_opts in that row
+    let q4_start = s.find(&format!("\"key\":\"m6_lr:{q4}:0\"")).expect("q4 row");
+    let q4_end = s[q4_start + 1..].find("\"key\":\"m6_lr:").map_or(s.len(), |i| q4_start + 1 + i);
+    assert!(
+        !s[q4_start..q4_end].contains("m6_lr_opts"),
+        "row without options must not emit m6_lr_opts"
+    );
+}

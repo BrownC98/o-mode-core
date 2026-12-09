@@ -304,10 +304,37 @@ fn resolve_choice_label(ans: &Value, opts: &[String]) -> String {
     String::new()
 }
 
+/// One answered part: resolved label plus the options shown to the user.
+struct AnswerPart {
+    pid: String,
+    chosen: String,
+    opts: Vec<String>,
+    chosen_choice: Option<i64>,
+    rec: Option<i64>,
+}
+
+/// 1-based index of the option the answer picked; `None` for custom (`기타`) text.
+fn resolve_chosen_choice(ans: &Value, opts: &[String], chosen: &str) -> Option<i64> {
+    if let Some(c) = ans.get("choice").and_then(Value::as_i64) {
+        return (1 <= c && (c as usize) <= opts.len()).then_some(c);
+    }
+    if ans
+        .get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        return None;
+    }
+    let want = unwrap_numbered_choice(chosen).trim();
+    opts.iter()
+        .position(|o| o.trim() == want)
+        .map(|i| (i + 1) as i64)
+}
+
 /// Normalizes `q.answer.parts` from either JSON Object (`{"D1": {...}}`)
 /// or JSON Array (`[{"key": "D1", ...}]`, as stored by `POST /api/v1/docs/answer`)
-/// into ordered `(part_id, resolved_label)` pairs.
-fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
+/// into ordered [`AnswerPart`]s.
+fn extract_answer_parts(q: &Question) -> Vec<AnswerPart> {
     let Some(raw_parts) = q.answer.as_ref().and_then(|a| a.get("parts")) else {
         return Vec::new();
     };
@@ -334,21 +361,22 @@ fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
         return Vec::new();
     }
 
-    let mut part_order: Vec<(String, Vec<String>)> = Vec::new();
+    let mut part_order: Vec<(String, Vec<String>, Option<i64>)> = Vec::new();
     if let Some(p_arr) = q.parts.as_ref().and_then(Value::as_array) {
         for (i, p) in p_arr.iter().enumerate() {
             let pid = question_part_id(p, i);
-            part_order.push((pid, extract_opt_labels(p.get("opts"))));
+            let rec = p.get("rec").and_then(Value::as_i64);
+            part_order.push((pid, extract_opt_labels(p.get("opts")), rec));
         }
     }
     for (pid, _) in &entries {
-        if !part_order.iter().any(|(k, _)| k.eq_ignore_ascii_case(pid)) {
-            part_order.push((pid.clone(), Vec::new()));
+        if !part_order.iter().any(|(k, _, _)| k.eq_ignore_ascii_case(pid)) {
+            part_order.push((pid.clone(), Vec::new(), None));
         }
     }
 
     let mut out = Vec::with_capacity(entries.len());
-    for (pid, opts) in part_order {
+    for (pid, opts, rec) in part_order {
         let Some((actual_pid, p_ans)) = entries
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&pid))
@@ -357,7 +385,14 @@ fn extract_answer_parts(q: &Question) -> Vec<(String, String)> {
         };
         let chosen = resolve_choice_label(p_ans, &opts);
         if !chosen.is_empty() {
-            out.push((actual_pid.clone(), chosen));
+            let chosen_choice = resolve_chosen_choice(p_ans, &opts, &chosen);
+            out.push(AnswerPart {
+                pid: actual_pid.clone(),
+                chosen,
+                opts,
+                chosen_choice,
+                rec,
+            });
         }
     }
     out
@@ -492,6 +527,9 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
             doc: Option<&'a str>,
             ts: &'a str,
             hay: String,
+            opts: Vec<String>,
+            chosen_choice: Option<i64>,
+            rec: Option<i64>,
         }
 
         let mut rows: Vec<LogRow<'_>> = Vec::new();
@@ -507,9 +545,11 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
             let ans_parts = extract_answer_parts(q);
 
             if !ans_parts.is_empty() {
-                for (idx, (pid, chosen)) in ans_parts.into_iter().enumerate() {
+                for (idx, part) in ans_parts.into_iter().enumerate() {
+                    let AnswerPart { pid, chosen, opts, chosen_choice, rec } = part;
                     let meta_txt = format!("{id_prefix} {pid}{iss_bit} · {time_s}");
-                    let hay = format!("{chosen} {meta_txt} Q{} {}", q.id, q.text).to_ascii_lowercase();
+                    let hay = format!("{chosen} {} {meta_txt} Q{} {}", opts.join(" "), q.id, q.text)
+                        .to_ascii_lowercase();
                     rows.push(LogRow {
                         qid: q.id,
                         idx,
@@ -518,6 +558,9 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                         doc: doc_str,
                         ts,
                         hay,
+                        opts,
+                        chosen_choice,
+                        rec,
                     });
                 }
             } else {
@@ -528,8 +571,13 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                     .map(|a| resolve_choice_label(a, &opts))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "답변 완료".to_string());
+                let chosen_choice = q
+                    .answer
+                    .as_ref()
+                    .and_then(|a| resolve_chosen_choice(a, &opts, &chosen));
                 let meta_txt = format!("{id_prefix}{iss_bit} · {time_s}");
-                let hay = format!("{chosen} {meta_txt} Q{} {}", q.id, q.text).to_ascii_lowercase();
+                let hay = format!("{chosen} {} {meta_txt} Q{} {}", opts.join(" "), q.id, q.text)
+                    .to_ascii_lowercase();
                 rows.push(LogRow {
                     qid: q.id,
                     idx: 0,
@@ -538,6 +586,9 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                     doc: doc_str,
                     ts,
                     hay,
+                    rec: q.rec,
+                    chosen_choice,
+                    opts,
                 });
             }
         }
@@ -567,10 +618,53 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                     out.push(keyed_text("m6_sh:log", grp.clone(), Some(Tone::Muted)));
                     cur_grp = Some(grp);
                 }
+                let mut row_children = vec![keyed_text("m6_lr_ch", r.chosen, Some(Tone::Ok))];
+                if !r.opts.is_empty() {
+                    let opt_nodes = r
+                        .opts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, lbl)| {
+                            let n = (i + 1) as i64;
+                            let picked = r.chosen_choice == Some(n);
+                            let sel = if picked { "sel" } else { "dim" };
+                            let rec = if r.rec == Some(n) { ":rec" } else { "" };
+                            keyed_text(
+                                format!("m6_lr_opt:{n}:{sel}{rec}"),
+                                format!("{n}. {lbl}"),
+                                Some(if picked { Tone::Ok } else { Tone::Muted }),
+                            )
+                        })
+                        .collect();
+                    row_children.push(UiNode::Stack {
+                        key: Some("m6_lr_opts".to_string()),
+                        dir: "v".to_string(),
+                        gap: Some("xs".to_string()),
+                        wrap: false,
+                        align: None,
+                        justify: None,
+                        pad: None,
+                        tone: None,
+                        indent: None,
+                        children: opt_nodes,
+                    });
+                }
                 let mut mt_children = vec![keyed_text("m6_lr_meta", r.meta_txt, Some(Tone::Muted))];
                 if let Some(d) = r.doc {
                     mt_children.push(doc_link_btn("m6_lr_doc", d));
                 }
+                row_children.push(UiNode::Stack {
+                    key: Some("m6_lr_mt".to_string()),
+                    dir: "h".to_string(),
+                    gap: Some("xs".to_string()),
+                    wrap: false,
+                    align: Some("center".to_string()),
+                    justify: Some("between".to_string()),
+                    pad: None,
+                    tone: None,
+                    indent: None,
+                    children: mt_children,
+                });
                 out.push(UiNode::Stack {
                     key: Some(format!("m6_lr:{}:{}", r.qid, r.idx)),
                     dir: "v".to_string(),
@@ -581,21 +675,7 @@ pub(crate) fn build_questions_tab(ctx: &UiContext, all: &[Question]) -> UiNode {
                     pad: None,
                     tone: None,
                     indent: None,
-                    children: vec![
-                        keyed_text("m6_lr_ch", r.chosen, Some(Tone::Ok)),
-                        UiNode::Stack {
-                            key: Some("m6_lr_mt".to_string()),
-                            dir: "h".to_string(),
-                            gap: Some("xs".to_string()),
-                            wrap: false,
-                            align: Some("center".to_string()),
-                            justify: Some("between".to_string()),
-                            pad: None,
-                            tone: None,
-                            indent: None,
-                            children: mt_children,
-                        },
-                    ],
+                    children: row_children,
                 });
             }
         }
@@ -2429,8 +2509,8 @@ fn doc_conclusion_line(
         if q.status != "open" && question_matches_doc(q, d) {
             let parts = extract_answer_parts(q);
             if !parts.is_empty() {
-                for (_, raw_lbl) in parts {
-                    let lbl = clean_conclusion_fragment(&raw_lbl);
+                for part in parts {
+                    let lbl = clean_conclusion_fragment(&part.chosen);
                     if !lbl.is_empty() && !picks.contains(&lbl) {
                         picks.push(lbl);
                     }
