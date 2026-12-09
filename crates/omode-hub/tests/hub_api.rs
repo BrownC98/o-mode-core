@@ -3703,6 +3703,18 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
+    // Active #8: healthy TODO with text over 70 chars (MOCK-007: shown in full, heartbeat text, no status box)
+    let long_text = "Long healthy task text that is clearly longer than seventy characters so the old clamp would cut it";
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/201/todos",
+        Some(tok),
+        Some(json!({ "text": long_text, "state": "doing", "agent": "herdr://wsl/t201" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
     // 3. Wide Kanban (default board) emits unified .ix-swim 3-col grid + project dedup
     let (st, kanban_tree) = send_json(
         &app,
@@ -3732,7 +3744,13 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert!(kanban_s.contains("\"key\":\"tl_todo:201:7\""), "expected individual remaining node in timeline");
     assert!(kanban_s.contains("터미널 열기"), "errored TODO must include 터미널 열기 CTA");
     assert!(kanban_s.contains(&format!("질문 열기 · Q{qid}")), "ask TODO must include 질문 열기 · Qn CTA");
-    assert!(kanban_s.contains("에서 멈췄습니다"), "errored TODO must show Korean stop message");
+    assert!(kanban_s.contains("단계에서 멈췄습니다"), "errored TODO must show Korean stop message");
+    assert!(kanban_s.contains("\"key\":\"ox_lt\""), "problem box must emit bold title ox_lt");
+    assert!(kanban_s.contains(long_text), "long TODO text must render in full");
+    assert!(kanban_s.contains("\"key\":\"ox_hb\""), "healthy active TODO must emit ox_hb heartbeat text");
+    for gone in ["ox_lk", "ix_wt", "ox_hp:act", "ix_warn", "ox_wtxt"] {
+        assert!(!kanban_s.contains(&format!("\"key\":\"{gone}")), "MOCK-007 removed node {gone}");
+    }
     assert!(!kanban_s.contains("secret-cli"), "must never leak progress_note raw command");
     assert!(!kanban_s.contains("secret-tool"), "must never leak evidence.last_tool raw command");
 

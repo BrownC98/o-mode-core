@@ -799,34 +799,6 @@ fn who_chip_node(uri: Option<&str>, dot: &str, agents: &[&RuntimeAgent]) -> UiNo
     }
 }
 
-fn worktree_chip(t: &Todo) -> Option<UiNode> {
-    let ev = t.evidence.as_ref()?;
-    let mut label = String::new();
-    if let Some(wt) = ev.extra.get("worktree").and_then(Value::as_str) {
-        let norm = wt.replace('\\', "/");
-        if let Some(seg) = norm.trim_end_matches('/').split('/').next_back() {
-            label = seg.to_string();
-        }
-    } else if let Some(ref br) = ev.branch
-        && (br != "main" || ev.files_changed.unwrap_or(0) > 0)
-    {
-        label = br.clone();
-    }
-    let fc = ev.files_changed.unwrap_or(0);
-    if fc > 0 {
-        if label.is_empty() {
-            label = format!("+{fc}파일");
-        } else {
-            label = format!("{label} · +{fc}파일");
-        }
-    }
-    if label.is_empty() {
-        None
-    } else {
-        Some(keyed_badge("ix_wt", label, Some(Tone::Muted), true))
-    }
-}
-
 fn evidence_chip_nodes(t: &Todo, is_active: bool) -> Vec<UiNode> {
     let Some(ev) = t.evidence.as_ref() else {
         return Vec::new();
@@ -1007,10 +979,22 @@ fn render_todo_card(
     let dot = dot_for(t, live.as_ref());
     header_row.push(who_chip_node(t.agent.as_deref(), dot, agents));
 
-    let full_text = t.text.clone();
-    let text_key = format!("full:{iss_id}:{}", t.n);
-    let is_long = full_text.chars().count() > 70;
-    let is_full = ctx.bool_val(&text_key, false);
+    if state_cls == "doing"
+        && live.as_ref().is_some_and(|l| l.kind == "act")
+    {
+        header_row.push(UiNode::Text {
+            key: Some("ox_hb".to_string()),
+            text: format!(
+                "마지막 소식 {}",
+                rel_time(t.last_heartbeat.as_deref().or(Some(t.updated.as_str())))
+            ),
+            variant: Some("body".to_string()),
+            tone: Some(Tone::Muted),
+            bold: false,
+            clamp: None,
+            pre: false,
+        });
+    }
 
     let mut body = vec![
         UiNode::Stack {
@@ -1027,123 +1011,65 @@ fn render_todo_card(
         },
         UiNode::Text {
             key: Some("ox_tx".to_string()),
-            text: full_text,
+            text: t.text.clone(),
             variant: Some("body".to_string()),
             tone: None,
             bold: false,
-            clamp: if is_long && !is_full { Some(2) } else { None },
+            clamp: None,
             pre: false,
         },
     ];
-    if is_long {
-        body.push(UiNode::Button {
-            key: Some("ox_lk".to_string()),
-            label: if is_full { "접기" } else { "전체 보기" }.to_string(),
-            variant: Some("link".to_string()),
-            size: Some("sm".to_string()),
-            pressed: is_full,
-            disabled: false,
-            write_gated: false,
-            badge: None,
-            tone: Some(Tone::Accent),
-            action: act_set(&text_key, json!(!is_full)),
-        });
-    }
 
     if state_cls == "doing" {
-        let mut live_children = Vec::new();
-        let mut lr = Vec::new();
-        if let Some(ref lv) = live {
-            lr.push(keyed_badge(
-                format!("ox_hp:{}", lv.kind),
-                lv.label.clone(),
-                Some(live_tone(lv.kind)),
-                false,
-            ));
-        }
-        if let Some(wt) = worktree_chip(t) {
-            lr.push(wt);
-        }
-        if !lr.is_empty() {
-            live_children.push(UiNode::Stack {
-                key: Some("ix_lr2".to_string()),
-                dir: "h".to_string(),
-                gap: Some("xs".to_string()),
-                wrap: true,
-                align: Some("center".to_string()),
-                justify: None,
-                pad: None,
-                tone: None,
-                indent: None,
-                children: lr,
-            });
-        }
-        let warn_reason = todo_error_reason(t).or_else(|| al.map(|a| a.reason.clone()));
-        if is_err {
-            let mut w = Vec::new();
-            if let Some(ref r) = warn_reason {
-                w.push(keyed_text("ox_code", r.clone(), Some(Tone::Bad)));
-                w.push(keyed_text("ox_wtxt", "에서 멈췄습니다", Some(Tone::Bad)));
+        if is_err || is_idl || is_stl {
+            let ts = t.last_heartbeat.as_deref().or(Some(t.updated.as_str()));
+            let (tone, title, hint) = if is_err {
+                let hint = match todo_error_reason(t).or_else(|| al.map(|a| a.reason.clone())) {
+                    Some(r) => format!("{r} 단계에서 멈췄습니다."),
+                    None => "터미널에서 오류 내용을 확인해 주세요.".to_string(),
+                };
+                (Tone::Bad, format!("오류로 멈췄습니다 · {}", rel_time(ts)), hint)
+            } else if is_idl {
+                (
+                    Tone::Bad,
+                    "에이전트가 보고 없이 끝났습니다".to_string(),
+                    "이 TODO 는 60초 뒤 루트로 돌아갑니다. 따로 할 일은 없습니다.".to_string(),
+                )
             } else {
-                w.push(keyed_text(
-                    "ox_wtxt",
-                    "오류가 발생해 멈췄습니다.",
-                    Some(Tone::Bad),
-                ));
+                let mins = live.as_ref().map_or(1, |l| l.stale_min).max(1);
+                (
+                    Tone::Warn,
+                    format!("{mins}분째 새 소식이 없습니다"),
+                    "오래 걸리는 일을 하거나 멈췄을 수 있습니다. 터미널에서 확인해 주세요."
+                        .to_string(),
+                )
+            };
+            let mut box_children = vec![
+                UiNode::Text {
+                    key: Some("ox_lt".to_string()),
+                    text: title,
+                    variant: Some("body".to_string()),
+                    tone: Some(tone),
+                    bold: true,
+                    clamp: None,
+                    pre: false,
+                },
+                keyed_text("ox_ls", hint, None),
+            ];
+            if !is_idl && let Some(ref ag) = t.agent {
+                box_children.push(go_terminal_btn("ox_cta:pri", ag));
             }
-            if let Some(ref ag) = t.agent {
-                w.push(go_terminal_btn("ox_cta:pri", ag));
-            }
-            live_children.push(UiNode::Stack {
-                key: Some("ix_warn:bad".to_string()),
-                dir: "h".to_string(),
+            body.push(UiNode::Stack {
+                key: Some("ox_live".to_string()),
+                dir: "v".to_string(),
                 gap: Some("xs".to_string()),
-                wrap: true,
-                align: Some("center".to_string()),
+                wrap: false,
+                align: None,
                 justify: None,
-                pad: None,
-                tone: None,
+                pad: Some("sm".to_string()),
+                tone: Some(tone),
                 indent: None,
-                children: w,
-            });
-        } else if is_stl {
-            let threshold_min = (stale_sec / 60).max(1);
-            let mut w = vec![keyed_text(
-                "ox_wtxt",
-                format!("{threshold_min}분 넘게 새 소식이 없습니다."),
-                Some(Tone::Warn),
-            )];
-            if let Some(ref ag) = t.agent {
-                w.push(go_terminal_btn("ox_cta:pri", ag));
-            }
-            live_children.push(UiNode::Stack {
-                key: Some("ix_warn:warn".to_string()),
-                dir: "h".to_string(),
-                gap: Some("xs".to_string()),
-                wrap: true,
-                align: Some("center".to_string()),
-                justify: None,
-                pad: None,
-                tone: None,
-                indent: None,
-                children: w,
-            });
-        } else if is_idl {
-            live_children.push(UiNode::Stack {
-                key: Some("ix_warn:bad".to_string()),
-                dir: "h".to_string(),
-                gap: Some("xs".to_string()),
-                wrap: true,
-                align: Some("center".to_string()),
-                justify: None,
-                pad: None,
-                tone: None,
-                indent: None,
-                children: vec![keyed_text(
-                    "ox_wtxt",
-                    "에이전트가 보고 없이 끝났습니다. 이 TODO 는 60초 뒤 루트로 돌아갑니다.",
-                    Some(Tone::Bad),
-                )],
+                children: box_children,
             });
         }
 
@@ -1169,7 +1095,7 @@ fn render_todo_card(
                     keyed_text(format!("ox_sl:{cls}"), s.text.clone(), Some(st_tone))
                 })
                 .collect();
-            live_children.push(UiNode::Collapsible {
+            body.push(UiNode::Collapsible {
                 key: Some(format!("step:{iss_id}:{}:{done_n}/{total_n}", t.n)),
                 title: format!("{done_n}/{total_n} 하위 단계"),
                 subtitle: None,
@@ -1182,20 +1108,6 @@ fn render_todo_card(
                 summary: vec![],
                 on_toggle: act_set(&step_key, json!(!step_open)),
                 children: step_nodes,
-            });
-        }
-        if !live_children.is_empty() {
-            body.push(UiNode::Stack {
-                key: Some("ox_live".to_string()),
-                dir: "v".to_string(),
-                gap: Some("xs".to_string()),
-                wrap: false,
-                align: None,
-                justify: None,
-                pad: Some("sm".to_string()),
-                tone: Some(Tone::Muted),
-                indent: None,
-                children: live_children,
             });
         }
     } else if state_cls == "ask" {

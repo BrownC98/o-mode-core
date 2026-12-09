@@ -159,11 +159,7 @@ button { cursor: pointer; }
 .ox-btn.pri{background:var(--c-acc);border-color:var(--c-acc);color:var(--c-bg);font-weight:600}
 .ox-ph{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:700;color:var(--c-working);border:1px solid color-mix(in srgb,var(--c-working) 50%,transparent);white-space:nowrap}
 .ox-hp{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
-.ox-hp.act{color:var(--c-done);background:color-mix(in srgb,var(--c-done) 15%,transparent)}
-.ox-hp.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 17%,transparent)}
-.ox-hp.idl{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 16%,transparent)}
 .ox-hp.wait,.ox-hp.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
-.ox-hp.err{color:var(--c-bad);background:color-mix(in srgb,var(--c-bad) 16%,transparent)}
 .ox-td{display:grid;gap:5px;padding:8px 9px;border-radius:7px;border:1px solid var(--c-line);background:var(--c-bg);min-width:0;align-content:start}
 .ox-td.doing{border-color:color-mix(in srgb,var(--c-working) 55%,transparent)}
 .ox-td.ask{border-color:color-mix(in srgb,var(--c-blocked) 55%,transparent)}
@@ -183,9 +179,11 @@ button { cursor: pointer; }
 .dt.working{color:var(--c-working)}.dt.blocked{color:var(--c-blocked);background:var(--c-blocked)}.dt.done{color:var(--c-done);background:var(--c-done)}
 .dt.idle{color:var(--c-mute)}.dt.warn{color:var(--c-warn);background:var(--c-warn)}.dt.gone{color:var(--c-bad)}
 .ox-tx{font-size:13px;line-height:1.5;color:var(--c-fg);word-break:keep-all;overflow-wrap:anywhere}
-.ox-tx.clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.ox-lk{justify-self:start;background:none;border:0;padding:0;color:var(--c-acc);font-size:11.5px;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
-.ox-live{display:grid;gap:5px;padding:7px 8px;border-radius:6px;background:var(--c-sub)}
+.ox-live{display:grid;gap:3px;justify-items:start;padding:7px 9px;border-radius:6px;border:1px solid;--lv:var(--c-bad);color:var(--lv);border-color:color-mix(in srgb,var(--lv) 40%,transparent);background:color-mix(in srgb,var(--lv) 8%,transparent)}
+.ox-live.warn{--lv:var(--c-warn)}
+.ox-live .t{font-size:12.5px;font-weight:700}
+.ox-live .s{font-size:12px;color:var(--c-fg)}
+.ox-hb{margin-left:auto;font-size:11.5px;color:var(--c-mute);white-space:nowrap}
 .ox-note{font-size:12.5px}
 .ox-stp{justify-self:start;display:inline-flex;align-items:center;gap:7px;height:22px;padding:0 8px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-card);color:var(--c-fg);font-size:11.5px;cursor:pointer;white-space:nowrap}
 .ox-stp:hover{border-color:var(--c-acc)}
@@ -219,13 +217,8 @@ button.ox-ev{cursor:pointer}button.ox-ev:hover{border-color:var(--c-acc)}
 .ix-stage.stl{color:var(--c-warn);background:color-mix(in srgb,var(--c-warn) 15%,transparent)}
 .ix-stage.ask{color:var(--c-blocked);background:color-mix(in srgb,var(--c-blocked) 14%,transparent)}
 .ix-tt{font-size:13.5px;font-weight:600;line-height:1.4;text-wrap:pretty;word-break:keep-all;overflow-wrap:anywhere}
-.ix-warn code{font:11.5px "JetBrains Mono",Consolas,monospace;color:var(--c-fg);overflow-wrap:anywhere}
-.ix-wt{display:inline-flex;align-items:center;height:20px;padding:0 6px;border-radius:4px;border:1px dashed var(--c-mute);font:11px "JetBrains Mono",Consolas,monospace;color:var(--c-mute);white-space:nowrap}
 .ix-bd{display:grid;gap:8px;padding:2px 10px 10px;min-width:0;container-type:inline-size}
 .ix-ratio{flex:none;margin-left:6px;font:700 11.5px "JetBrains Mono",Consolas,monospace;color:var(--c-fg);font-variant-numeric:tabular-nums}
-.ix-warn{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:12px;color:var(--c-warn)}
-.ix-warn.bad{color:var(--c-bad)}
-.ix-warn .ox-btn{margin-left:auto}
 .ix-lr2{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .ix-par{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;color:var(--c-info);background:color-mix(in srgb,var(--c-info) 15%,transparent)}
 .ix-par .bars{display:inline-flex;gap:2px;align-items:center}.ix-par .bars i{width:2px;height:9px;border-radius:1px;background:currentColor;display:block}
@@ -1244,51 +1237,21 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       return wrap;
     }
     if (k === 'ox_who_none' && t === 'text') return el('span', 'ox-who none', node.text || '담당 없음');
-    if (k === 'ox_tx' && t === 'text') return el('p', `ox-tx${node.clamp ? ' clamp' : ''}`, node.text || '');
-    if (k === 'ox_lk' && t === 'button') {
-      const b = el('button', 'ox-lk', node.label || '');
-      b.type = 'button';
-      b.setAttribute('aria-expanded', node.pressed ? 'true' : 'false');
-      b.addEventListener('click', () => dispatchAction(node.action));
-      return b;
-    }
+    if (k === 'ox_tx' && t === 'text') return el('p', 'ox-tx', node.text || '');
     if (k === 'ox_live' && t === 'stack') {
-      const d = el('div', 'ox-live');
+      const d = el('div', `ox-live${node.tone === 'warn' ? ' warn' : ''}`);
       for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
       return d;
     }
+    if (k === 'ox_hb' && t === 'text') return el('span', 'ox-hb', node.text || '');
+    if (k === 'ox_lt' && t === 'text') return el('div', 't', node.text || '');
+    if (k === 'ox_ls' && t === 'text') return el('div', 's', node.text || '');
     if (k === 'ix_lr2' && t === 'stack') {
       const d = el('div', 'ix-lr2');
       for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
       return d;
     }
     if (k.startsWith('ox_hp:') && t === 'badge') return el('span', `ox-hp ${k.slice(6)}`, node.label || '');
-    if (k === 'ix_wt' && t === 'badge') {
-      const sp = el('span', 'ix-wt', node.label || '');
-      sp.title = '작업 폴더(worktree) · 바뀐 파일 수';
-      return sp;
-    }
-    if (k.startsWith('ix_warn:') && t === 'stack') {
-      const isBad = k.slice(8) === 'bad';
-      const d = el('div', `ix-warn${isBad ? ' bad' : ''}`);
-      const msg = el('span');
-      const btns = [];
-      for (const ch of (node.children || [])) {
-        if (ch && ch.type === 'button') {
-          btns.push(renderNode(ch));
-        } else if (ch && ch.key === 'ox_code') {
-          msg.appendChild(el('code', '', ch.text || ''));
-          msg.appendChild(document.createTextNode(' '));
-        } else if (ch && ch.type === 'text') {
-          msg.appendChild(document.createTextNode(ch.text || ''));
-        } else {
-          msg.appendChild(renderNode(ch));
-        }
-      }
-      d.appendChild(msg);
-      for (const b of btns) d.appendChild(b);
-      return d;
-    }
     if (k.startsWith('step:') && t === 'collapsible') {
       const frag = document.createDocumentFragment();
       const ratioPart = k.split(':')[3] || '';
