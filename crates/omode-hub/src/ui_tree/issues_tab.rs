@@ -602,8 +602,8 @@ fn collapse_same_agent_actives<'a>(
         ua.cmp(&ub)
             .then_with(|| concrete(b).cmp(&concrete(a)))
             .then_with(|| {
-                let da = ts_ms(a.last_heartbeat.as_deref().or(Some(a.updated.as_str())));
-                let db = ts_ms(b.last_heartbeat.as_deref().or(Some(b.updated.as_str())));
+                let da = ts_ms(hb_ts(a));
+                let db = ts_ms(hb_ts(b));
                 db.cmp(&da)
             })
             .then_with(|| b.n.cmp(&a.n))
@@ -1815,7 +1815,7 @@ fn render_m6_run_card(
     let open_key = format!("open:{}", iss.id);
     let open = ctx.opt_bool(&open_key).unwrap_or(density == "full");
     let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
-    let actives = sort_actives_urgency(iss, alerts);
+    let (actives, _) = collapse_same_agent_actives(&sort_actives_urgency(iss, alerts), alerts);
     let parallel_agents = distinct_active_agent_count(&actives);
 
     let mut stage_bits: Vec<String> = Vec::new();

@@ -35,13 +35,15 @@ pub(crate) fn canonical_agent_key(raw: Option<&str>) -> String {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
     };
-    for p in ["herdr://", "paseo://", "loom://", "orca://"] {
-        let pb = p.as_bytes();
-        if s.len() >= pb.len() && s.as_bytes()[..pb.len()].eq_ignore_ascii_case(pb) {
-            return s[pb.len()..].to_ascii_lowercase();
-        }
-    }
-    s.to_ascii_lowercase()
+    const HERDR_PREFIX: &[u8] = b"herdr://";
+    let stripped = if s.len() >= HERDR_PREFIX.len()
+        && s.as_bytes()[..HERDR_PREFIX.len()].eq_ignore_ascii_case(HERDR_PREFIX)
+    {
+        s[HERDR_PREFIX.len()..].trim()
+    } else {
+        s
+    };
+    stripped.to_ascii_lowercase()
 }
 const TODO_KNOWN: &[&str] = &[
     "n",
@@ -3428,7 +3430,7 @@ impl HubDb {
 
             if let (Some(issue_id), Some(todo_n)) = (q.issue, q.todo) {
                 let todo_res = sqlx::query(
-                    "UPDATE todos SET state = 'doing', updated_at = ? WHERE issue_id = ? AND n = ? AND state = 'ask'",
+                    "UPDATE todos SET state = 'doing', liveness = 'active', updated_at = ? WHERE issue_id = ? AND n = ? AND state = 'ask'",
                 )
                 .bind(ts)
                 .bind(issue_id)
@@ -3436,6 +3438,18 @@ impl HubDb {
                 .execute(&mut **tx)
                 .await?;
                 if todo_res.rows_affected() > 0 {
+                    let ag: Option<String> = sqlx::query_scalar(
+                        "SELECT agent FROM todos WHERE issue_id = ? AND n = ?",
+                    )
+                    .bind(issue_id)
+                    .bind(todo_n)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .flatten();
+                    if ag.is_some() {
+                        Self::demote_same_agent_doing_tx(tx, issue_id, todo_n, ag.as_deref(), ts)
+                            .await?;
+                    }
                     sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
                         .bind(ts)
                         .bind(issue_id)

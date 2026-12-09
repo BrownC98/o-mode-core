@@ -6269,6 +6269,89 @@ async fn hub_api_update_todo_demotes_same_agent_other_doing_todos() {
     assert_eq!(state_of(2), "doing");
     assert_eq!(state_of(3), "doing");
     assert_eq!(state_of(4), "ask");
+
+    // Cross-runtime collision check: paseo://wsl/t501 must NOT collide with herdr://wsl/t501.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/501/todos",
+        Some(tok),
+        Some(json!({ "text": "Paseo same id", "state": "doing", "agent": "paseo://wsl/t501" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, iss) = send_json(&app, Method::GET, "/api/v1/issues/501", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let todos = iss["todos"].as_array().expect("todos");
+    let st_after = |n: i64| {
+        todos
+            .iter()
+            .find(|t| t["n"].as_i64() == Some(n))
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(st_after(2), "doing", "herdr://wsl/t501 must not be demoted by paseo://wsl/t501");
+    assert_eq!(st_after(5), "doing", "paseo://wsl/t501 stays doing");
+
+    // doc_answer resuming todo #4 (ask -> doing) on herdr://wsl/t501 must demote #2 (doing -> todo).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs",
+        Some(tok),
+        Some(json!({
+            "id": "DEC-501",
+            "path": "/tmp/DEC-501.html",
+            "kind": "decision",
+            "title": "Cross-check doc"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/questions",
+        Some(tok),
+        Some(json!({
+            "text": "Approve DEC-501?",
+            "from": "herdr://wsl/t501",
+            "issue": 501,
+            "todo": 4,
+            "doc": "/tmp/DEC-501.html",
+            "opts": ["Approve", "Reject"],
+            "rec": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/docs/DEC-501/answers",
+        Some(tok),
+        Some(json!({ "text": "1", "by": "user" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, iss) = send_json(&app, Method::GET, "/api/v1/issues/501", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let todos = iss["todos"].as_array().expect("todos");
+    let st_doc = |n: i64| {
+        todos
+            .iter()
+            .find(|t| t["n"].as_i64() == Some(n))
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(st_doc(4), "doing", "doc_answer resumes #4 to doing");
+    assert_eq!(st_doc(2), "todo", "doc_answer demotes same-agent #2 to todo");
+    assert_eq!(st_doc(5), "doing", "paseo://wsl/t501 stays untouched");
 }
 
 #[tokio::test]
