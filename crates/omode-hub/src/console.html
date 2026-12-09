@@ -415,7 +415,6 @@ button.m6-r1:hover .m6-tt { text-decoration: underline; text-decoration-color: v
 .m6-dr { display: grid; gap: 2px; width: 100%; padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; background: none; text-align: left; color: var(--fg); min-width: 0; }
 button.m6-dr { cursor: pointer; }
 button.m6-dr:hover { background: var(--card); border-color: var(--c-line); }
-.m6-dr.open { border-color: color-mix(in srgb, var(--c-warn) 55%, transparent); background: var(--card); }
 .m6-d1 { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .m6-id { font: 700 12px var(--mono); color: var(--c-mute); flex: none; }
 .m6-d1 .m6-tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
@@ -1479,7 +1478,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
       return d;
     }
 
-    if ((k.startsWith('m6_grp:') || k === 'm6_doc_review') && t === 'stack') {
+    if (k.startsWith('m6_grp:') && t === 'stack') {
       const sec = el('section', 'm6-grp');
       sec.dataset.nodeKey = k;
       for (const ch of (node.children || [])) sec.appendChild(renderNode(ch));
@@ -1846,27 +1845,6 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
     }
 
     // ---- Docs tab (문서) ----
-    if (k.startsWith('m6_dr_open:') && t === 'card') {
-      const d = el('div', 'm6-dr open');
-      d.dataset.nodeKey = k;
-      const d1 = el('div', 'm6-d1');
-      if (node.subtitle) d1.appendChild(el('span', 'm6-id', node.subtitle));
-      if (node.title) d1.appendChild(el('span', 'm6-tt', node.title));
-      for (const ch of (node.header_extra || [])) d1.appendChild(renderNode(ch));
-      d.appendChild(d1);
-      for (const ch of (node.children || [])) d.appendChild(renderNode(ch));
-      return d;
-    }
-    if (k === 'm6_dr_open_btn' && t === 'button') {
-      const b = el('button', 'm6-btn pri', node.label || '열기 ↗');
-      b.type = 'button';
-      b.dataset.nodeKey = k;
-      b.addEventListener('click', () => dispatchAction(node.action));
-      return b;
-    }
-    if (k === 'm6_d2' && t === 'text') {
-      return el('p', 'm6-d2', node.text || '');
-    }
     if (k === 'm6_dtb' && t === 'stack') {
       const d = el('div', 'm6-dtb');
       d.dataset.nodeKey = k;

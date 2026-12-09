@@ -946,10 +946,9 @@ pub(crate) async fn build_ui_tree(
         });
     }
 
-    // Tab badges (MOCK-006 v3): actionable counts only, omit when 0; agents has NO badge.
+    // Tab badges: actionable counts only, omit when 0; agents and docs have NO badge (pending review belongs to 질문 tab).
     let (att_issues_cnt, new_done_cnt) = issues_tab::count_issue_tab_badges(&tracking_all);
     let open_qs_cnt = all_questions.iter().filter(|q| q.status == "open").count();
-    let open_docs_cnt = core_tabs::count_open_decision_docs(&all_docs);
 
     let mut badge_map: HashMap<&str, (String, Option<Tone>)> = HashMap::new();
     let mut dot_map: HashMap<&str, Option<Tone>> = HashMap::new();
@@ -961,9 +960,6 @@ pub(crate) async fn build_ui_tree(
     }
     if open_qs_cnt > 0 {
         badge_map.insert("questions", (open_qs_cnt.to_string(), Some(Tone::Bad)));
-    }
-    if open_docs_cnt > 0 {
-        badge_map.insert("docs", (open_docs_cnt.to_string(), Some(Tone::Warn)));
     }
 
     let mut tab_groups: Vec<(&str, &[(&str, &str)])> = vec![("core", CORE_TABS)];

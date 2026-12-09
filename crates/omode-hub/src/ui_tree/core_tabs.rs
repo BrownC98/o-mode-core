@@ -13,7 +13,7 @@ use crate::server::AppState;
 use super::{
     Tone, UiContext, UiNode, act_client, act_server, act_set, act_set_many, agent_role_kr,
     badge_node, effective_agent_role, empty_card, hms_time, hstack, is_permanent_agent,
-    pct_encode_query, question_part_id, rel_time, short_agent, short_doc_label, text_node, vstack,
+    pct_encode_query, question_part_id, short_agent, short_doc_label, text_node, vstack,
 };
 
 fn filter_chip(label: &str, pressed: bool, action: super::UiAction) -> UiNode {
@@ -2127,21 +2127,8 @@ pub(crate) fn build_agents_tab(
 }
 
 // =========================================================================
-// 문서 tab — MOCK-006 v3 (review queue + 1-line conclusion + 7-row fold)
+// 문서 tab — unified list (1-line conclusion + 7-row fold; pending review belongs to 질문 tab)
 // =========================================================================
-
-fn doc_open_count(d: &Doc) -> usize {
-    match d.open.as_ref() {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
-        Some(Value::Array(arr)) => arr.len(),
-        Some(Value::Bool(true)) => 1,
-        _ => 0,
-    }
-}
-
-pub(crate) fn count_open_decision_docs(docs: &[Doc]) -> usize {
-    docs.iter().filter(|d| doc_open_count(d) > 0).count()
-}
 
 fn doc_timestamp_str(d: &Doc) -> &str {
     if !d.updated.trim().is_empty() {
@@ -2396,29 +2383,10 @@ pub(crate) fn build_docs_tab(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let mut review_docs: Vec<&Doc> = Vec::new();
-    let mut normal_docs: Vec<(&Doc, String, bool)> = Vec::new();
+    let mut docs: Vec<(&Doc, String, bool)> = Vec::new();
 
     for d in sorted_docs {
-        let open_n = doc_open_count(d);
-        if open_n > 0 {
-            if q_low.is_empty()
-                || format!(
-                    "{} {} {} {}",
-                    d.id.as_deref().unwrap_or(""),
-                    d.title.as_deref().unwrap_or(""),
-                    d.project.as_deref().unwrap_or(""),
-                    d.path
-                )
-                .to_ascii_lowercase()
-                .contains(&q_low)
-            {
-                review_docs.push(d);
-            }
-            continue;
-        }
-
-        // Filter non-review docs by segmented filter (전체 / 결정 · 목업 / 보고)
+        // Filter docs by segmented filter (전체 / 결정 · 목업 / 보고)
         if doc_filter == "dec" && !doc_is_dec_or_mock(d) {
             continue;
         }
@@ -2442,92 +2410,12 @@ pub(crate) fn build_docs_tab(
                 continue;
             }
         }
-        normal_docs.push((d, line2, is_conc));
+        docs.push((d, line2, is_conc));
     }
 
     let mut panel_children: Vec<UiNode> = Vec::new();
 
-    // 1. Section 1: 검토 대기 <N> (omitted completely when 0)
-    if !review_docs.is_empty() {
-        let mut review_items = vec![keyed_text(
-            "m6_sh:warn",
-            format!("검토 대기 {}", review_docs.len()),
-            Some(Tone::Warn),
-        )];
-        for d in &review_docs {
-            let doc_ref = if !d.path.trim().is_empty() {
-                d.path.clone()
-            } else {
-                d.id.clone().unwrap_or_default()
-            };
-            let doc_id = d
-                .id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| short_doc_label(&doc_ref));
-            let title = d
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&doc_ref);
-            let url = format!("/doc?p={}", pct_encode_query(&doc_ref));
-            let open_n = doc_open_count(d);
-            let iss_bit = doc_linked_issue_id(d, all_questions)
-                .map(|n| format!(" · #{n}"))
-                .unwrap_or_default();
-            let rel = rel_time(Some(doc_timestamp_str(d)));
-
-            review_items.push(UiNode::Card {
-                key: Some(format!("m6_dr_open:{doc_ref}")),
-                title: Some(title.to_string()),
-                subtitle: Some(doc_id.clone()),
-                badge: None,
-                badge_tone: None,
-                tone: Some(Tone::Warn),
-                header_extra: vec![UiNode::Button {
-                    key: Some("m6_dr_open_btn".to_string()),
-                    label: "열기 ↗".to_string(),
-                    variant: Some("primary".to_string()),
-                    size: Some("sm".to_string()),
-                    pressed: false,
-                    disabled: false,
-                    write_gated: false,
-                    badge: None,
-                    tone: None,
-                    action: act_client(
-                        "open_url",
-                        json!({
-                            "url": url,
-                            "path": doc_ref,
-                            "doc_id": doc_id
-                        }),
-                    ),
-                }],
-                children: vec![keyed_text(
-                    "m6_d2",
-                    format!("열린 결정 {open_n}{iss_bit} · {rel}"),
-                    Some(Tone::Muted),
-                )],
-            });
-        }
-        panel_children.push(UiNode::Stack {
-            key: Some("m6_doc_review".to_string()),
-            dir: "v".to_string(),
-            gap: Some("xs".to_string()),
-            wrap: false,
-            align: None,
-            justify: None,
-            pad: None,
-            tone: None,
-            indent: None,
-            children: review_items,
-        });
-    }
-
-    // 2. 1-row 30px toolbar: segmented (전체 / 결정 · 목업 / 보고) + ⌕ drawer button
+    // 1. 1-row 30px toolbar: segmented (전체 / 결정 · 목업 / 보고) + ⌕ drawer button
     let dseg = UiNode::Stack {
         key: Some("m6_dseg".to_string()),
         dir: "h".to_string(),
@@ -2630,14 +2518,12 @@ pub(crate) fn build_docs_tab(
         });
     }
 
-    // 3. Document list + recent-7 fold when not searching
-    if normal_docs.is_empty() {
+    // 2. Document list + recent-7 fold when not searching
+    if docs.is_empty() {
         let empty_msg = if !q_low.is_empty() || (!doc_filter.is_empty() && doc_filter != "all") {
             "조건에 맞는 문서가 없습니다."
-        } else if review_docs.is_empty() {
-            "표시할 문서가 없습니다."
         } else {
-            "확정된 문서가 아직 없습니다."
+            "표시할 문서가 없습니다."
         };
         panel_children.push(keyed_text(
             "m6_empty",
@@ -2645,11 +2531,11 @@ pub(crate) fn build_docs_tab(
             Some(Tone::Muted),
         ));
     } else {
-        let should_fold = q_low.is_empty() && normal_docs.len() > 7;
+        let should_fold = q_low.is_empty() && docs.len() > 7;
         let visible_slice = if should_fold {
-            &normal_docs[..7]
+            &docs[..7]
         } else {
-            &normal_docs[..]
+            &docs[..]
         };
 
         panel_children.push(UiNode::Stack {
@@ -2669,7 +2555,7 @@ pub(crate) fn build_docs_tab(
         });
 
         if should_fold {
-            let older = &normal_docs[7..];
+            let older = &docs[7..];
             let older_rows = if fold_open {
                 older
                     .iter()

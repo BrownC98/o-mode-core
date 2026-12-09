@@ -4603,8 +4603,7 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert_eq!(tabs[2]["id"], "agents");
     assert!(tabs[2]["badge"].is_null(), "관계 tab must omit badge");
     assert_eq!(tabs[3]["id"], "docs");
-    assert_eq!(tabs[3]["badge"], "1");
-    assert_eq!(tabs[3]["badge_tone"], "warn");
+    assert!(tabs[3]["badge"].is_null(), "문서 tab must omit pending-review badge (belongs to 질문 tab)");
 
     let iss_s = serde_json::to_string(&iss_tree["body"]).unwrap();
     let pos_att = iss_s.find("\"key\":\"m6_grp:att\"").expect("missing m6_grp:att");
@@ -4717,7 +4716,7 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert!(ag_s.contains("\"key\":\"m6_ag:att:codex:herdr://wsl/t157\""));
     assert!(!ag_s.contains("유휴 정리"), "D3: must omit 유휴 정리 button");
 
-    // 9. Docs tab: review queue, RPT summary, green conclusion, and 7-row fold
+    // 9. Docs tab: no review queue (belongs to 질문 tab), RPT summary, green conclusion, and 7-row fold
     let (st, doc_tree) = send_json(
         &app,
         Method::GET,
@@ -4728,11 +4727,11 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let doc_s = serde_json::to_string(&doc_tree["body"]).unwrap();
-    assert!(doc_s.contains("\"key\":\"m6_doc_review\""));
-    assert!(doc_s.contains("검토 대기 1"));
+    assert!(!doc_s.contains("\"key\":\"m6_doc_review\""), "docs tab must not render review queue");
+    assert!(!doc_s.contains("검토 대기"), "docs tab must not show 검토 대기 heading");
     assert!(doc_s.contains("해결: 4탭 모두 400px 사이드바에 맞췄습니다"));
     assert!(doc_s.contains("\"key\":\"m6_doc_fold\""));
-    assert!(doc_s.contains("이전 문서 2건 더 보기"));
+    assert!(doc_s.contains("이전 문서 3건 더 보기"));
 }
 
 #[tokio::test]
@@ -5008,10 +5007,10 @@ async fn hub_api_mock006_v3_review_fixes_regression() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let doc_rpt_s = serde_json::to_string(&doc_rpt_tree["body"]).unwrap();
-    assert!(doc_rpt_s.contains("\"key\":\"m6_doc_review\""), "review queue must stay pinned: {doc_rpt_s}");
+    assert!(!doc_rpt_s.contains("\"key\":\"m6_doc_review\""), "docs tab must not render review queue: {doc_rpt_s}");
     assert!(
         doc_rpt_s.contains("\"key\":\"m6_empty\"") && doc_rpt_s.contains("조건에 맞는 문서가 없습니다."),
-        "0 filtered docs must render empty state even when review queue is non-empty: {doc_rpt_s}"
+        "0 filtered docs must render empty state when open mockup doc is filtered out by rpt: {doc_rpt_s}"
     );
 }
 
