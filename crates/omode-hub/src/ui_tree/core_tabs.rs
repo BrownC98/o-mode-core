@@ -1958,12 +1958,14 @@ pub(crate) fn build_agents_tab(
             } else if let Some((iss_id, t)) = best_todo {
                 format!("#{iss_id} {}", truncate(t.text.trim(), 34))
             } else {
-                "사용자 답 기다림".to_string()
+                "터미널 확인 필요".to_string()
             };
+            // Open question -> waits for an answer; else a terminal permission/block prompt.
+            let ask_word = if open_q.is_some() { "답 기다림" } else { "터미널 확인" };
             let ask_pill = if q_dur == "방금" {
-                "답 기다림".to_string()
+                ask_word.to_string()
             } else {
-                format!("답 기다림 {q_dur}")
+                format!("{ask_word} {q_dur}")
             };
             (M6AgentKind::Ask, ask_pill, task)
         } else if is_stl {

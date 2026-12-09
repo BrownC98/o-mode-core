@@ -5818,6 +5818,103 @@ async fn hub_api_mock006_v3_unnamed_question_parts_pick_submit_and_cleanup() {
     assert!(log_s.contains("다크") && log_s.contains("커스텀 시안"), "log labels missing: {log_s}");
 }
 
+/// Seed one issue #401 with one active TODO on agent t401 (status `blocked` or `working`).
+/// With `question` the TODO is `ask` and an open question exists. Return the Issues-tab
+/// JSON (wide, then compact list) and the Relations-tab JSON, plus the question id.
+async fn issue150_trees(question: bool) -> (String, String, String, i64) {
+    let tok = "issue150-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+    let status = if question { "working" } else { "blocked" };
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(tok),
+        Some(json!({ "uri": "herdr://wsl/t401", "role": "worker-mid", "program": "claude", "status": status, "project": "/path/to/o-mode-core" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(tok),
+        Some(json!({ "id": 401, "title": "issue 150 case", "by": "herdr://wsl/t401" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let todo_state = if question { "ask" } else { "doing" };
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/401/todos",
+        Some(tok),
+        Some(json!({ "text": "Case todo", "state": todo_state, "agent": "herdr://wsl/t401" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mut qid = 0;
+    if question {
+        let (st, q) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/questions",
+            Some(tok),
+            Some(json!({ "text": "범위 확인", "from": "herdr://wsl/t401", "issue": 401, "todo": 1, "opts": ["예", "아니오"], "rec": 0 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        qid = q["id"].as_i64().unwrap();
+    }
+    let list = "%7B%22issue_layout%22%3A%22list%22%2C%22issue_density%22%3A%22full%22%7D";
+    let mut out = Vec::new();
+    for uri in [
+        "/api/v1/ui/tree?tab=issues&viewport=wide".to_string(),
+        format!("/api/v1/ui/tree?tab=issues&viewport=compact&state={list}"),
+        "/api/v1/ui/tree?tab=agents&viewport=compact".to_string(),
+    ] {
+        let (st, tree) = send_json(&app, Method::GET, &uri, Some(tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        out.push(serde_json::to_string(&tree["body"]).unwrap());
+    }
+    let rel = out.pop().unwrap();
+    let list_s = out.pop().unwrap();
+    let wide = out.pop().unwrap();
+    (wide, list_s, rel, qid)
+}
+
+#[tokio::test]
+async fn hub_api_terminal_block_without_question_shows_terminal_cta_not_question() {
+    let (wide, list, rel, _) = issue150_trees(false).await;
+    // Expanded card: badge, pill, and terminal button. No question copy or question button.
+    assert!(wide.contains("⚠ 터미널 확인"), "expanded card badge");
+    assert!(wide.contains("터미널 확인 대기"), "expanded card pill");
+    assert!(wide.contains("터미널 열기"), "expanded card terminal button");
+    // Collapsed attention row.
+    assert!(list.contains("터미널 확인 필요"), "collapsed row text");
+    assert!(list.contains("터미널 열기"), "collapsed row terminal button");
+    for (name, s) in [("wide", &wide), ("list", &list), ("relations", &rel)] {
+        assert!(!s.contains("질문 열기"), "{name}: no 질문 열기 without an open question");
+        assert!(!s.contains("답 필요"), "{name}: no 답 필요 without an open question");
+        assert!(!s.contains("답 기다림"), "{name}: no 답 기다림 without an open question");
+    }
+    assert!(rel.contains("터미널 확인"), "relations tab shows 터미널 확인");
+}
+
+#[tokio::test]
+async fn hub_api_open_question_keeps_answer_copy_and_question_cta() {
+    let (wide, list, rel, qid) = issue150_trees(true).await;
+    assert!(wide.contains("? 답 필요"), "expanded card badge");
+    assert!(wide.contains("? 답 기다림"), "expanded card pill");
+    assert!(wide.contains(&format!("질문 열기 · Q{qid}")), "expanded card question button");
+    assert!(list.contains("답 기다림 · "), "collapsed row text");
+    assert!(list.contains(&format!("질문 열기 · Q{qid}")), "collapsed row question button");
+    assert!(rel.contains("답 기다림"), "relations tab keeps 답 기다림");
+    for (name, s) in [("wide", &wide), ("list", &list), ("relations", &rel)] {
+        assert!(!s.contains("터미널 확인"), "{name}: no terminal-check copy when a question is open");
+    }
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

@@ -969,8 +969,17 @@ fn render_todo_card(
         ""
     };
 
+    // Open question exists -> user must answer. None -> terminal waits on a permission/block prompt.
+    let ask_q = if is_ask {
+        find_question(iss_id, t.n, questions)
+    } else {
+        None
+    };
     let (bd_label, tone) = if is_ask {
-        ("? 답 필요", Tone::Bad)
+        (
+            if ask_q.is_some() { "? 답 필요" } else { "⚠ 터미널 확인" },
+            Tone::Bad,
+        )
     } else {
         ("◐ 작업 중", Tone::Warn)
     };
@@ -1117,15 +1126,17 @@ fn render_todo_card(
             });
         }
     } else if state_cls == "ask" {
-        let q = find_question(iss_id, t.n, questions);
+        let q = ask_q;
         let mut lr = Vec::new();
         if let Some(ref lv) = live {
-            lr.push(keyed_badge(
-                "ox_hp:ask",
-                lv.label.clone(),
-                Some(Tone::Bad),
-                false,
-            ));
+            let pill = if q.is_some() {
+                lv.label.clone()
+            } else if lv.age_secs > 0 {
+                format!("터미널 확인 대기 {}", fmt_dur(lv.age_secs))
+            } else {
+                "터미널 확인 대기".to_string()
+            };
+            lr.push(keyed_badge("ox_hp:ask", pill, Some(Tone::Bad), false));
         }
         if let Some(q_item) = q
             && !q_item.text.trim().is_empty()
@@ -1136,7 +1147,11 @@ fn render_todo_card(
                 None,
             ));
         }
-        lr.push(open_question_btn("ox_cta:pri", q));
+        if q.is_some() {
+            lr.push(open_question_btn("ox_cta:pri", q));
+        } else if let Some(ag) = t.agent.as_deref().filter(|s| !s.trim().is_empty()) {
+            lr.push(go_terminal_btn("ox_cta:pri", ag));
+        }
         body.push(UiNode::Stack {
             key: Some("ix_lr2".to_string()),
             dir: "h".to_string(),
@@ -1549,7 +1564,7 @@ fn render_m6_alert_row(
             let q = att_todo
                 .and_then(|t| find_question(iss.id, t.n, questions))
                 .or_else(|| questions.iter().find(|q| q.status == "open" && q.issue == Some(iss.id)));
-            let txt = match q {
+            match q {
                 Some(qi) => {
                     let parts_cnt = qi
                         .parts
@@ -1557,17 +1572,30 @@ fn render_m6_alert_row(
                         .and_then(Value::as_array)
                         .map(Vec::len)
                         .unwrap_or(0);
-                    if parts_cnt >= 2 {
+                    let txt = if parts_cnt >= 2 {
                         format!("답 기다림 · 결정 {parts_cnt}건")
                     } else if !qi.text.trim().is_empty() {
                         format!("답 기다림 · {}", truncate(qi.text.trim(), 38))
                     } else {
                         format!("답 기다림 · Q{}", qi.id)
-                    }
+                    };
+                    (txt, open_question_btn("m6_cta:pri", q))
                 }
-                None => "답 기다림 · 사용자 확인 필요".to_string(),
-            };
-            (txt, open_question_btn("m6_cta:pri", q))
+                // No open question: the terminal waits for a permission or block, not an answer.
+                None => {
+                    let txt = if !ag_short.is_empty() {
+                        format!("터미널 확인 필요 · {ag_short}")
+                    } else {
+                        "터미널 확인 필요".to_string()
+                    };
+                    let btn = att_todo
+                        .and_then(|t| t.agent.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|u| go_terminal_btn("m6_cta:pri", u))
+                        .unwrap_or_else(|| fold_check_btn(iss.id));
+                    (txt, btn)
+                }
+            }
         }
         "err" => {
             let txt = if let Some(err) = att_todo.and_then(todo_error_reason) {
