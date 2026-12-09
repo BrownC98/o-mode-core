@@ -1907,7 +1907,6 @@ pub(crate) fn build_agents_tab(
         let todos = active_todos.get(u).map(Vec::as_slice).unwrap_or(&[]);
         let best_todo = todos.iter().min_by_key(|(_, t)| match t.liveness {
             Some(TodoLiveness::Errored) => 0u8,
-            Some(TodoLiveness::UnreportedIdle) => 1,
             Some(TodoLiveness::Stalled) => 2,
             Some(TodoLiveness::WaitingHuman) => 3,
             _ if t.state == "ask" => 3,
@@ -1933,12 +1932,8 @@ pub(crate) fn build_agents_tab(
             || best_todo.is_some_and(|(_, t)| {
                 t.state == "ask" || t.liveness == Some(TodoLiveness::WaitingHuman)
             });
-        let is_stl = best_todo.is_some_and(|(_, t)| {
-            matches!(
-                t.liveness,
-                Some(TodoLiveness::Stalled) | Some(TodoLiveness::UnreportedIdle)
-            )
-        });
+        let is_stl =
+            best_todo.is_some_and(|(_, t)| t.liveness == Some(TodoLiveness::Stalled));
         let is_working = !todos.is_empty()
             || matches!(raw_st.as_str(), "active" | "working" | "running" | "busy");
 

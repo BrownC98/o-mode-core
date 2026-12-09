@@ -64,7 +64,7 @@ fn proj_color(name: &str) -> &'static str {
 fn status_dot_color(kind: &str) -> &'static str {
     match kind {
         "closed" | "new" | "past" => "#6fbf8a",
-        "err" | "idl" | "ask" => "#ef7d73",
+        "err" | "ask" => "#ef7d73",
         "stl" => "#e3b341",
         _ => "#e5923f",
     }
@@ -367,11 +367,6 @@ fn todo_urgency(t: &Todo, alerts: Option<&HashMap<i64, &TrackingAlert>>) -> u8 {
     if is_err {
         return 0;
     }
-    if t.liveness == Some(TodoLiveness::UnreportedIdle)
-        || al.is_some_and(|a| a.kind == "unreported_idle")
-    {
-        return 1;
-    }
     if t.liveness == Some(TodoLiveness::Stalled) || al.is_some_and(|a| a.kind == "stalled") {
         return 2;
     }
@@ -395,13 +390,6 @@ fn todo_live_info(
             kind: "err",
             urgency: 0,
             label: format!("⚠ 오류 · {}", rel_time(ts)),
-            stale_min: 0,
-            age_secs: age,
-        }),
-        1 => Some(LiveInfo {
-            kind: "idl",
-            urgency: 1,
-            label: "⚠ 미보고 종료".to_string(),
             stale_min: 0,
             age_secs: age,
         }),
@@ -436,7 +424,7 @@ fn todo_live_info(
 
 fn live_tone(k: &str) -> Tone {
     match k {
-        "err" | "idl" | "ask" => Tone::Bad,
+        "err" | "ask" => Tone::Bad,
         "stl" => Tone::Warn,
         "act" => Tone::Ok,
         _ => Tone::Default,
@@ -452,7 +440,7 @@ fn dot_for(t: &Todo, live: Option<&LiveInfo>) -> &'static str {
         "idle"
     } else if let Some(l) = live {
         match l.kind {
-            "err" | "idl" => "gone",
+            "err" => "gone",
             "stl" => "warn",
             "ask" => "blocked",
             _ => "working",
@@ -508,14 +496,8 @@ pub(crate) fn count_issue_tab_badges(tr: &TrackingOverview) -> (usize, usize) {
     let stale_sec = tr.stale_sec.max(60);
     let errored_set: HashSet<i64> = tr.errored_todos.iter().map(|a| a.issue_id).collect();
     let stalled_set: HashSet<i64> = tr.stalled_todos.iter().map(|a| a.issue_id).collect();
-    let idle_set: HashSet<i64> = tr.unreported_idle_todos.iter().map(|a| a.issue_id).collect();
     let mut alerts_by_issue: HashMap<i64, HashMap<i64, &TrackingAlert>> = HashMap::new();
-    for a in tr
-        .errored_todos
-        .iter()
-        .chain(&tr.unreported_idle_todos)
-        .chain(&tr.stalled_todos)
-    {
+    for a in tr.errored_todos.iter().chain(&tr.stalled_todos) {
         alerts_by_issue
             .entry(a.issue_id)
             .or_default()
@@ -535,7 +517,6 @@ pub(crate) fn count_issue_tab_badges(tr: &TrackingOverview) -> (usize, usize) {
             if att.is_some()
                 || errored_set.contains(&iss.id)
                 || stalled_set.contains(&iss.id)
-                || idle_set.contains(&iss.id)
             {
                 att_cnt += 1;
             }
@@ -968,14 +949,11 @@ fn render_todo_card(
     let is_err =
         live.as_ref().is_some_and(|l| l.kind == "err") || t.liveness == Some(TodoLiveness::Errored);
     let is_ask = todo_waits_human(t, live.as_ref());
-    let is_idl = live.as_ref().is_some_and(|l| l.kind == "idl");
     let is_stl = live.as_ref().is_some_and(|l| l.kind == "stl");
 
     let state_cls = if is_ask { "ask" } else { "doing" };
     let live_mod = if is_err {
         "err"
-    } else if is_idl {
-        "idl"
     } else if is_stl {
         "stl"
     } else {
@@ -1049,7 +1027,7 @@ fn render_todo_card(
     ];
 
     if state_cls == "doing" {
-        if is_err || is_idl || is_stl {
+        if is_err || is_stl {
             let ts = hb_ts(t);
             let (tone, title, hint) = if is_err {
                 let hint = match todo_error_reason(t) {
@@ -1057,12 +1035,6 @@ fn render_todo_card(
                     None => "터미널에서 오류 내용을 확인해 주세요.".to_string(),
                 };
                 (Tone::Bad, format!("오류로 멈췄습니다 · {}", rel_time(ts)), hint)
-            } else if is_idl {
-                (
-                    Tone::Bad,
-                    "에이전트가 보고 없이 끝났습니다".to_string(),
-                    "이 TODO 는 60초 뒤 루트로 돌아갑니다. 따로 할 일은 없습니다.".to_string(),
-                )
             } else {
                 let mins = live.as_ref().map_or(1, |l| l.stale_min).max(1);
                 (
@@ -1084,7 +1056,7 @@ fn render_todo_card(
                 },
                 keyed_text("ox_ls", hint, None),
             ];
-            if !is_idl && let Some(ref ag) = t.agent {
+            if let Some(ref ag) = t.agent {
                 box_children.push(go_terminal_btn("ox_cta:pri", ag));
             }
             body.push(UiNode::Stack {
@@ -1194,7 +1166,7 @@ fn render_todo_card(
         subtitle: None,
         badge: None,
         badge_tone: None,
-        tone: Some(if is_err || is_ask || is_idl {
+        tone: Some(if is_err || is_ask {
             Tone::Bad
         } else {
             Tone::Warn
@@ -1629,19 +1601,6 @@ fn render_m6_alert_row(
                 format!("오류로 멈춤 · {ag_short}")
             } else {
                 "오류로 멈춤".to_string()
-            };
-            let btn = att_todo
-                .and_then(|t| t.agent.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .map(|u| go_terminal_btn("m6_cta:pri", u))
-                .unwrap_or_else(|| fold_check_btn(iss.id));
-            (txt, btn)
-        }
-        "idl" => {
-            let txt = if !ag_short.is_empty() {
-                format!("보고 없이 끝남 · {ag_short}")
-            } else {
-                "보고 없이 끝남".to_string()
             };
             let btn = att_todo
                 .and_then(|t| t.agent.as_deref())
@@ -2094,14 +2053,8 @@ pub(crate) fn build_issues_tab(
 
     let errored_set: HashSet<i64> = tr.errored_todos.iter().map(|a| a.issue_id).collect();
     let stalled_set: HashSet<i64> = tr.stalled_todos.iter().map(|a| a.issue_id).collect();
-    let idle_set: HashSet<i64> = tr.unreported_idle_todos.iter().map(|a| a.issue_id).collect();
     let mut alerts_by_issue: HashMap<i64, HashMap<i64, &TrackingAlert>> = HashMap::new();
-    for a in tr
-        .errored_todos
-        .iter()
-        .chain(&tr.unreported_idle_todos)
-        .chain(&tr.stalled_todos)
-    {
+    for a in tr.errored_todos.iter().chain(&tr.stalled_todos) {
         alerts_by_issue
             .entry(a.issue_id)
             .or_default()
@@ -2129,7 +2082,6 @@ pub(crate) fn build_issues_tab(
             } else if att.is_some()
                 || has_err
                 || stalled_set.contains(&iss.id)
-                || idle_set.contains(&iss.id)
             {
                 "att"
             } else {
@@ -2141,8 +2093,6 @@ pub(crate) fn build_issues_tab(
                 i.urgency
             } else if has_err {
                 0
-            } else if idle_set.contains(&iss.id) {
-                1
             } else if stalled_set.contains(&iss.id) {
                 2
             } else {

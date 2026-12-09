@@ -3778,7 +3778,7 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
     assert!(kanban_s.contains(long_text), "long TODO text must render in full");
     assert!(kanban_s.contains("\"key\":\"ox_hb\""), "healthy active TODO must emit ox_hb heartbeat text");
     assert!(kanban_s.contains("분째 새 소식이 없습니다"), "stalled TODO must show stl title");
-    assert!(kanban_s.contains("에이전트가 보고 없이 끝났습니다"), "idle TODO must show idl title");
+    assert!(!kanban_s.contains("보고 없이 끝"), "unreported_idle must not surface in the UI (#152)");
     assert!(kanban_s.contains("터미널에서 오류 내용을 확인해 주세요."), "err without error_reason must use Korean fallback");
     assert!(!kanban_s.contains("Todo marked errored"), "raw English alert reason must not leak");
     assert!(kanban_s.contains("\"key\":\"ox_hb\""), "healthy act TODO keeps ox_hb");
@@ -3899,7 +3899,8 @@ async fn hub_api_legitimate_wait_is_not_unreported_idle() {
     assert_eq!(idle_ids, ids[3..].to_vec());
     assert_eq!(tr["stalled_todos"].as_array().unwrap().len(), 0);
 
-    // Attention group in the issues tree lists only the idle issues.
+    // #152: unreported_idle is machine-handled. It never enters `확인 필요`, never raises the
+    // issues-tab badge, and never prints `보고 없이 끝남`; the issues stay in `진행`.
     let (st, tree) = send_json(
         &app,
         Method::GET,
@@ -3909,13 +3910,32 @@ async fn hub_api_legitimate_wait_is_not_unreported_idle() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let tree_s = serde_json::to_string(&tree["body"]).unwrap();
-    for id in &ids[..3] {
+    let tree_s = serde_json::to_string(&tree).unwrap();
+    assert!(!tree_s.contains("보고 없이 끝"), "unreported_idle text must not appear in UI tree");
+    for id in &ids {
         assert!(!tree_s.contains(&format!("m6_ic_att:{id}:")), "issue {id} must not need attention");
+        assert!(tree_s.contains(&format!("m6_ic_run:{id}")), "issue {id} must stay in 진행");
     }
-    for id in &ids[3..] {
-        assert!(tree_s.contains(&format!("m6_ic_att:{id}:")), "issue {id} must need attention");
-    }
+    let tabs = tree["tabs"].as_array().unwrap();
+    assert_eq!(tabs[0]["id"], "issues");
+    assert!(tabs[0]["badge"].is_null(), "unreported_idle must not raise issues badge: {:?}", tabs[0]);
+
+    // Relations tab: idle agents are not flagged `확인 필요`.
+    let (st, agents) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=agents&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let agents_s = serde_json::to_string(&agents["body"]).unwrap();
+    let att_at = agents_s.find("\"key\":\"m6_agf:att\"").expect("m6_agf:att present");
+    assert!(
+        agents_s[att_at..].contains("\"badge\":\"0\""),
+        "relations 확인 필요 badge must be 0"
+    );
 }
 
 #[tokio::test]
