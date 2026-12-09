@@ -327,6 +327,25 @@ fn is_agent_errored_status(status: Option<&str>) -> bool {
     )
 }
 
+fn is_agent_exited_status(status: Option<&str>) -> bool {
+    matches!(
+        status
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "exited" | "dead" | "finished" | "stopped" | "killed" | "terminated"
+    )
+}
+
+fn todo_has_waiting_evidence(td: &Todo) -> bool {
+    td.evidence
+        .as_ref()
+        .and_then(|ev| ev.extra.get("waiting"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn todo_has_error_evidence(td: &Todo) -> bool {
     td.evidence
         .as_ref()
@@ -4363,6 +4382,31 @@ impl HubDb {
             }
         }
 
+        // Parents (by uri and address) that have at least one working or blocked child.
+        let mut parents_with_active_children: HashSet<String> = HashSet::new();
+        for a in &all_agents {
+            if !(is_agent_active_status(a.status.as_deref())
+                || is_agent_blocked_status(a.status.as_deref()))
+            {
+                continue;
+            }
+            let Some(parent) = a.parent_uri.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            parents_with_active_children.insert(parent.to_string());
+            if let Ok(parsed) = parse_runtime_uri(parent) {
+                parents_with_active_children.insert(parsed.uri);
+                parents_with_active_children.insert(parsed.address);
+            }
+            if let Some(p) = Self::find_runtime_agent(parent, &by_uri, &by_addr) {
+                parents_with_active_children.insert(p.uri.clone());
+                if let Some(ref addr) = p.address {
+                    parents_with_active_children.insert(addr.clone());
+                }
+            }
+        }
+
         // Collect all agents with active doing/ask TODOs across all open issues
         let mut tracked_agents: HashSet<String> = HashSet::new();
         let mut open_issues_count: usize = 0;
@@ -4440,6 +4484,28 @@ impl HubDb {
                         let is_stale = age_sec.is_some_and(|age| age >= threshold_sec);
                         let has_agent = td.agent.as_deref().is_some_and(|s| !s.trim().is_empty());
 
+                        let agent_has_active_child = matched_agent.is_some_and(|a| {
+                            parents_with_active_children.contains(&a.uri)
+                                || a.address
+                                    .as_deref()
+                                    .is_some_and(|addr| parents_with_active_children.contains(addr))
+                        }) || td
+                            .agent
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|raw| parents_with_active_children.contains(raw));
+                        // A live agent that waits on a child, a background job or a baton is healthy.
+                        let is_legitimate_wait = matched_agent
+                            .is_some_and(|a| !is_agent_exited_status(a.status.as_deref()))
+                            && td.liveness != Some(TodoLiveness::UnreportedIdle)
+                            && (todo_has_waiting_evidence(&td)
+                                || agent_has_active_child
+                                || td
+                                    .phase
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("waiting")));
+
                         if issue.status == "open" {
                             if td.liveness == Some(TodoLiveness::Errored)
                                 || matched_agent
@@ -4493,6 +4559,7 @@ impl HubDb {
                                 td.liveness = Some(TodoLiveness::WaitingHuman);
                             } else if td.liveness == Some(TodoLiveness::UnreportedIdle)
                                 || (has_agent
+                                    && !is_legitimate_wait
                                     && matched_agent
                                         .is_none_or(|a| !is_agent_active_status(a.status.as_deref())))
                             {
@@ -4523,7 +4590,9 @@ impl HubDb {
                                     liveness: TodoLiveness::UnreportedIdle,
                                     reason,
                                 });
-                            } else if td.liveness == Some(TodoLiveness::Stalled) || is_stale {
+                            } else if td.liveness == Some(TodoLiveness::Stalled)
+                                || (is_stale && !agent_has_active_child)
+                            {
                                 td.liveness = Some(TodoLiveness::Stalled);
                                 let reason = match age_sec {
                                     Some(age) if age >= threshold_sec => format!(

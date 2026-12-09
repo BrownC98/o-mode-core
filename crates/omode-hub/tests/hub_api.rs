@@ -3790,6 +3790,119 @@ async fn hub_api_mock005_v3_issues_sdui_and_css_parity() {
 }
 
 #[tokio::test]
+async fn hub_api_legitimate_wait_is_not_unreported_idle() {
+    let tok = "wait149-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    for payload in [
+        json!({ "uri": "herdr://t101", "role": "root", "status": "active" }),
+        // lead waits on an agent (evidence.waiting)
+        json!({ "uri": "herdr://wsl/w1", "role": "lead", "status": "done" }),
+        // lead waits on an active child (no evidence)
+        json!({ "uri": "herdr://wsl/w2", "role": "lead", "status": "done" }),
+        json!({ "uri": "herdr://wsl/w2c", "role": "worker-mid", "status": "working",
+               "parent_uri": "herdr://wsl/w2" }),
+        // lead waits on a background job
+        json!({ "uri": "herdr://wsl/w3", "role": "lead", "status": "done" }),
+        // done, no evidence, no child: still idle
+        json!({ "uri": "herdr://wsl/w4", "role": "lead", "status": "done" }),
+        // exited with waiting evidence: still idle
+        json!({ "uri": "herdr://wsl/w5", "role": "lead", "status": "exited" }),
+        // done, child already finished: still idle
+        json!({ "uri": "herdr://wsl/w6", "role": "lead", "status": "done" }),
+        json!({ "uri": "herdr://wsl/w6c", "role": "worker-mid", "status": "idle",
+               "parent_uri": "herdr://wsl/w6" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let old_hb = "2020-01-01T00:00:00.000Z";
+    let cases = [
+        ("w1", json!({ "waiting": "agent" }), None),
+        ("w2", Value::Null, Some(old_hb)),
+        ("w3", json!({ "waiting": "bg" }), None),
+        ("w4", Value::Null, None),
+        ("w5", json!({ "waiting": "agent" }), None),
+        ("w6", Value::Null, Some(old_hb)),
+        ("missing", json!({ "waiting": "agent" }), None),
+    ];
+    let mut ids = Vec::new();
+    for (name, evidence, hb) in &cases {
+        let mut todo = json!({
+            "n": 1, "text": format!("wait case {name}"),
+            "agent": format!("herdr://wsl/{name}"), "state": "doing"
+        });
+        if !evidence.is_null() {
+            todo["evidence"] = evidence.clone();
+        }
+        if let Some(hb) = hb {
+            todo["last_heartbeat"] = json!(hb);
+        }
+        let (st, iss) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "title": format!("wait {name}"), "by": "herdr://t101", "todos": [todo] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        ids.push(iss["id"].as_i64().unwrap());
+    }
+
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let liveness_of = |id: i64| -> String {
+        tr["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_i64() == Some(id))
+            .unwrap()["working"][0]["liveness"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Legitimate waits stay active (including stale heartbeat with active child).
+    assert_eq!(liveness_of(ids[0]), "active", "done + waiting=agent");
+    assert_eq!(liveness_of(ids[1]), "active", "done + active child, stale heartbeat");
+    assert_eq!(liveness_of(ids[2]), "active", "done + waiting=bg");
+    // Everything else is still reported.
+    assert_eq!(liveness_of(ids[3]), "unreported_idle", "done, no evidence, no child");
+    assert_eq!(liveness_of(ids[4]), "unreported_idle", "exited + waiting=agent");
+    assert_eq!(liveness_of(ids[5]), "unreported_idle", "done + idle child");
+    assert_eq!(liveness_of(ids[6]), "unreported_idle", "missing agent + waiting=agent");
+
+    let idle_ids: Vec<i64> = tr["unreported_idle_todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["issue_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(idle_ids, ids[3..].to_vec());
+    assert_eq!(tr["stalled_todos"].as_array().unwrap().len(), 0);
+
+    // Attention group in the issues tree lists only the idle issues.
+    let (st, tree) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ui/tree?tab=issues&viewport=compact",
+        Some(tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tree_s = serde_json::to_string(&tree["body"]).unwrap();
+    for id in &ids[..3] {
+        assert!(!tree_s.contains(&format!("m6_ic_att:{id}:")), "issue {id} must not need attention");
+    }
+    for id in &ids[3..] {
+        assert!(tree_s.contains(&format!("m6_ic_att:{id}:")), "issue {id} must need attention");
+    }
+}
+
+#[tokio::test]
 async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     fn collect_open_url_buttons<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
         if let Some(obj) = v.as_object() {
