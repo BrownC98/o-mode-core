@@ -816,6 +816,7 @@ html.embed .s-stack.dir-h > .s-field { flex: 1 1 96px; }
           S.localInputs.delete(k);
           delete S.uiState[k];
         }
+        Object.assign(S.uiState, data.set_state || {});
         if (data.message) showToast(data.message, false);
         if (data.tree) {
           ++S.fetchSeq;

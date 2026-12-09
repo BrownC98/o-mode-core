@@ -26,10 +26,7 @@ done
 **Mandatory Policy Invariants (Enforce Everywhere)**:
 
 - Never use `cursor` CLI. Map every `cursor` value to `grok` (Grok Build CLI).
-- Never assign `claude` to default roles. Allow `claude` only when the human passes `--force-program`.
-- Lock Grok model and effort by role:
-  - `designer`: `claude-opus-5-5` / `medium`
-  - All other Grok roles (`lead`, `planner`, `inquiry-resolver`, default) and `baton` defaults: `gemini-4-neon` / `high`
+- Roles take any program, model, and effort from `policy/roles.json`. Lock only `baton` defaults to Grok `gemini-4-neon` / `high`.
 - Default Grok command: `grok --always-approve --sandbox disabled --trust` (`policy/programs.json`). ACP command: `grok agent --always-approve stdio`.
 - Put `permission_mode = "always-approve"` and `follow_up_behavior = "steer"` under `[ui]` in `~/.grok/config.toml` (both WSL and Windows on WSL2 hosts).
 
@@ -87,10 +84,9 @@ Every `o-mode` plugin (Group A new build or Group B native build) MUST implement
 `omode spawn --as <role> --task "<task and done criteria>" [--issue <id>] [--todo <n[,m]>] [--cwd <dir>] [--parent <uri>]`
 
 1. Load role definitions from `policy/roles.json` and `roles/<role>.md` (or `GET /api/v1/policy/roles`). Standard 8 roles: `lead`, `planner`, `designer`, `worker-easy`, `worker-mid`, `worker-high`, `reviewer`, `inquiry-resolver`.
-2. Apply `policy/programs.json` command templates and Grok invariants:
+2. Apply `policy/programs.json` command templates:
    - Map `cursor` to `grok`.
-   - For `grok`, lock `designer` to `--model claude-opus-5-5 --effort medium` and all other roles to `--model gemini-4-neon --effort high`, with `--always-approve --sandbox disabled --trust`.
-   - Follow configured `codex` / `omp` defaults; never overwrite with `claude`.
+   - Pass the role's `model` and `effort` as given. For `grok`, add `--always-approve --sandbox disabled --trust`.
 3. Create the host execution unit (Herdr terminal, Paseo agent, tmux/Zellij/WezTerm pane, VS Code terminal, PTY process) and assign URI `<tool>://<host>/<id>`.
 4. Bind `--issue` / `--todo` to the new agent URI as `doing`. With `--issue` alone, add 1 task TODO; with neither, create a new issue from the task title.
 5. Register the agent via `POST /api/v1/agents` (`uri`, `role`, `program`, `model`, `effort`, `status="active"`, `parent_uri`, `project`).

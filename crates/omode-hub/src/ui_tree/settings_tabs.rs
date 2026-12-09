@@ -1,8 +1,4 @@
-use omode_common::{
-    BatonPolicy, GROK_DEFAULT_EFFORT, GROK_DEFAULT_MODEL, GROK_DESIGNER_EFFORT,
-    GROK_DESIGNER_MODEL, INTRO_REQUIRED_PLACEHOLDERS, ProgramsPolicy, RolesDoc,
-    validate_role_invariants,
-};
+use omode_common::{BatonPolicy, INTRO_REQUIRED_PLACEHOLDERS, ProgramsPolicy, RolesDoc};
 use serde_json::{Value, json};
 
 use crate::db::HubError;
@@ -84,32 +80,131 @@ pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNod
         empty_text: Some("역할이 없습니다.".into()),
     };
 
-    let form_card = if let Some(role) = selected {
+    let programs: ProgramsPolicy =
+        serde_json::from_value(read_policy_json(state, "programs")?).map_err(HubError::Json)?;
+    let program_names: Vec<String> = programs.programs.keys().cloned().collect();
+    let effort_names: Vec<String> =
+        ["", "low", "medium", "high", "xhigh"].iter().map(|s| s.to_string()).collect();
+    let can = ctx.can_write;
+    let fields = |kf: &dyn Fn(&str) -> String, program: &str, model: &str, effort: &str, fallback: &str, duty: &str| {
+        vec![
+            UiNode::Grid {
+                key: None,
+                columns: 2,
+                gap: Some("sm".into()),
+                min_col_px: None,
+                children: vec![
+                    role_select(&kf("program"), "프로그램", program, &program_names, can),
+                    role_select(&kf("effort"), "추론 강도", effort, &effort_names, can),
+                ],
+            },
+            role_input(&kf("model"), "모델", model, true, can, Some("자유 입력 (예: claude-opus-5-5)")),
+            role_input(&kf("fallback"), "폴백 모델", fallback, true, can, None),
+            role_input(&kf("duty"), "설명 (duty)", duty, false, can, None),
+        ]
+    };
+    let free_note = text_node(
+        "프로그램 · 모델 · 추론 강도는 직무마다 자유롭게 고릅니다. cursor 는 자동으로 grok 으로 바뀝니다.",
+        Some("muted"),
+        Some(Tone::Muted),
+    );
+
+    let form_card = if ctx.str_val("role_mode", "") == "new" {
+        let keys: Vec<String> = ["key", "name", "program", "model", "effort", "fallback", "duty", "prompt"]
+            .iter()
+            .map(|f| format!("role_new_{f}"))
+            .collect();
+        let mut children = vec![
+            UiNode::Grid {
+                key: None,
+                columns: 2,
+                gap: Some("sm".into()),
+                min_col_px: None,
+                children: vec![
+                    role_input("role_new_key", "키", "", true, can, Some("영문 소문자·숫자·- (예: data-analyst)")),
+                    role_input("role_new_name", "이름", "", false, can, Some("예: 데이터 분석가")),
+                ],
+            },
+        ];
+        children.extend(fields(&|f| format!("role_new_{f}"), "claude", "", "", "", ""));
+        children.push(free_note);
+        children.push(role_textarea("role_new_prompt", "역할 지시문".into(), String::new(), can));
+        children.push(hstack(
+            "sm",
+            true,
+            vec![
+                role_button(
+                    Some("btn_role_create".into()),
+                    "직무 생성",
+                    "primary",
+                    true,
+                    !can,
+                    act_server("create_role", Value::Null, keys, None),
+                ),
+                role_button(None, "취소", "default", false, false, act_set("role_mode", json!(""))),
+            ],
+        ));
+        UiNode::Card {
+            key: Some("role_new".into()),
+            title: Some("새 직무".into()),
+            subtitle: Some("policy/roles.json + roles/<키>.md".into()),
+            badge: None,
+            badge_tone: None,
+            tone: None,
+            header_extra: vec![],
+            children,
+        }
+    } else if let Some(role) = selected {
         let k = &role.key;
-        let k_prog = format!("role_program:{k}");
-        let k_eff = format!("role_effort:{k}");
-        let k_mod = format!("role_model:{k}");
-        let k_fb = format!("role_fallback:{k}");
-        let k_duty = format!("role_duty:{k}");
-        let k_prompt = format!("role_prompt:{k}");
-
-        let guard_res = validate_role_invariants(k, &role.program, &role.model, &role.effort);
-        let (guard_msg, guard_tone) = match guard_res {
-            Ok(()) if role.program == "grok" => {
-                let (em, ee) = if k == "designer" {
-                    (GROK_DESIGNER_MODEL, GROK_DESIGNER_EFFORT)
-                } else {
-                    (GROK_DEFAULT_MODEL, GROK_DEFAULT_EFFORT)
-                };
-                (
-                    format!("✓ Grok 모델 · 추론 규칙 통과 ({em} / {ee})"),
-                    Tone::Ok,
-                )
-            }
-            Ok(()) => ("✓ cursor 금지 및 기본 규칙 통과".to_string(), Tone::Ok),
-            Err(e) => (format!("규칙 위반: {e}"), Tone::Bad),
-        };
-
+        let keys: Vec<String> = ["name", "program", "effort", "model", "fallback", "duty", "prompt"]
+            .iter()
+            .map(|f| format!("role_{f}:{k}"))
+            .collect();
+        let mut children = vec![role_input(&format!("role_name:{k}"), "이름", &role.name, false, can, None)];
+        children.extend(fields(
+            &|f| format!("role_{f}:{k}"),
+            &role.program,
+            &role.model,
+            &role.effort,
+            &role.fallback,
+            &role.duty,
+        ));
+        children.push(free_note);
+        children.push(role_textarea(
+            &format!("role_prompt:{k}"),
+            format!("역할 지시문 (roles/{k}.md)"),
+            prompts.get(k).cloned().unwrap_or_default(),
+            can,
+        ));
+        let label = if role.name.is_empty() { k.clone() } else { role.name.clone() };
+        children.push(hstack(
+            "sm",
+            true,
+            vec![
+                role_button(
+                    Some(format!("btn_role_save:{k}")),
+                    "역할 저장",
+                    "primary",
+                    true,
+                    !can,
+                    act_server("save_role", json!({ "key": k }), keys, None),
+                ),
+                role_button(None, "새로고침", "default", false, false, act_client("refresh", Value::Null)),
+                role_button(
+                    Some(format!("btn_role_delete:{k}")),
+                    "직무 삭제",
+                    "danger",
+                    true,
+                    !can || roles_doc.roles.len() <= 1,
+                    act_server(
+                        "delete_role",
+                        json!({ "key": k }),
+                        vec![],
+                        Some(&format!("{label}({k}) 직무를 삭제할까요?")),
+                    ),
+                ),
+            ],
+        ));
         UiNode::Card {
             key: Some(format!("role_form:{k}")),
             title: Some(format!("직무 편집 · {k}")),
@@ -118,132 +213,7 @@ pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNod
             badge_tone: Some(Tone::Accent),
             tone: None,
             header_extra: vec![],
-            children: vec![
-                UiNode::Grid {
-                    key: None,
-                    columns: 2,
-                    gap: Some("sm".into()),
-                    min_col_px: None,
-                    children: vec![
-                        UiNode::Select {
-                            key: k_prog.clone(),
-                            label: Some("프로그램".into()),
-                            value: role.program.clone(),
-                            options: ["grok", "codex", "omp", "pi", "hermes", "claude", "cursor"]
-                                .into_iter()
-                                .map(|s| SelectOption { value: s.into(), label: s.into() })
-                                .collect(),
-                            disabled: !ctx.can_write,
-                            on_change: None,
-                        },
-                        UiNode::Select {
-                            key: k_eff.clone(),
-                            label: Some("추론 강도".into()),
-                            value: role.effort.clone(),
-                            options: [("", "기본"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh")]
-                                .into_iter()
-                                .map(|(v, l)| SelectOption { value: v.into(), label: l.into() })
-                                .collect(),
-                            disabled: !ctx.can_write,
-                            on_change: None,
-                        },
-                    ],
-                },
-                UiNode::Input {
-                    key: k_mod.clone(),
-                    label: Some("모델".into()),
-                    value: role.model.clone(),
-                    placeholder: Some("gemini-4-neon / claude-opus-5-5 / gpt-6.2-sol".into()),
-                    input_type: Some("text".into()),
-                    mono: true,
-                    disabled: !ctx.can_write,
-                    on_change: None,
-                    on_submit: None,
-                },
-                UiNode::Input {
-                    key: k_fb.clone(),
-                    label: Some("폴백 모델".into()),
-                    value: role.fallback.clone(),
-                    placeholder: None,
-                    input_type: Some("text".into()),
-                    mono: true,
-                    disabled: !ctx.can_write,
-                    on_change: None,
-                    on_submit: None,
-                },
-                UiNode::Input {
-                    key: k_duty.clone(),
-                    label: Some("설명 (duty)".into()),
-                    value: role.duty.clone(),
-                    placeholder: None,
-                    input_type: Some("text".into()),
-                    mono: false,
-                    disabled: !ctx.can_write,
-                    on_change: None,
-                    on_submit: None,
-                },
-                UiNode::Card {
-                    key: None,
-                    title: None,
-                    subtitle: None,
-                    badge: None,
-                    badge_tone: None,
-                    tone: Some(guard_tone),
-                    header_extra: vec![],
-                    children: vec![
-                        text_node(guard_msg, Some("body"), Some(guard_tone)),
-                        text_node(
-                            "불변 규칙: cursor 금지(자동 grok 치환) · designer=claude-opus-5-5/medium · 기타 Grok=gemini-4-neon/high",
-                            Some("muted"),
-                            Some(Tone::Muted),
-                        ),
-                    ],
-                },
-                UiNode::Textarea {
-                    key: k_prompt.clone(),
-                    label: Some(format!("역할 지시문 (roles/{k}.md)")),
-                    value: prompts.get(k).cloned().unwrap_or_default(),
-                    placeholder: None,
-                    rows: Some(8),
-                    mono: true,
-                    disabled: !ctx.can_write,
-                },
-                hstack(
-                    "sm",
-                    true,
-                    vec![
-                        UiNode::Button {
-                            key: Some(format!("btn_role_save:{k}")),
-                            label: "역할 저장".into(),
-                            variant: Some("primary".into()),
-                            size: Some("md".into()),
-                            pressed: false,
-                            disabled: !ctx.can_write,
-                            write_gated: true,
-                            badge: None,
-                            tone: None,
-                            action: act_server(
-                                "save_role",
-                                json!({ "key": k }),
-                                vec![k_prog, k_eff, k_mod, k_fb, k_duty, k_prompt],
-                                None,
-                            ),
-                        },
-                        UiNode::Button {
-                            key: None,
-                            label: "새로고침".into(),
-                            variant: Some("default".into()),
-                            size: Some("md".into()),
-                            pressed: false,
-                            disabled: false,
-                            write_gated: false,
-                            badge: None,
-                            tone: None,
-                            action: act_client("refresh", Value::Null),
-                        },
-                    ],
-                ),
-            ],
+            children,
         }
     } else {
         empty_card("선택된 역할이 없습니다.", None, None)
@@ -276,14 +246,95 @@ pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNod
     Ok(vstack(
         "sm",
         vec![
-            text_node(
-                "직무별 프로그램 · 모델 · 추론 강도와 지시문을 관리합니다. 저장한 뒤 4도구 동기화에서 미리보기 후 반영합니다.",
-                Some("muted"),
-                Some(Tone::Muted),
+            hstack(
+                "sm",
+                true,
+                vec![
+                    text_node(
+                        "직무를 만들고 · 고치고 · 지웁니다. 저장한 뒤 4도구 동기화에서 미리보기 후 반영합니다.",
+                        Some("muted"),
+                        Some(Tone::Muted),
+                    ),
+                    role_button(
+                        Some("btn_role_new".into()),
+                        "+ 새 직무 추가",
+                        "default",
+                        true,
+                        !can,
+                        act_set("role_mode", json!("new")),
+                    ),
+                ],
             ),
             layout,
         ],
     ))
+}
+
+fn role_input(key: &str, label: &str, value: &str, mono: bool, can: bool, ph: Option<&str>) -> UiNode {
+    UiNode::Input {
+        key: key.to_string(),
+        label: Some(label.into()),
+        value: value.to_string(),
+        placeholder: ph.map(str::to_string),
+        input_type: Some("text".into()),
+        mono,
+        disabled: !can,
+        on_change: None,
+        on_submit: None,
+    }
+}
+
+/// Select with the current value kept as an option, so free values stay visible.
+fn role_select(key: &str, label: &str, value: &str, names: &[String], can: bool) -> UiNode {
+    let mut opts: Vec<String> = names.to_vec();
+    if !opts.iter().any(|o| o == value) {
+        opts.push(value.to_string());
+    }
+    UiNode::Select {
+        key: key.to_string(),
+        label: Some(label.into()),
+        value: value.to_string(),
+        options: opts
+            .into_iter()
+            .map(|v| SelectOption { label: if v.is_empty() { "기본".into() } else { v.clone() }, value: v })
+            .collect(),
+        disabled: !can,
+        on_change: None,
+    }
+}
+
+fn role_textarea(key: &str, label: String, value: String, can: bool) -> UiNode {
+    UiNode::Textarea {
+        key: key.to_string(),
+        label: Some(label),
+        value,
+        placeholder: None,
+        rows: Some(8),
+        mono: true,
+        disabled: !can,
+    }
+}
+
+fn role_button(
+    key: Option<String>,
+    label: &str,
+    variant: &str,
+    write_gated: bool,
+    disabled: bool,
+    action: super::UiAction,
+) -> UiNode {
+    UiNode::Button {
+        key,
+        label: label.into(),
+        variant: Some(variant.into()),
+        size: Some("md".into()),
+        pressed: false,
+        disabled,
+        write_gated,
+        badge: None,
+        tone: None,
+        action,
+    }
 }
 
 pub(crate) async fn build_baton_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {

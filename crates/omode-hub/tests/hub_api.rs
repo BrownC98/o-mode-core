@@ -1717,12 +1717,11 @@ async fn hub_api_console_d3_write_only_auth_policy_sync_and_check_public() {
     let (st, mut roles_doc) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
     assert_eq!(st, StatusCode::OK);
 
-    // Reject Grok invariant violation (Grok designer must stay claude-opus-5-5 / medium)
+    // Reject the cursor ban (role models are free; cursor stays forbidden)
     let mut bad_roles = roles_doc.clone();
     for r in bad_roles["roles"].as_array_mut().unwrap() {
         if r["key"] == "designer" {
-            r["program"] = json!("grok");
-            r["model"] = json!("gemini-4-neon");
+            r["program"] = json!("cursor");
         }
     }
     let (st, err) = send_json(
@@ -3181,8 +3180,8 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
     assert!(ck.iter().any(|v| v.as_str() == Some(&format!("q_txt_{qid}"))));
     assert_eq!(ans_res["tree"]["tab"], "questions");
 
-    // 6. save_role enforces Grok model invariant (rejects bad model, accepts valid model)
-    let (st, bad_role) = send_json(
+    // 6. save_role allows free models; cursor is normalized to grok
+    let (st, ok_role) = send_json(
         &app,
         Method::POST,
         "/api/v1/ui/action",
@@ -3199,28 +3198,12 @@ async fn hub_api_sdui_tree_all_10_tabs_13_primitives_and_actions() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_role["error"], "policy_violation");
-
-    let (st, ok_role) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/ui/action",
-        Some(tok),
-        Some(json!({
-            "action": "save_role",
-            "payload": { "key": "planner" },
-            "fields": {
-                "role_program:planner": "grok",
-                "role_model:planner": "gemini-4-neon",
-                "role_effort:planner": "high"
-            },
-            "tab": "roles"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{ok_role}");
     assert_eq!(ok_role["ok"], true);
+    let (_, planner) = send_json(&app, Method::GET, "/api/v1/roles/planner", Some(tok), None).await;
+    assert_eq!(planner["program"], "grok");
+    assert_eq!(planner["model"], "gpt-4o");
+    assert_eq!(planner["effort"], "low");
     assert!(!ok_role["tree"]["banners"].as_array().unwrap().is_empty());
 
     // dismiss_saved clears saved banner
@@ -5401,3 +5384,261 @@ fn urlencoding_simple(s: &str) -> String {
 }
 
 
+
+/// Copy policy/ and roles/ into a temp repo. With `readonly`, lock both dirs
+/// like the Docker image mounts, so writes must go to the data overlay.
+async fn roles_app(token: &str, readonly: bool) -> (TempDir, PathBuf, PathBuf, axum::Router) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let policy_dir = repo_root.join("policy");
+    let roles_dir = repo_root.join("roles");
+    let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    copy_dir_files(&real_root.join("policy"), &policy_dir);
+    copy_dir_files(&real_root.join("roles"), &roles_dir);
+    if readonly {
+        for dir in [&policy_dir, &roles_dir] {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = HubDb::connect(data_dir.join("hub.db").to_str().unwrap()).await.unwrap();
+    let app = build_router(AppState::new(
+        db,
+        data_dir.display().to_string(),
+        Some(token.to_string()),
+        policy_dir.clone(),
+    ));
+    (tmp, data_dir, roles_dir, app)
+}
+
+fn unlock_dirs(dirs: &[&std::path::Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    for d in dirs {
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[tokio::test]
+async fn hub_api_roles_rest_crud_lifecycle() {
+    let tok = "roles-secret";
+    let (tmp, _data, roles_dir, app) = roles_app(tok, false).await;
+
+    // Writes need the bearer token.
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/roles", None, Some(json!({"key":"x","name":"x","program":"claude"}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, list) = send_json(&app, Method::GET, "/api/v1/roles", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["count"], 8);
+    assert!(list["roles"][0]["prompt"].is_string());
+
+    // Create (CLI shape: prompt sent as "text").
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(tok),
+        Some(json!({ "key": "data-analyst", "name": "데이터 분석가", "program": "codex", "model": "free-model-1", "effort": "xhigh", "text": "# Analyst\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["storage"], "policy-dir");
+    assert_eq!(created["role"]["prompt"], "# Analyst\n");
+    assert_eq!(std::fs::read_to_string(roles_dir.join("data-analyst.md")).unwrap(), "# Analyst\n");
+
+    // 409 duplicate, 400 bad key / blank name / blank program.
+    let dup = json!({ "key": "data-analyst", "name": "a", "program": "claude" });
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(dup)).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    for bad in [
+        json!({ "key": "Bad_Key", "name": "a", "program": "claude" }),
+        json!({ "key": "ok-key", "name": " ", "program": "claude" }),
+        json!({ "key": "ok-key", "name": "a", "program": "" }),
+    ] {
+        let (st, e) = send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(bad)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    }
+    // cursor is normalized to grok on write.
+    let (st, cur) = send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(json!({ "key": "c-role", "name": "c", "program": "cursor" }))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(cur["role"]["program"], "grok");
+
+    // Read one.
+    let (st, one) = send_json(&app, Method::GET, "/api/v1/roles/data-analyst", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(one["model"], "free-model-1");
+
+    // PATCH partial: blank program keeps current; name changes; prompt via "prompt".
+    let (st, upd) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/roles/data-analyst",
+        Some(tok),
+        Some(json!({ "name": "분석가", "program": "", "model": "", "prompt": "# New\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{upd}");
+    assert_eq!(upd["role"]["name"], "분석가");
+    assert_eq!(upd["role"]["program"], "codex");
+    assert_eq!(upd["role"]["model"], "");
+    assert_eq!(upd["role"]["prompt"], "# New\n");
+    // PUT behaves the same; unknown key -> 404 (CLI then falls back to POST).
+    let (st, _) = send_json(&app, Method::PUT, "/api/v1/roles/data-analyst", Some(tok), Some(json!({ "effort": "low" }))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(&app, Method::PUT, "/api/v1/roles/nope", Some(tok), Some(json!({ "name": "n" }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Legacy policy endpoint still sees the new role.
+    let (_, pol) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
+    assert!(pol["roles"].as_array().unwrap().iter().any(|r| r["key"] == "data-analyst"));
+
+    // Delete removes role and prompt file; then 404.
+    let (st, del) = send_json(&app, Method::DELETE, "/api/v1/roles/data-analyst", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{del}");
+    assert_eq!(del["deleted"], "data-analyst");
+    assert!(!roles_dir.join("data-analyst.md").exists());
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/roles/data-analyst", None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = send_json(&app, Method::DELETE, "/api/v1/roles/data-analyst", Some(tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Events: policy.update emitted for writes.
+    let (_, ev) = send_json(&app, Method::GET, "/api/v1/events?limit=50&kind=policy.update", Some(tok), None).await;
+    let n = ev["items"].as_array().unwrap().len();
+    assert!(n >= 4, "expected policy.update events, got {ev}");
+
+    // Last role cannot be deleted.
+    let (_, list) = send_json(&app, Method::GET, "/api/v1/roles", None, None).await;
+    let keys: Vec<String> = list["roles"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect();
+    for k in &keys[..keys.len() - 1] {
+        let (st, _) = send_json(&app, Method::DELETE, &format!("/api/v1/roles/{k}"), Some(tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let last = keys.last().unwrap();
+    let (st, e) = send_json(&app, Method::DELETE, &format!("/api/v1/roles/{last}"), Some(tok), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(e["error"], "last_role");
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn hub_api_roles_readonly_overlay_crud_no_ghost() {
+    let tok = "roles-secret";
+    let (tmp, data_dir, roles_dir, app) = roles_app(tok, true).await;
+    let policy_dir = tmp.path().join("repo").join("policy");
+
+    // Update a base role prompt -> overlay.
+    let (st, upd) = send_json(&app, Method::PATCH, "/api/v1/roles/reviewer", Some(tok), Some(json!({ "prompt": "# Overlay reviewer\n" }))).await;
+    assert_eq!(st, StatusCode::OK, "{upd}");
+    assert_eq!(upd["storage"], "data-overlay");
+    assert_eq!(std::fs::read_to_string(data_dir.join("roles").join("reviewer.md")).unwrap(), "# Overlay reviewer\n");
+
+    // Create a custom role -> overlay JSON + overlay prompt.
+    let (st, c) = send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(json!({ "key": "custom", "name": "커스텀", "program": "claude", "prompt": "# C\n" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{c}");
+    assert_eq!(c["storage"], "data-overlay");
+    assert!(data_dir.join("policy").join("roles.json").exists());
+    assert!(data_dir.join("roles").join("custom.md").exists());
+
+    // Delete base role "reviewer": base file stays (read-only) but must not reappear.
+    let (st, d) = send_json(&app, Method::DELETE, "/api/v1/roles/reviewer", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert!(roles_dir.join("reviewer.md").exists());
+    assert!(!data_dir.join("roles").join("reviewer.md").exists());
+    let (_, list) = send_json(&app, Method::GET, "/api/v1/roles", None, None).await;
+    assert!(!list["roles"].as_array().unwrap().iter().any(|r| r["key"] == "reviewer"));
+    let (_, prompts) = send_json(&app, Method::GET, "/api/v1/policy/prompts", None, None).await;
+    assert!(prompts["items"].get("reviewer").is_none());
+
+    // Re-create "reviewer" without prompt: the stale base prompt must not ghost back.
+    let (st, rc) = send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(json!({ "key": "reviewer", "name": "새 리뷰어", "program": "claude" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{rc}");
+    assert_eq!(rc["role"]["prompt"].as_str().unwrap().trim(), "");
+
+    // Delete custom role: overlay prompt removed.
+    let (st, _) = send_json(&app, Method::DELETE, "/api/v1/roles/custom", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!data_dir.join("roles").join("custom.md").exists());
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/roles/custom", None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    unlock_dirs(&[&policy_dir, &roles_dir]);
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn hub_api_roles_sdui_create_save_delete() {
+    let tok = "roles-secret";
+    let (tmp, _data, roles_dir, app) = roles_app(tok, false).await;
+    let action = |body: Value| send_json(&app, Method::POST, "/api/v1/ui/action", Some(tok), Some(body));
+
+    // Tree: new-role button, name field, delete button with confirm.
+    let (st, tree) = send_json(&app, Method::GET, "/api/v1/ui/tree?tab=roles", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let t = tree.to_string();
+    assert!(t.contains("btn_role_new") && t.contains("+ 새 직무 추가"));
+    assert!(t.contains("role_name:lead"));
+    assert!(t.contains("btn_role_delete:lead"));
+    assert!(t.contains("직무를 삭제할까요?"));
+    assert!(!t.contains("designer=claude-opus-5-5/medium"));
+
+    // role_mode=new renders the creation card.
+    let (_, tree) = send_json(&app, Method::GET, "/api/v1/ui/tree?tab=roles&state=%7B%22role_mode%22%3A%22new%22%7D", Some(tok), None).await;
+    let t_new = tree.to_string();
+    assert!(t_new.contains("btn_role_create") && t_new.contains("role_new_key"), "creation card missing");
+
+    // create_role
+    let (st, r) = action(json!({
+        "action": "create_role",
+        "fields": {
+            "role_new_key": "qa-bot", "role_new_name": "QA 봇", "role_new_program": "codex",
+            "role_new_model": "m1", "role_new_effort": "high", "role_new_fallback": "",
+            "role_new_duty": "test", "role_new_prompt": "# QA\n"
+        },
+        "tab": "roles",
+        "state": { "role_mode": "new" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(r["set_state"]["sel_role"], "qa-bot");
+    let ck: Vec<&str> = r["clear_keys"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(ck.contains(&"role_mode") && ck.contains(&"role_new_key"));
+    assert!(r["tree"].to_string().contains("role_form:qa-bot"));
+    assert!(roles_dir.join("qa-bot.md").exists());
+
+    // Duplicate create -> 409.
+    let (st, _) = action(json!({ "action": "create_role", "fields": { "role_new_key": "qa-bot", "role_new_name": "x", "role_new_program": "claude" }, "tab": "roles" })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // save_role with name
+    let (st, r) = action(json!({
+        "action": "save_role",
+        "payload": { "key": "qa-bot" },
+        "fields": { "role_name:qa-bot": "QA 로봇", "role_model:qa-bot": "m2" },
+        "tab": "roles",
+        "state": { "sel_role": "qa-bot" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let (_, one) = send_json(&app, Method::GET, "/api/v1/roles/qa-bot", None, None).await;
+    assert_eq!(one["name"], "QA 로봇");
+    assert_eq!(one["model"], "m2");
+    assert_eq!(one["program"], "codex");
+
+    // delete_role
+    let (st, r) = action(json!({ "action": "delete_role", "payload": { "key": "qa-bot" }, "tab": "roles", "state": { "sel_role": "qa-bot" } })).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let ck: Vec<&str> = r["clear_keys"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(ck.contains(&"sel_role") && ck.contains(&"role_name:qa-bot"));
+    assert!(!r["tree"].to_string().contains("role_form:qa-bot"));
+    assert!(!roles_dir.join("qa-bot.md").exists());
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/roles/qa-bot", None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    drop(tmp);
+}

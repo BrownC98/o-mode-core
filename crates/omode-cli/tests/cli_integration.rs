@@ -598,10 +598,10 @@ async fn sync_rejects_invalid_target_overrides_unknown_only_and_preserves_custom
         .is_err()
     );
 
-    // 3. Target-level roleOverrides violating Grok model invariant must fail
-    let cfg_bad = root.join("local-bad.json");
+    // 3. Target-level roleOverrides with any Grok model pass (role models are free)
+    let cfg_free = root.join("local-free.json");
     fs::write(
-        &cfg_bad,
+        &cfg_free,
         serde_json::to_string_pretty(&json!({
             "backupDir": backup_dir,
             "targets": {
@@ -621,12 +621,12 @@ async fn sync_rejects_invalid_target_overrides_unknown_only_and_preserves_custom
     assert!(
         run_sync(
             &repo_root(),
-            Some(cfg_bad.to_str().unwrap()),
+            Some(cfg_free.to_str().unwrap()),
             SyncMode::DryRun,
             Some(&only_herdr),
         )
         .await
-        .is_err()
+        .is_ok()
     );
 }
 

@@ -11,8 +11,6 @@ use serde_json::{Map, Value};
 
 use crate::CommonError;
 
-pub const GROK_DESIGNER_MODEL: &str = "claude-opus-5-5";
-pub const GROK_DESIGNER_EFFORT: &str = "medium";
 pub const GROK_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub const GROK_DEFAULT_EFFORT: &str = "high";
 pub const INTRO_REQUIRED_PLACEHOLDERS: &[&str] = &[
@@ -276,33 +274,6 @@ pub fn load_local_config(config_path: Option<&str>) -> Result<(PathBuf, LocalCon
     Ok((resolved, cfg))
 }
 
-pub fn validate_role_invariants(
-    role_key: &str,
-    program: &str,
-    model: &str,
-    effort: &str,
-) -> Result<(), String> {
-    if program == "cursor" {
-        return Err(format!(
-            "role {role_key}: program \"cursor\" is forbidden (must be \"grok\")"
-        ));
-    }
-    if program == "grok" {
-        if role_key == "designer" {
-            if model != GROK_DESIGNER_MODEL || effort != GROK_DESIGNER_EFFORT {
-                return Err(format!(
-                    "role designer: Grok designer must be {GROK_DESIGNER_MODEL}/{GROK_DESIGNER_EFFORT}, got {model}/{effort}"
-                ));
-            }
-        } else if model != GROK_DEFAULT_MODEL || effort != GROK_DEFAULT_EFFORT {
-            return Err(format!(
-                "role {role_key}: non-designer Grok role must be {GROK_DEFAULT_MODEL}/{GROK_DEFAULT_EFFORT}, got {model}/{effort}"
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
     static KEY_RE: OnceLock<Regex> = OnceLock::new();
     let key_re = KEY_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("valid regex"));
@@ -320,8 +291,16 @@ pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
         if !seen.insert(role.key.clone()) {
             errors.push(format!("duplicate role key: {}", role.key));
         }
-        if let Err(msg) = validate_role_invariants(&role.key, &role.program, &role.model, &role.effort) {
-            errors.push(msg);
+        if role.name.trim().is_empty() {
+            errors.push(format!("role {}: name must not be empty", role.key));
+        }
+        if role.program.trim().is_empty() {
+            errors.push(format!("role {}: program must not be empty", role.key));
+        } else if role.program.eq_ignore_ascii_case("cursor") {
+            errors.push(format!(
+                "role {}: program \"cursor\" is forbidden (must be \"grok\")",
+                role.key
+            ));
         }
     }
 
@@ -538,21 +517,11 @@ mod tests {
     }
 
     #[test]
-    fn load_policy_enforces_grok_model_invariants() {
+    fn load_policy_loads_roles_without_cursor() {
         let policy = load_policy(&repo_root(), &LocalConfig::default()).expect("policy loads");
         assert_eq!(policy.roles.len(), 8);
-
-        let designer = policy.role_by_key("designer").expect("designer role");
-        assert_eq!(designer.program, "claude");
-        assert_eq!(designer.model, GROK_DESIGNER_MODEL);
-        assert_eq!(designer.effort, GROK_DESIGNER_EFFORT);
-
         for role in &policy.roles {
             assert_ne!(role.program, "cursor");
-            if role.program == "grok" && role.key != "designer" {
-                assert_eq!(role.model, GROK_DEFAULT_MODEL);
-                assert_eq!(role.effort, GROK_DEFAULT_EFFORT);
-            }
         }
         assert_eq!(policy.baton.target_provider, "grok");
         assert_eq!(policy.baton.legacy_drain_providers, vec!["cursor"]);
@@ -566,31 +535,26 @@ mod tests {
         bad_cursor.roles[0].program = "cursor".into();
         assert!(validate_policy(&bad_cursor).unwrap_err().to_string().contains("forbidden"));
 
-        let mut bad_planner = valid.clone();
-        let planner = bad_planner
-            .roles
-            .iter_mut()
-            .find(|r| r.key == "planner")
-            .unwrap();
-        planner.program = "grok".into();
-        planner.model = GROK_DESIGNER_MODEL.into();
-        assert!(validate_policy(&bad_planner)
-            .unwrap_err()
-            .to_string()
-            .contains("non-designer Grok role"));
+        // Free model choice: any program/model/effort on any role passes.
+        let mut free = valid.clone();
+        for role in free.roles.iter_mut() {
+            role.program = "grok".into();
+            role.model = "any-model-x".into();
+            role.effort = "low".into();
+        }
+        validate_policy(&free).expect("free role models pass");
 
-        let mut bad_designer = valid.clone();
-        let designer = bad_designer
-            .roles
-            .iter_mut()
-            .find(|r| r.key == "designer")
-            .unwrap();
-        designer.program = "grok".into();
-        designer.effort = "high".into();
-        assert!(validate_policy(&bad_designer)
-            .unwrap_err()
-            .to_string()
-            .contains("Grok designer must be"));
+        let mut blank_name = valid.clone();
+        blank_name.roles[0].name = " ".into();
+        assert!(validate_policy(&blank_name).unwrap_err().to_string().contains("name must not be empty"));
+
+        let mut blank_prog = valid.clone();
+        blank_prog.roles[0].program = String::new();
+        assert!(validate_policy(&blank_prog).unwrap_err().to_string().contains("program must not be empty"));
+
+        let mut bad_baton = valid.clone();
+        bad_baton.baton.default_model = "other".into();
+        assert!(validate_policy(&bad_baton).unwrap_err().to_string().contains("baton default"));
 
         let mut bad_intro = valid.clone();
         bad_intro.intro = "missing placeholders".into();

@@ -83,7 +83,7 @@ follow_up_behavior = "steer"
 - **Windows + WSL2**: apply identical `[ui]` settings to both WSL (`~/.grok/config.toml`) and Windows (`/mnt/c/Users/<username>/.grok/config.toml`).
 - **Folder trust (`--trust`)**: `policy/programs.json` sets `grok --always-approve --sandbox disabled --trust` so new folders and `git worktree` checkouts never block on trust prompts.
 - **ACP mode (Paseo, etc.)**: use `grok agent --always-approve stdio`.
-- **Model invariants**: lock `designer` to `claude-opus-5-5` / `medium`, and all other Grok roles plus `baton` defaults to `gemini-4-neon` / `high`.
+- **Model invariants**: roles take any model and effort. Only `baton` defaults stay locked to `gemini-4-neon` / `high`.
 
 ---
 
@@ -247,7 +247,7 @@ Bridges call these hub routes first (add `Authorization: Bearer <token>` when `O
 ### 7-4. Add a Sync Target in `crates/omode-cli/src/sync.rs`
 
 1. Add `<Tool>Target` to `TargetsConfig` in `crates/omode-common/src/policy.rs` and document it in `policy/local.example.json`.
-2. Implement `plan_<tool>(policy, target) -> Result<Vec<PlannedOp>>` in `crates/omode-cli/src/sync.rs`. Call `normalize_program` and `validate_role_invariants` on every override, and reuse `plan_file_write`.
+2. Implement `plan_<tool>(policy, target) -> Result<Vec<PlannedOp>>` in `crates/omode-cli/src/sync.rs`. Call `normalize_program` on every override, and reuse `plan_file_write`.
 3. Add the adapter name to `--only` validation and dispatch in `run_sync`.
 4. Add a `TempDir` integration test (`dry-run` -> `apply` with backup -> `check` with `drift=0`) in `crates/omode-cli/tests/cli_integration.rs`.
 5. Pass `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `omode-core check-public`.

@@ -16,9 +16,10 @@ use omode_common::public_check::{load_extra_denylist, scan_directory};
 use omode_common::sync::{SyncMode, list_backups, restore_backup, run_sync};
 use omode_common::{
     BatonPolicy, CreateIssueRequest, HandoffRequest, HerdrStateSnapshot, HookIngestRequest,
-    INTRO_REQUIRED_PLACEHOLDERS, LoadedPolicy, LocalConfig, ProgramsPolicy, RolesDoc, StreamEvent,
+    INTRO_REQUIRED_PLACEHOLDERS, LoadedPolicy, LocalConfig, PaseoRoleMeta, ProgramsPolicy, Role,
+    RolesDoc, StreamEvent,
     TodoInput, TodoProgressRequest, UpdateIssueRequest, UpsertAgentRequest, atomic_write_file,
-    expand_home, home_dir, load_local_config, normalize_newlines, now_iso,
+    expand_home, home_dir, load_local_config, normalize_newlines, normalize_program, now_iso,
     validate_intro_template, validate_policy,
 };
 use regex::RegexBuilder;
@@ -964,6 +965,11 @@ pub(crate) async fn save_policy_doc(
                 code: "policy_write_failed",
                 message: format!("Failed writing role prompt {key}: {e}"),
             })?;
+            // A stale overlay prompt would shadow the base file just written.
+            let overlay = state.roles_overlay_dir().join(format!("{key}.md"));
+            if dest != overlay && overlay.exists() {
+                let _ = fs::remove_file(&overlay);
+            }
             prompts_saved += 1;
         }
     }
@@ -1002,6 +1008,188 @@ async fn put_policy(
 ) -> Result<Json<Value>, AppError> {
     let res = save_policy_doc(&state, &name, payload).await?;
     Ok(Json(res))
+}
+
+/// Role CRUD input. `text` is the Herdr CLI alias of `prompt`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RoleInput {
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fallback: Option<String>,
+    #[serde(default)]
+    pub duty: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub paseo: Option<PaseoRoleMeta>,
+}
+
+fn non_blank(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn read_roles_doc(state: &AppState) -> Result<RolesDoc, HubError> {
+    serde_json::from_value(read_policy_json(state, "roles")?).map_err(HubError::Json)
+}
+
+fn role_json(state: &AppState, role: &Role) -> Result<Value, HubError> {
+    let mut v = serde_json::to_value(role).map_err(HubError::Json)?;
+    let prompt = fs::read_to_string(state.role_prompt_read_path(&role.key)).unwrap_or_default();
+    v["prompt"] = json!(prompt);
+    Ok(v)
+}
+
+/// Create (`create = true`) or partially update one role.
+/// All writes go through `save_policy_doc`.
+pub(crate) async fn upsert_role(
+    state: &AppState,
+    key: &str,
+    input: RoleInput,
+    create: bool,
+) -> Result<Value, HubError> {
+    let mut doc = read_roles_doc(state)?;
+    let exists = doc.roles.iter().any(|r| r.key == key);
+    if create {
+        let key_ok = key.len() <= 32
+            && key.starts_with(|c: char| c.is_ascii_lowercase())
+            && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !key_ok {
+            return Err(HubError::bad_request(
+                "invalid_role_key",
+                format!("Role key must match ^[a-z][a-z0-9-]{{0,31}}$: {key}"),
+            ));
+        }
+        if exists {
+            return Err(HubError::conflict("role_exists", format!("Role already exists: {key}")));
+        }
+        let name = non_blank(&input.name)
+            .ok_or_else(|| HubError::bad_request("invalid_role", "name must not be blank"))?;
+        let program = non_blank(&input.program)
+            .ok_or_else(|| HubError::bad_request("invalid_role", "program must not be blank"))?;
+        doc.roles.push(Role {
+            key: key.to_string(),
+            name,
+            program: normalize_program(&program),
+            model: String::new(),
+            effort: String::new(),
+            fallback: String::new(),
+            duty: String::new(),
+            paseo: PaseoRoleMeta::default(),
+            body: String::new(),
+        });
+    } else if !exists {
+        return Err(HubError::not_found("role_not_found", format!("Unknown role: {key}")));
+    }
+
+    let role = doc.roles.iter_mut().find(|r| r.key == key).expect("role present");
+    if let Some(n) = non_blank(&input.name) {
+        role.name = n;
+    }
+    if let Some(p) = non_blank(&input.program) {
+        role.program = normalize_program(&p);
+    }
+    for (src, dst) in [
+        (&input.model, &mut role.model),
+        (&input.effort, &mut role.effort),
+        (&input.fallback, &mut role.fallback),
+        (&input.duty, &mut role.duty),
+    ] {
+        if let Some(v) = src {
+            *dst = v.trim().to_string();
+        }
+    }
+    if let Some(p) = input.paseo {
+        role.paseo = p;
+    }
+
+    // New roles always get a prompt file, so a stale read-only base file never ghosts back.
+    let prompt = input.prompt.or(input.text).or_else(|| create.then(String::new));
+    let mut doc_val = serde_json::to_value(&doc).map_err(HubError::Json)?;
+    if let Some(p) = prompt {
+        doc_val["rolePrompts"] = json!({ key: p });
+    }
+    let saved = save_policy_doc(state, "roles", doc_val).await?;
+    let doc = read_roles_doc(state)?;
+    let role = doc.roles.iter().find(|r| r.key == key).expect("role saved");
+    Ok(json!({ "ok": true, "role": role_json(state, role)?, "storage": saved["storage"] }))
+}
+
+/// Delete one role from roles.json and remove its prompt files.
+pub(crate) async fn delete_role(state: &AppState, key: &str) -> Result<Value, HubError> {
+    let mut doc = read_roles_doc(state)?;
+    let before = doc.roles.len();
+    doc.roles.retain(|r| r.key != key);
+    if doc.roles.len() == before {
+        return Err(HubError::not_found("role_not_found", format!("Unknown role: {key}")));
+    }
+    if doc.roles.is_empty() {
+        return Err(HubError::bad_request("last_role", "Cannot delete the last role"));
+    }
+    let doc_val = serde_json::to_value(&doc).map_err(HubError::Json)?;
+    let saved = save_policy_doc(state, "roles", doc_val).await?;
+    let _ = fs::remove_file(state.roles_overlay_dir().join(format!("{key}.md")));
+    if state.roles_dir_writable() {
+        let _ = fs::remove_file(state.resolved_roles_dir().join(format!("{key}.md")));
+    }
+    Ok(json!({ "ok": true, "deleted": key, "storage": saved["storage"] }))
+}
+
+async fn list_roles(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let doc = read_roles_doc(&state)?;
+    let roles = doc
+        .roles
+        .iter()
+        .map(|r| role_json(&state, r))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(json!({ "count": roles.len(), "roles": roles })))
+}
+
+async fn get_role(
+    State(state): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    let doc = read_roles_doc(&state)?;
+    let role = doc
+        .roles
+        .iter()
+        .find(|r| r.key == key)
+        .ok_or_else(|| HubError::not_found("role_not_found", format!("Unknown role: {key}")))?;
+    Ok(Json(role_json(&state, role)?))
+}
+
+async fn create_role(
+    State(state): State<AppState>,
+    Json(input): Json<RoleInput>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let key = input.key.as_deref().map(str::trim).unwrap_or("").to_string();
+    let res = upsert_role(&state, &key, input, true).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn update_role(
+    State(state): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+    Json(input): Json<RoleInput>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(upsert_role(&state, &key, input, false).await?))
+}
+
+async fn remove_role(
+    State(state): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(delete_role(&state, &key).await?))
 }
 
 fn summarize_targets(cfg: &LocalConfig) -> Value {
@@ -1954,6 +2142,11 @@ pub fn build_router_with_keepalive(state: AppState, sse_keepalive: Duration) -> 
             get(get_policy_intro).put(put_policy_intro),
         )
         .route("/api/v1/policy/{name}", get(get_policy).put(put_policy))
+        .route("/api/v1/roles", get(list_roles).post(create_role))
+        .route(
+            "/api/v1/roles/{key}",
+            get(get_role).patch(update_role).put(update_role).delete(remove_role),
+        )
         .route("/api/v1/sync", post(post_sync))
         .route("/api/v1/sync/status", get(get_sync_status))
         .route("/api/v1/sync/backups", get(get_sync_backups))

@@ -21,9 +21,8 @@ For initial setup on a new machine, follow [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.
 `validate_policy` in `crates/omode-common/src/policy.rs` enforces these rules. Never violate them in policy files or local overrides.
 
 - Never use `cursor` CLI. `normalize_program` maps `cursor` to `grok` (Grok Build CLI).
-- Lock Grok model and effort by role:
-  - `designer`: `claude-opus-5-5` / `medium`
-  - All other Grok roles and `baton` defaults: `gemini-4-neon` / `high`
+- Roles take any program, model, and effort. Users and agents create, edit, and delete roles freely (`/api/v1/roles`, console `roles` tab).
+- Lock `baton` defaults to Grok `gemini-4-neon` / `high`.
 - Grok Build steering: set `permission_mode = "always-approve"` and `follow_up_behavior = "steer"` under `[ui]` in `~/.grok/config.toml` so inter-agent messages inject mid-turn at safe points.
 
 ## 3. Built-In Writing Standard (STE-Orwell)

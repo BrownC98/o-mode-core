@@ -14,7 +14,6 @@ use crate::{
     BatonPolicy, HerdrTarget, LoadedPolicy, LoomTarget, OrcaTarget, PaseoTarget, Role,
     RoleOverride, atomic_write_file, backup_file, expand_home, load_local_config, load_policy,
     normalize_newlines, normalize_program, read_json_file, render_role_frontmatter, timestamp_id,
-    validate_role_invariants,
 };
 
 const ORCA_JOB_KEYS: &[&str] = &[
@@ -167,8 +166,6 @@ fn plan_herdr(policy: &LoadedPolicy, target: &HerdrTarget) -> Result<Vec<Planned
                 apply_role_override(&mut role, ov);
             }
             role.program = normalize_program(&role.program);
-            validate_role_invariants(&role.key, &role.program, &role.model, &role.effort)
-                .map_err(|e| anyhow::anyhow!("herdr target override policy violation: {e}"))?;
             let file_path = roles_dir.join(format!("{}.md", role.key));
             ops.push(plan_file_write(
                 "herdr",
@@ -270,8 +267,6 @@ fn resolve_paseo_role(role: &Role, ov: Option<&RoleOverride>) -> Result<Resolved
         .and_then(|o| o.thinking_option_id.as_deref().or(o.effort.as_deref()))
         .unwrap_or(&role.effort)
         .to_string();
-    validate_role_invariants(&role.key, &provider, &model, &effort)
-        .map_err(|e| anyhow::anyhow!("paseo target override policy violation: {e}"))?;
     let mode_id = ov
         .and_then(|o| o.mode_id.clone())
         .or_else(|| role.paseo.mode_id.clone())
@@ -807,8 +802,6 @@ fn render_orca_jobs_ts(
         let effort = ov
             .and_then(|o| o.effort.as_deref())
             .unwrap_or(&base.effort);
-        validate_role_invariants(key, &program, model, effort)
-            .map_err(|e| anyhow::anyhow!("orca target override policy violation: {e}"))?;
         let formatted_key = if key.contains('-') {
             ts_single_quote(key)
         } else {

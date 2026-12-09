@@ -3,14 +3,15 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use omode_common::{BatonPolicy, ProgramsPolicy, RolesDoc, normalize_program};
+use omode_common::{BatonPolicy, ProgramsPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::db::HubError;
 use crate::server::{
-    AppError, AppState, execute_check_public, execute_sync, execute_sync_restore, read_policy_json,
-    save_policy_doc, save_policy_intro, update_local_config_targets,
+    AppError, AppState, RoleInput, delete_role, execute_check_public, execute_sync,
+    execute_sync_restore, read_policy_json, save_policy_doc, save_policy_intro,
+    update_local_config_targets, upsert_role,
 };
 
 use super::{
@@ -41,6 +42,9 @@ pub struct UiActionResponse {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_keys: Vec<String>,
+    /// View-state keys the client sets after the action (e.g. select a new role).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub set_state: Map<String, Value>,
     pub tree: UiTreeResponse,
 }
 
@@ -54,7 +58,9 @@ pub async fn post_ui_action(
     Json(mut req): Json<UiActionRequest>,
 ) -> Result<Json<UiActionResponse>, AppError> {
     let mut clear_keys: Vec<String> = Vec::new();
-    let action_name = req.action.trim();
+    let mut set_state: Map<String, Value> = Map::new();
+    let action_name = req.action.trim().to_string();
+    let action_name = action_name.as_str();
 
     let message = match action_name {
         "ack_issue" => {
@@ -235,53 +241,73 @@ pub async fn post_ui_action(
                 format!("Q{qid} 답변을 보냈습니다.")
             }
         }
-        "save_role" => {
+        "create_role" => {
+            const NEW: [&str; 8] = [
+                "role_new_key",
+                "role_new_name",
+                "role_new_program",
+                "role_new_model",
+                "role_new_effort",
+                "role_new_fallback",
+                "role_new_duty",
+                "role_new_prompt",
+            ];
+            let f = |k: &str| field_str(&req.fields, k).map(str::to_string);
+            let key = f("role_new_key").unwrap_or_default().trim().to_string();
+            let input = RoleInput {
+                name: f("role_new_name"),
+                program: f("role_new_program"),
+                model: f("role_new_model"),
+                effort: f("role_new_effort"),
+                fallback: f("role_new_fallback"),
+                duty: f("role_new_duty"),
+                prompt: f("role_new_prompt"),
+                ..Default::default()
+            };
+            upsert_role(&state, &key, input, true).await?;
+            clear_keys.extend(NEW.iter().map(|k| k.to_string()));
+            clear_keys.push("role_mode".into());
+            req.state.remove("role_mode");
+            req.state.insert("sel_role".into(), json!(key));
+            set_state.insert("sel_role".into(), json!(key));
+            let notice = format!("직무({key})를 만들었습니다. 4도구 동기화에서 미리보기 후 반영하세요.");
+            state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
+            notice
+        }
+        "save_role" | "delete_role" => {
             let key = req
                 .payload
                 .get("key")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| HubError::bad_request("missing_role_key", "Missing role key"))?;
-            let mut roles_doc: RolesDoc =
-                serde_json::from_value(read_policy_json(&state, "roles")?)
-                    .map_err(HubError::Json)?;
-            let role = roles_doc
-                .roles
-                .iter_mut()
-                .find(|r| r.key == key)
-                .ok_or_else(|| HubError::not_found("role_not_found", format!("Unknown role: {key}")))?;
-            if let Some(p) = field_str(&req.fields, &format!("role_program:{key}")) {
-                role.program = normalize_program(p);
-            }
-            if let Some(e) = field_str(&req.fields, &format!("role_effort:{key}")) {
-                role.effort = e.trim().to_string();
-            }
-            if let Some(m) = field_str(&req.fields, &format!("role_model:{key}")) {
-                role.model = m.trim().to_string();
-            }
-            if let Some(fb) = field_str(&req.fields, &format!("role_fallback:{key}")) {
-                role.fallback = fb.trim().to_string();
-            }
-            if let Some(duty) = field_str(&req.fields, &format!("role_duty:{key}")) {
-                role.duty = duty.trim().to_string();
-            }
-            let mut doc_val = serde_json::to_value(&roles_doc).map_err(HubError::Json)?;
-            if let Some(prompt) = field_str(&req.fields, &format!("role_prompt:{key}"))
-                && let Some(obj) = doc_val.as_object_mut()
-            {
-                obj.insert("rolePrompts".into(), json!({ key: prompt }));
-            }
-            save_policy_doc(&state, "roles", doc_val).await?;
-            clear_keys.extend([
-                format!("role_program:{key}"),
-                format!("role_effort:{key}"),
-                format!("role_model:{key}"),
-                format!("role_fallback:{key}"),
-                format!("role_duty:{key}"),
-                format!("role_prompt:{key}"),
-            ]);
-            let notice = format!("역할 정책({key})을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.");
+                .ok_or_else(|| HubError::bad_request("missing_role_key", "Missing role key"))?
+                .to_string();
+            let form_keys: Vec<String> = ["name", "program", "effort", "model", "fallback", "duty", "prompt"]
+                .iter()
+                .map(|f| format!("role_{f}:{key}"))
+                .collect();
+            let notice = if action_name == "delete_role" {
+                delete_role(&state, &key).await?;
+                clear_keys.push("sel_role".into());
+                req.state.remove("sel_role");
+                format!("직무({key})를 지웠습니다. 4도구 동기화에서 미리보기 후 반영하세요.")
+            } else {
+                let f = |n: &str| field_str(&req.fields, &format!("role_{n}:{key}")).map(str::to_string);
+                let input = RoleInput {
+                    name: f("name"),
+                    program: f("program"),
+                    model: f("model"),
+                    effort: f("effort"),
+                    fallback: f("fallback"),
+                    duty: f("duty"),
+                    prompt: f("prompt"),
+                    ..Default::default()
+                };
+                upsert_role(&state, &key, input, false).await?;
+                format!("역할 정책({key})을 저장했습니다. 4도구 동기화에서 미리보기 후 반영하세요.")
+            };
+            clear_keys.extend(form_keys);
             state.ui_cache.write().await.last_saved_banner = Some(notice.clone());
             notice
         }
@@ -439,6 +465,7 @@ pub async fn post_ui_action(
         ok: true,
         message,
         clear_keys,
+        set_state,
         tree,
     }))
 }

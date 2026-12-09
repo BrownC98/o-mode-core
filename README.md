@@ -43,7 +43,7 @@ Rust Cargo Workspace (단일 언어 코드베이스):
    - 정적 정책 스키마(`policy/roles.json`, `policy/baton.json`, `policy/programs.json`, `policy/ste-orwell.md`, `roles/*.md`) 및 머신별 로컬 설정(`~/.o-mode/local.json`, 저장소 밖).
    - 불변 규칙 검증:
      - `cursor` CLI는 쓰지 않고 `grok`(Grok Build CLI)으로 치환한다.
-     - Grok 모델은 `designer`만 `claude-opus-5-5` · `medium`, 그 밖의 모든 Grok 실행은 `gemini-4-neon` · `high`로 고정한다.
+     - 직무의 프로그램 · 모델 · 추론 강도는 자유롭게 정한다. 바통 기본값만 Grok `gemini-4-neon` · `high`로 고정한다.
    - 도메인 모델(`Issue`, `Todo`, `Question`, `Doc`, `DocAnswer`, `BatonEntry`, `InquirySeen`, `RuntimeAgent`) 및 표준 URI(`herdr://`, `paseo://`, `loom://`, `orca://`).
 2. **`crates/omode-hub`** (`axum`, `tokio`, `tower-http`, `sqlx` SQLite WAL + `migrations/*.sql`, `tracing`)
    - WSL Docker Engine에서 `hub/compose.yml`로 실행하는 단일 소유자 SQLite WAL HTTP/JSON 데몬(`127.0.0.1:47721`).
