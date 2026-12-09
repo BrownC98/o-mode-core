@@ -4985,7 +4985,7 @@ async fn hub_api_mock006_v3_all_4_tabs_sdui_and_css_parity() {
     assert!(pos_new < pos_att && pos_att < pos_run, "order must be inbox -> att -> run");
     assert!(iss_s.contains("방금 끝남 · 1건 확인 ▾"));
     assert!(iss_s.contains("\"pressed\":true"));
-    assert!(iss_s.contains("방금 끝남 1건 · 최근순"));
+    assert!(iss_s.contains("방금 끝남 1건 · 번호순"));
     assert!(iss_s.contains("\"key\":\"m6_ack_all\""));
     assert!(!iss_s.contains("\"key\":\"m6_grp:past\""), "past issues hidden by default");
     assert!(iss_s.contains("4탭 모두 400px 사이드바에 맞췄습니다"));
@@ -6611,7 +6611,7 @@ async fn hub_api_mock010_new_done_inbox_batch_ack() {
     // Expanded: header, ack-all button, one card per issue.
     let s = tree(json!({ "issue_inbox_open": true })).await;
     assert!(s.contains("방금 끝남 · 2건 확인 ▾"));
-    assert!(s.contains("방금 끝남 2건 · 최근순"));
+    assert!(s.contains("방금 끝남 2건 · 번호순"));
     assert!(s.contains("\"key\":\"m6_ack_all\"") && s.contains("모두 확인"));
     assert!(s.contains("m6_nc:401") && s.contains("m6_nc:402"));
 
@@ -6795,4 +6795,110 @@ async fn hub_api_decision_log_shows_presented_options() {
         !s[q4_start..q4_end].contains("m6_lr_opts"),
         "row without options must not emit m6_lr_opts"
     );
+}
+
+#[tokio::test]
+async fn hub_api_issues_ordered_stably_by_issue_number() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("order.db");
+    let db_url = format!("sqlite://{}", db_path.display());
+    let opts = SqliteConnectOptions::from_str(&db_url).unwrap().create_if_missing(true);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts.clone()).await.unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql")).execute(&pool).await.unwrap();
+
+    // Open running issues: #301 has the NEWEST `updated_at` (fresh heartbeat), #303 the oldest.
+    for (id, age_min) in [(301, 1), (302, 5), (303, 9)] {
+        sqlx::query(&format!(
+            "INSERT INTO issues (id, title, status, created_at, updated_at)
+             VALUES ({id}, 'ORD-{id}', 'open', strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now','-{age_min} minutes'))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO todos (issue_id, n, text, agent, state, updated_at)
+             VALUES ({id}, 1, 'work', 'herdr://wsl/t{id}', 'doing',
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now','-{age_min} minutes'))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Closed issues: lower id closed LATER, so timestamp order would put it first.
+    for (id, age_min) in [(311, 30), (312, 20), (321, 30), (322, 20)] {
+        sqlx::query(&format!(
+            "INSERT INTO issues (id, title, status, created_at, updated_at, closed_at)
+             VALUES ({id}, 'ORD-{id}', 'closed', strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 hours'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now','-{age_min} minutes'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now','-{age_min} minutes'))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let tok = "order-token";
+    let db = HubDb::connect(db_path.to_str().unwrap()).await.unwrap();
+    // Migration 4 acks pre-existing closed issues (-> 지난 이슈). Un-ack #321/#322 (-> 방금 끝남).
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+    sqlx::query("UPDATE issues SET acked_at = NULL WHERE id IN (321, 322)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let app = build_router(AppState::new(
+        db,
+        tmp.path().display().to_string(),
+        Some(tok.to_string()),
+        repo_policy_dir(),
+    ));
+
+    let tree = |viewport: &'static str, state: Value| {
+        let app = app.clone();
+        async move {
+            let enc = urlencoding_simple(&serde_json::to_string(&state).unwrap());
+            let (st, v) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/v1/ui/tree?tab=issues&viewport={viewport}&state={enc}"),
+                Some(tok),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            serde_json::to_string(&v["body"]).unwrap()
+        }
+    };
+    // Position of the first title occurrence; asserts strictly descending issue number.
+    fn assert_desc(s: &str, ids: &[i64], ctx: &str) {
+        let pos: Vec<usize> = ids
+            .iter()
+            .map(|id| s.find(&format!("ORD-{id}")).unwrap_or_else(|| panic!("{ctx}: ORD-{id} missing")))
+            .collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{ctx}: order {ids:?} got positions {pos:?}");
+    }
+
+    // Default sort (번호 순) and explicit modes, compact + wide: #303 -> #302 -> #301.
+    for viewport in ["compact", "wide"] {
+        for state in [json!({}), json!({ "issue_sort": "no" }), json!({ "issue_sort": "proj" }), json!({ "issue_sort": "urg" })] {
+            let s = tree(viewport, state.clone()).await;
+            assert_desc(&s, &[303, 302, 301], &format!("{viewport} {state}"));
+        }
+    }
+    // Default option is 번호 순 and listed first.
+    let s = tree("compact", json!({ "issue_drawer": true })).await;
+    assert!(s.contains("\"value\":\"no\"") && s.find("\"value\":\"no\"") < s.find("\"value\":\"urg\""));
+    // `act` stays timestamp-driven: newest `updated_at` (#301) first.
+    let s = tree("compact", json!({ "issue_sort": "act" })).await;
+    assert_desc(&s, &[301, 302, 303], "compact act");
+
+    // 방금 끝남 (inbox open) and 지난 이슈 order by issue number descending.
+    let s = tree("compact", json!({ "issue_inbox_open": true, "issue_past": true })).await;
+    assert_desc(&s, &[322, 321], "new inbox");
+    assert_desc(&s, &[312, 311], "past list");
 }

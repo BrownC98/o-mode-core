@@ -2049,7 +2049,7 @@ pub(crate) fn build_issues_tab(
         f @ ("att" | "run" | "done") => f.to_string(),
         _ => "all".to_string(),
     };
-    let sort = ctx.str_val("issue_sort", "urg");
+    let sort = ctx.str_val("issue_sort", "no");
     let density = ctx.str_val("issue_density", "compact");
     let show_past = ctx.bool_val("issue_past", false) || ctx.str_val("issue_status", "") == "all";
     let query = ctx.str_val("issue_q", "");
@@ -2206,10 +2206,7 @@ pub(crate) fn build_issues_tab(
 
     // 1b. MOCK-010 "방금 끝남" inbox: 1-line button, inline list only while open.
     let mut new_list: Vec<&Enriched<'_>> = vis.iter().copied().filter(|e| e.bk == "new").collect();
-    new_list.sort_by(|a, b| {
-        ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
-            .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
-    });
+    new_list.sort_by_key(|a| std::cmp::Reverse(a.iss.id));
     if !new_list.is_empty() {
         let inbox_open = ctx.bool_val("issue_inbox_open", false);
         panel_children.push(UiNode::Button {
@@ -2243,7 +2240,7 @@ pub(crate) fn build_issues_tab(
                 children: vec![
                     keyed_text(
                         "m6_sh:new",
-                        format!("방금 끝남 {}건 · 최근순", new_list.len()),
+                        format!("방금 끝남 {}건 · 번호순", new_list.len()),
                         Some(Tone::Info),
                     ),
                     UiNode::Button {
@@ -2296,16 +2293,16 @@ pub(crate) fn build_issues_tab(
                 value: sort.clone(),
                 options: vec![
                     SelectOption {
+                        value: "no".to_string(),
+                        label: "번호 순".to_string(),
+                    },
+                    SelectOption {
                         value: "urg".to_string(),
                         label: "급한 순".to_string(),
                     },
                     SelectOption {
                         value: "act".to_string(),
                         label: "최근 순".to_string(),
-                    },
-                    SelectOption {
-                        value: "no".to_string(),
-                        label: "번호 순".to_string(),
                     },
                     SelectOption {
                         value: "proj".to_string(),
@@ -2390,11 +2387,12 @@ pub(crate) fn build_issues_tab(
 
     let cmp_enriched = |mode: &str, a: &&Enriched<'_>, b: &&Enriched<'_>| -> std::cmp::Ordering {
         match mode {
-            "no" => b.iss.id.cmp(&a.iss.id),
-            "act" => ts_ms(Some(b.iss.updated.as_str())).cmp(&ts_ms(Some(a.iss.updated.as_str()))),
-            _ => a.urg.cmp(&b.urg).then_with(|| {
-                ts_ms(Some(b.iss.updated.as_str())).cmp(&ts_ms(Some(a.iss.updated.as_str())))
-            }),
+            "act" => ts_ms(Some(b.iss.updated.as_str()))
+                .cmp(&ts_ms(Some(a.iss.updated.as_str())))
+                .then_with(|| b.iss.id.cmp(&a.iss.id)),
+            "urg" => a.urg.cmp(&b.urg).then_with(|| b.iss.id.cmp(&a.iss.id)),
+            // "no" (default) and "proj": issue number descending
+            _ => b.iss.id.cmp(&a.iss.id),
         }
     };
 
@@ -2421,24 +2419,15 @@ pub(crate) fn build_issues_tab(
             for &e in &board_items {
                 map.entry(e.meta.project.clone()).or_default().push(e);
             }
-            let mut groups: Vec<(String, Vec<&Enriched<'_>>, u8, i64)> = map
+            let mut groups: Vec<(String, Vec<&Enriched<'_>>, i64)> = map
                 .into_iter()
                 .map(|(p, mut list)| {
                     list.sort_by(|a, b| cmp_enriched(&sort, a, b));
-                    let min_u = list.iter().map(|x| x.urg).min().unwrap_or(20);
-                    let max_upd = list
-                        .iter()
-                        .map(|x| ts_ms(Some(x.iss.updated.as_str())))
-                        .max()
-                        .unwrap_or(0);
-                    (p, list, min_u, max_upd)
+                    let max_id = list.iter().map(|x| x.iss.id).max().unwrap_or(0);
+                    (p, list, max_id)
                 })
                 .collect();
-            groups.sort_by(|a, b| {
-                a.2.cmp(&b.2)
-                    .then_with(|| b.3.cmp(&a.3))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
             const SECS: &[(&str, &str, Tone)] = &[
                 ("att", "확인 필요", Tone::Bad),
@@ -2471,7 +2460,7 @@ pub(crate) fn build_issues_tab(
                 })
                 .collect();
 
-            for (p, list, _, _) in groups {
+            for (p, list, _) in groups {
                 let att_n = list.iter().filter(|x| x.bk == "att").count();
                 let mut lane_hdr = vec![
                     UiNode::Badge {
@@ -2559,10 +2548,7 @@ pub(crate) fn build_issues_tab(
 
         att_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
         run_list.sort_by(|a, b| cmp_enriched(&sort, a, b));
-        past_list.sort_by(|a, b| {
-            ts_ms(b.iss.closed.as_deref().or(Some(b.iss.updated.as_str())))
-                .cmp(&ts_ms(a.iss.closed.as_deref().or(Some(a.iss.updated.as_str()))))
-        });
+        past_list.sort_by_key(|a| std::cmp::Reverse(a.iss.id));
 
         let mut sections: Vec<UiNode> = Vec::new();
 
@@ -2613,12 +2599,8 @@ pub(crate) fn build_issues_tab(
                 let mut p_groups: Vec<(String, Vec<&Enriched<'_>>, i64)> = by_proj
                     .into_iter()
                     .map(|(p, list)| {
-                        let max_upd = list
-                            .iter()
-                            .map(|x| ts_ms(Some(x.iss.updated.as_str())))
-                            .max()
-                            .unwrap_or(0);
-                        (p, list, max_upd)
+                        let max_id = list.iter().map(|x| x.iss.id).max().unwrap_or(0);
+                        (p, list, max_id)
                     })
                     .collect();
                 p_groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
