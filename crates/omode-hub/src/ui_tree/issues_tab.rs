@@ -33,6 +33,8 @@ struct DynamicStages {
     next: Vec<String>,
     has: bool,
     k: &'static str,
+    /// An open question exists for the issue, so an `ask` stage waits on an answer.
+    ask_open: bool,
     done_n: usize,
     total: usize,
 }
@@ -553,6 +555,19 @@ fn find_question(iss_id: i64, todo_n: i64, questions: &[Question]) -> Option<&Qu
         })
 }
 
+/// True when the todo waits on a human: ask state, blocked liveness, or ask alert.
+fn todo_waits_human(t: &Todo, live: Option<&LiveInfo>) -> bool {
+    live.is_some_and(|l| l.kind == "ask")
+        || t.state == "ask"
+        || t.liveness == Some(TodoLiveness::WaitingHuman)
+}
+
+fn has_open_question(iss_id: i64, questions: &[Question]) -> bool {
+    questions
+        .iter()
+        .any(|q| q.status == "open" && q.issue == Some(iss_id))
+}
+
 fn uniq_push(out: &mut Vec<String>, s: &str) {
     let trimmed = s.trim();
     if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
@@ -603,6 +618,7 @@ fn sort_remaining(iss: &IssueTracking) -> Vec<&Todo> {
 fn compute_dynamic_stages(
     iss: &IssueTracking,
     alerts: Option<&HashMap<i64, &TrackingAlert>>,
+    questions: &[Question],
     stale_sec: i64,
 ) -> DynamicStages {
     let d_list = sort_dones_chrono(iss);
@@ -612,6 +628,7 @@ fn compute_dynamic_stages(
     let att_k = issue_attention(iss, alerts, stale_sec)
         .map(|(_, i)| i.kind)
         .unwrap_or("");
+    let ask_open = has_open_question(iss.id, questions);
 
     let mut cur = Vec::new();
     for t in &a_list {
@@ -660,6 +677,7 @@ fn compute_dynamic_stages(
             next,
             has: true,
             k: att_k,
+            ask_open,
             done_n: d_list.len(),
             total,
         };
@@ -694,6 +712,7 @@ fn compute_dynamic_stages(
         next: s_next,
         has,
         k: att_k,
+        ask_open,
         done_n: d_list.len(),
         total,
     }
@@ -752,14 +771,10 @@ fn go_terminal_btn(key: &str, uri: &str) -> UiNode {
     }
 }
 
-fn open_question_btn(key: &str, q: Option<&Question>) -> UiNode {
-    let label = match q {
-        Some(q) => format!("질문 열기 · Q{}", q.id),
-        None => "질문 열기".to_string(),
-    };
+fn open_question_btn(key: &str, q: &Question) -> UiNode {
     UiNode::Button {
         key: Some(key.to_string()),
-        label,
+        label: format!("질문 열기 · Q{}", q.id),
         variant: Some("primary".to_string()),
         size: Some("sm".to_string()),
         pressed: false,
@@ -952,9 +967,7 @@ fn render_todo_card(
     let live = todo_live_info(t, alerts, stale_sec);
     let is_err =
         live.as_ref().is_some_and(|l| l.kind == "err") || t.liveness == Some(TodoLiveness::Errored);
-    let is_ask = live.as_ref().is_some_and(|l| l.kind == "ask")
-        || t.state == "ask"
-        || t.liveness == Some(TodoLiveness::WaitingHuman);
+    let is_ask = todo_waits_human(t, live.as_ref());
     let is_idl = live.as_ref().is_some_and(|l| l.kind == "idl");
     let is_stl = live.as_ref().is_some_and(|l| l.kind == "stl");
 
@@ -1147,7 +1160,7 @@ fn render_todo_card(
                 None,
             ));
         }
-        if q.is_some() {
+        if let Some(q) = q {
             lr.push(open_question_btn("ox_cta:pri", q));
         } else if let Some(ag) = t.agent.as_deref().filter(|s| !s.trim().is_empty()) {
             lr.push(go_terminal_btn("ox_cta:pri", ag));
@@ -1214,7 +1227,7 @@ fn render_stage_strip(st: &DynamicStages) -> Option<UiNode> {
             items.push(keyed_text("sg_par", "∥", Some(Tone::Muted)));
         }
         let k = if idx == 0 { st.k } else { "" };
-        let glyph = if k == "ask" {
+        let glyph = if k == "ask" && st.ask_open {
             "? "
         } else if !k.is_empty() {
             "! "
@@ -1385,12 +1398,24 @@ fn render_timeline(
     }
 
     if !actives.is_empty() {
-        let doing_n = actives.iter().filter(|t| t.state == "doing").count();
-        let ask_n = actives.len() - doing_n;
         if actives.len() >= 2 {
+            let (mut doing_n, mut answer_n, mut check_n) = (0, 0, 0);
+            for t in &actives {
+                let live = todo_live_info(t, alerts, stale_sec);
+                if !todo_waits_human(t, live.as_ref()) {
+                    doing_n += 1;
+                } else if find_question(iss.id, t.n, questions).is_some() {
+                    answer_n += 1;
+                } else {
+                    check_n += 1;
+                }
+            }
             let mut title = format!("병렬 실행 · {doing_n} 작업 중");
-            if ask_n > 0 {
-                title.push_str(&format!(" · {ask_n} 답 필요"));
+            if answer_n > 0 {
+                title.push_str(&format!(" · {answer_n} 답 필요"));
+            }
+            if check_n > 0 {
+                title.push_str(&format!(" · {check_n} 터미널 확인"));
             }
             let cards: Vec<UiNode> = actives
                 .iter()
@@ -1579,7 +1604,7 @@ fn render_m6_alert_row(
                     } else {
                         format!("답 기다림 · Q{}", qi.id)
                     };
-                    (txt, open_question_btn("m6_cta:pri", q))
+                    (txt, open_question_btn("m6_cta:pri", qi))
                 }
                 // No open question: the terminal waits for a permission or block, not an answer.
                 None => {
@@ -1694,7 +1719,7 @@ fn render_m6_att_card(
     };
 
     let alert_row = render_m6_alert_row(iss, att_todo, &info, questions);
-    let stages = compute_dynamic_stages(iss, alerts, stale_sec);
+    let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
     let children = if open {
         let mut body = vec![alert_row.clone()];
         if let Some(strip) = render_stage_strip(&stages) {
@@ -1779,7 +1804,7 @@ fn render_m6_run_card(
 ) -> UiNode {
     let open_key = format!("open:{}", iss.id);
     let open = ctx.opt_bool(&open_key).unwrap_or(density == "full");
-    let stages = compute_dynamic_stages(iss, alerts, stale_sec);
+    let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
     let actives = sort_actives_urgency(iss, alerts);
     let doing_n = actives.len();
 
@@ -1902,7 +1927,7 @@ fn render_wide_kanban_card(
         }
     });
 
-    let stages = compute_dynamic_stages(iss, alerts, stale_sec);
+    let stages = compute_dynamic_stages(iss, alerts, questions, stale_sec);
     let doing_n = iss.working.iter().filter(|t| t.state == "doing").count();
     let card_kind = if iss.status == "closed" {
         "closed"
