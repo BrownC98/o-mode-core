@@ -3982,6 +3982,111 @@ async fn hub_api_stop_hook_idle_overridden_by_active_child_and_waiting_evidence(
 }
 
 #[tokio::test]
+async fn hub_api_session_end_marks_waiting_lead_unreported_idle() {
+    let tok = "end149-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    for payload in [
+        json!({ "uri": "herdr://wsl/e1", "role": "lead", "status": "working" }),
+        json!({ "uri": "herdr://wsl/e1c", "role": "worker-mid", "status": "working",
+               "parent_uri": "herdr://wsl/e1" }),
+        json!({ "uri": "herdr://wsl/e2", "role": "lead", "status": "working" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    for (name, evidence) in [("e1", Value::Null), ("e2", json!({ "waiting": "agent" }))] {
+        let mut todo = json!({
+            "n": 1, "text": format!("end case {name}"),
+            "agent": format!("herdr://wsl/{name}"), "state": "doing"
+        });
+        if !evidence.is_null() {
+            todo["evidence"] = evidence;
+        }
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "title": format!("end {name}"), "todos": [todo] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // SessionEnd: the session is gone, so an active child or waiting evidence cannot excuse it.
+    for name in ["e1", "e2"] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/hooks/ingest",
+            Some(tok),
+            Some(json!({ "event": "SessionEnd", "cli": "claude", "agent_uri": format!("herdr://wsl/{name}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    for i in 0..2 {
+        assert_eq!(tr["issues"][i]["working"][0]["liveness"], "unreported_idle", "issue index {i}");
+    }
+    assert_eq!(tr["unreported_idle_todos"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn hub_api_active_child_ignores_cross_runtime_and_self_parent() {
+    let tok = "xrt149-token";
+    let (_tmp, app) = test_app(Some(tok)).await;
+
+    for payload in [
+        // herdr lead, idle; its only "child" is a paseo agent whose parent is paseo://wsl/x1
+        json!({ "uri": "herdr://wsl/x1", "role": "lead", "status": "done" }),
+        json!({ "uri": "paseo://wsl/x1c", "role": "worker-mid", "status": "working",
+               "parent_uri": "paseo://wsl/x1" }),
+        // working agent that names itself as parent, with a stale heartbeat
+        json!({ "uri": "herdr://wsl/x2", "role": "lead", "status": "working",
+               "parent_uri": "herdr://wsl/x2" }),
+    ] {
+        let (st, _) = send_json(&app, Method::POST, "/api/v1/agents", Some(tok), Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let old_hb = "2020-01-01T00:00:00.000Z";
+    let mut ids = Vec::new();
+    for name in ["x1", "x2"] {
+        let (st, iss) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/issues",
+            Some(tok),
+            Some(json!({ "title": format!("xrt {name}"), "todos": [{
+                "n": 1, "text": format!("xrt case {name}"),
+                "agent": format!("herdr://wsl/{name}"), "state": "doing", "last_heartbeat": old_hb
+            }] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        ids.push(iss["id"].as_i64().unwrap());
+    }
+
+    let (st, tr) = send_json(&app, Method::GET, "/api/v1/tracking?stale_sec=300", Some(tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let liveness_of = |id: i64| -> String {
+        tr["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_i64() == Some(id))
+            .unwrap()["working"][0]["liveness"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(liveness_of(ids[0]), "unreported_idle", "paseo child must not excuse herdr parent");
+    assert_eq!(liveness_of(ids[1]), "stalled", "self-parent must not count as active child");
+}
+
+#[tokio::test]
 async fn hub_api_doc_link_chips_use_short_label_and_preserve_full_path() {
     fn collect_open_url_buttons<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
         if let Some(obj) = v.as_object() {

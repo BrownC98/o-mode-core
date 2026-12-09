@@ -1996,7 +1996,8 @@ impl HubDb {
                     "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "UserPromptSubmit"
                     | "SessionStart" => Some("working".to_string()),
                     "StopFailure" => Some("errored".to_string()),
-                    "Stop" | "StopCancelled" | "SessionEnd" => Some("idle".to_string()),
+                    "Stop" | "StopCancelled" => Some("idle".to_string()),
+                    "SessionEnd" => Some("exited".to_string()),
                     "Notification" => {
                         if summary.notification_is_idle {
                             Some("idle".to_string())
@@ -4406,14 +4407,27 @@ impl HubDb {
             else {
                 continue;
             };
-            parents_with_active_children.insert(parent.to_string());
-            if let Ok(parsed) = parse_runtime_uri(parent) {
-                parents_with_active_children.insert(parsed.uri);
-                parents_with_active_children.insert(parsed.address);
+            let parsed = parse_runtime_uri(parent).ok();
+            let found = Self::find_runtime_agent(parent, &by_uri, &by_addr);
+            // A child that names itself as parent proves nothing.
+            if parsed.as_ref().is_some_and(|p| p.uri == a.uri)
+                || found.is_some_and(|p| p.uri == a.uri)
+            {
+                continue;
             }
-            if let Some(p) = Self::find_runtime_agent(parent, &by_uri, &by_addr) {
+            parents_with_active_children.insert(parent.to_string());
+            if let Some(parsed) = parsed {
+                // Bare addresses belong to herdr only (as in tracked_agents).
+                if parsed.runtime == "herdr" {
+                    parents_with_active_children.insert(parsed.address);
+                }
+                parents_with_active_children.insert(parsed.uri);
+            }
+            if let Some(p) = found {
                 parents_with_active_children.insert(p.uri.clone());
-                if let Some(ref addr) = p.address {
+                if p.runtime == "herdr"
+                    && let Some(ref addr) = p.address
+                {
                     parents_with_active_children.insert(addr.clone());
                 }
             }
@@ -4498,9 +4512,10 @@ impl HubDb {
 
                         let agent_has_active_child = matched_agent.is_some_and(|a| {
                             parents_with_active_children.contains(&a.uri)
-                                || a.address
-                                    .as_deref()
-                                    .is_some_and(|addr| parents_with_active_children.contains(addr))
+                                || (a.runtime == "herdr"
+                                    && a.address.as_deref().is_some_and(|addr| {
+                                        parents_with_active_children.contains(addr)
+                                    }))
                         }) || td
                             .agent
                             .as_deref()
