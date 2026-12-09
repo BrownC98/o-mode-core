@@ -5425,6 +5425,26 @@ fn unlock_dirs(dirs: &[&std::path::Path]) {
 }
 
 #[tokio::test]
+async fn hub_api_roles_concurrent_creates_lose_nothing() {
+    let tok = "roles-secret";
+    let (tmp, _data, _roles_dir, app) = roles_app(tok, false).await;
+    let mk = |k: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            send_json(&app, Method::POST, "/api/v1/roles", Some(tok), Some(json!({ "key": k, "name": k, "program": "claude" }))).await
+        })
+    };
+    let (a, b) = (mk("role-a"), mk("role-b"));
+    let ((sa, ra), (sb, rb)) = (a.await.unwrap(), b.await.unwrap());
+    assert_eq!(sa, StatusCode::CREATED, "{ra}");
+    assert_eq!(sb, StatusCode::CREATED, "{rb}");
+    let (_, list) = send_json(&app, Method::GET, "/api/v1/roles", None, None).await;
+    let keys: Vec<&str> = list["roles"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert!(keys.contains(&"role-a") && keys.contains(&"role-b"), "lost update: {keys:?}");
+    drop(tmp);
+}
+
+#[tokio::test]
 async fn hub_api_roles_rest_crud_lifecycle() {
     let tok = "roles-secret";
     let (tmp, _data, roles_dir, app) = roles_app(tok, false).await;
@@ -5488,6 +5508,14 @@ async fn hub_api_roles_rest_crud_lifecycle() {
     assert_eq!(upd["role"]["program"], "codex");
     assert_eq!(upd["role"]["model"], "");
     assert_eq!(upd["role"]["prompt"], "# New\n");
+    // Explicit blank name is rejected, not silently ignored.
+    let (st, e) = send_json(&app, Method::PATCH, "/api/v1/roles/data-analyst", Some(tok), Some(json!({ "name": "  " }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    // Padded "cursor" cannot bypass the ban through the bulk policy endpoint.
+    let (_, mut pol) = send_json(&app, Method::GET, "/api/v1/policy/roles", None, None).await;
+    pol["roles"][0]["program"] = json!(" cursor ");
+    let (st, e) = send_json(&app, Method::PUT, "/api/v1/policy/roles", Some(tok), Some(pol)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
     // PUT behaves the same; unknown key -> 404 (CLI then falls back to POST).
     let (st, _) = send_json(&app, Method::PUT, "/api/v1/roles/data-analyst", Some(tok), Some(json!({ "effort": "low" }))).await;
     assert_eq!(st, StatusCode::OK);

@@ -9,7 +9,7 @@ use crate::server::{
 
 use super::{
     KvItem, SelectOption, TableColumn, TableRow, Tone, UiContext, UiNode, act_client, act_server,
-    act_set, badge_node, empty_card, hms_time, hstack, mask_finding_match, text_node, vstack,
+    act_set, act_set_many, badge_node, empty_card, hms_time, hstack, mask_finding_match, text_node, vstack,
 };
 
 pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNode, HubError> {
@@ -41,7 +41,10 @@ pub(crate) fn build_roles_tab(state: &AppState, ctx: &UiContext) -> Result<UiNod
             .map(|r| TableRow {
                 id: r.key.clone(),
                 selected: selected.is_some_and(|s| s.key == r.key),
-                on_click: Some(act_set("sel_role", json!(r.key))),
+                on_click: Some(act_set_many(
+                    &[("sel_role", json!(r.key)), ("role_mode", json!(""))],
+                    None,
+                )),
                 cells: vec![
                     vstack(
                         "xs",

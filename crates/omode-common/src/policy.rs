@@ -296,7 +296,7 @@ pub fn validate_policy(policy: &LoadedPolicy) -> Result<(), CommonError> {
         }
         if role.program.trim().is_empty() {
             errors.push(format!("role {}: program must not be empty", role.key));
-        } else if role.program.eq_ignore_ascii_case("cursor") {
+        } else if role.program.trim().eq_ignore_ascii_case("cursor") {
             errors.push(format!(
                 "role {}: program \"cursor\" is forbidden (must be \"grok\")",
                 role.key

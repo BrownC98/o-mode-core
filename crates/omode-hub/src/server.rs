@@ -54,6 +54,8 @@ pub struct AppState {
     pub repo_root: Option<PathBuf>,
     pub local_config_path: Option<PathBuf>,
     pub(crate) ui_cache: Arc<RwLock<UiRuntimeCache>>,
+    /// Serializes every policy read-modify-write so concurrent edits never lose updates.
+    pub(crate) policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -79,6 +81,7 @@ impl AppState {
             repo_root: inferred_root,
             local_config_path: None,
             ui_cache: Arc::new(RwLock::new(UiRuntimeCache::default())),
+            policy_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -176,14 +179,10 @@ impl AppState {
 
     fn roles_dir_writable(&self) -> bool {
         let dir = self.resolved_roles_dir();
-        let probe = dir.join("lead.md");
-        if probe.exists() {
-            fs::OpenOptions::new().write(true).open(&probe).is_ok()
-        } else {
-            fs::metadata(&dir)
-                .map(|m| m.is_dir() && !m.permissions().readonly())
-                .unwrap_or(false)
-        }
+        let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+        let ok = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe).is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
     }
 
     fn policy_read_path(&self, name: &str) -> PathBuf {
@@ -713,6 +712,7 @@ async fn get_policy_intro(State(state): State<AppState>) -> Result<Json<Value>, 
 }
 
 pub(crate) async fn save_policy_intro(state: &AppState, content: &str) -> Result<Value, HubError> {
+    let _guard = state.policy_lock.lock().await;
     let clean = normalize_newlines(content);
     if let Err(msg) = validate_intro_template(&clean) {
         return Err(HubError::bad_request("policy_violation", msg));
@@ -776,6 +776,16 @@ async fn put_policy_intro(
 }
 
 pub(crate) async fn save_policy_doc(
+    state: &AppState,
+    name: &str,
+    payload: Value,
+) -> Result<Value, HubError> {
+    let _guard = state.policy_lock.lock().await;
+    save_policy_doc_locked(state, name, payload).await
+}
+
+/// Caller must hold `state.policy_lock`.
+async fn save_policy_doc_locked(
     state: &AppState,
     name: &str,
     mut payload: Value,
@@ -1058,6 +1068,7 @@ pub(crate) async fn upsert_role(
     input: RoleInput,
     create: bool,
 ) -> Result<Value, HubError> {
+    let _guard = state.policy_lock.lock().await;
     let mut doc = read_roles_doc(state)?;
     let exists = doc.roles.iter().any(|r| r.key == key);
     if create {
@@ -1092,7 +1103,14 @@ pub(crate) async fn upsert_role(
         return Err(HubError::not_found("role_not_found", format!("Unknown role: {key}")));
     }
 
-    let role = doc.roles.iter_mut().find(|r| r.key == key).expect("role present");
+    let role = doc
+        .roles
+        .iter_mut()
+        .find(|r| r.key == key)
+        .ok_or_else(|| HubError::not_found("role_not_found", format!("Unknown role: {key}")))?;
+    if input.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(HubError::bad_request("invalid_role", "name must not be blank"));
+    }
     if let Some(n) = non_blank(&input.name) {
         role.name = n;
     }
@@ -1119,14 +1137,23 @@ pub(crate) async fn upsert_role(
     if let Some(p) = prompt {
         doc_val["rolePrompts"] = json!({ key: p });
     }
-    let saved = save_policy_doc(state, "roles", doc_val).await?;
+    let saved = save_policy_doc_locked(state, "roles", doc_val).await?;
     let doc = read_roles_doc(state)?;
-    let role = doc.roles.iter().find(|r| r.key == key).expect("role saved");
+    let role = doc
+        .roles
+        .iter()
+        .find(|r| r.key == key)
+        .ok_or_else(|| HubError::Http {
+            status: 500,
+            code: "role_save_failed",
+            message: format!("Role {key} missing after save"),
+        })?;
     Ok(json!({ "ok": true, "role": role_json(state, role)?, "storage": saved["storage"] }))
 }
 
 /// Delete one role from roles.json and remove its prompt files.
 pub(crate) async fn delete_role(state: &AppState, key: &str) -> Result<Value, HubError> {
+    let _guard = state.policy_lock.lock().await;
     let mut doc = read_roles_doc(state)?;
     let before = doc.roles.len();
     doc.roles.retain(|r| r.key != key);
@@ -1137,7 +1164,7 @@ pub(crate) async fn delete_role(state: &AppState, key: &str) -> Result<Value, Hu
         return Err(HubError::bad_request("last_role", "Cannot delete the last role"));
     }
     let doc_val = serde_json::to_value(&doc).map_err(HubError::Json)?;
-    let saved = save_policy_doc(state, "roles", doc_val).await?;
+    let saved = save_policy_doc_locked(state, "roles", doc_val).await?;
     let _ = fs::remove_file(state.roles_overlay_dir().join(format!("{key}.md")));
     if state.roles_dir_writable() {
         let _ = fs::remove_file(state.resolved_roles_dir().join(format!("{key}.md")));
